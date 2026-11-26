@@ -165,15 +165,47 @@ export default function App() {
     }
   }, [theme]);
 
+  const isDemoRef = useRef<boolean>(true);
+  isDemoRef.current = workspace?.user.isDemo ?? true;
+
   const apiFetch = useCallback(async <T,>(url: string, options: RequestInit = {}): Promise<T> => {
-    const headers = new Headers(options.headers || {});
-    if (options.body && !headers.has('Content-Type')) {
-      headers.set('Content-Type', 'application/json');
+    const buildHeaders = (authToken: string | null) => {
+      const headers = new Headers(options.headers || {});
+      if (options.body && !headers.has('Content-Type')) {
+        headers.set('Content-Type', 'application/json');
+      }
+      if (authToken) {
+        headers.set('Authorization', `Bearer ${authToken}`);
+      }
+      return headers;
+    };
+
+    let res = await fetch(url, { ...options, headers: buildHeaders(tokenRef.current) });
+
+    if (res.status === 401 && !url.startsWith('/api/auth/') && isDemoRef.current) {
+      const meta = detectDeviceMeta();
+      const refreshRes = await fetch('/api/auth/demo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          deviceId: deviceIdRef.current,
+          deviceName: meta.deviceName,
+          platform: meta.platform,
+        }),
+      });
+      if (refreshRes.ok) {
+        const refreshed = (await refreshRes.json()) as {
+          token: string;
+          deviceId: string;
+          workspace: WorkspaceState;
+        };
+        tokenRef.current = refreshed.token;
+        deviceIdRef.current = refreshed.deviceId;
+        setToken(refreshed.token);
+        res = await fetch(url, { ...options, headers: buildHeaders(refreshed.token) });
+      }
     }
-    if (tokenRef.current) {
-      headers.set('Authorization', `Bearer ${tokenRef.current}`);
-    }
-    const res = await fetch(url, { ...options, headers });
+
     const json = (await res.json().catch(() => ({}))) as T & { error?: string };
     if (!res.ok) {
       throw new Error(json.error || `Error de servidor (${res.status})`);
@@ -274,12 +306,56 @@ export default function App() {
       .catch(() => {});
   }, [timeframe, apiFetch]);
 
-  // Real-time WebSocket Connection
+  const selectedSymbolRef = useRef(selectedSymbol);
+  selectedSymbolRef.current = selectedSymbol;
+  const timeframeRef = useRef(timeframe);
+  timeframeRef.current = timeframe;
+
+  // Real-time WebSocket Connection with serverless HTTP polling fallback (e.g. Vercel)
   useEffect(() => {
     if (!token) return;
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
     let closedByEffect = false;
+    let wsFailures = 0;
+
+    const applyUpdatedAssets = (updatedAssets: Asset[]) => {
+      setAssets(updatedAssets);
+      const activeAsset = updatedAssets.find((a) => a.symbol === selectedSymbolRef.current);
+      if (activeAsset) {
+        setCandles((prev) => {
+          if (prev.length === 0) return prev;
+          const next = [...prev];
+          const last = { ...next[next.length - 1] };
+          last.close = activeAsset.price;
+          last.high = Math.max(last.high, activeAsset.price);
+          last.low = Math.min(last.low, activeAsset.price);
+          next[next.length - 1] = last;
+          setSnapshot(computeTechnicalSnapshot(next));
+          return next;
+        });
+      }
+    };
+
+    const startHttpPolling = () => {
+      if (pollTimer) return;
+      pollTimer = setInterval(() => {
+        if (closedByEffect) return;
+        void Promise.all([
+          apiFetch<{ assets: Asset[] }>('/api/market/assets'),
+          apiFetch<{ signals: AssetSignal[] }>(
+            `/api/market/signals?timeframe=${timeframeRef.current}`,
+          ),
+        ])
+          .then(([assetsRes, signalsRes]) => {
+            if (closedByEffect) return;
+            applyUpdatedAssets(assetsRes.assets);
+            setSignals(signalsRes.signals);
+          })
+          .catch(() => {});
+      }, 4000);
+    };
 
     const connect = () => {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -288,29 +364,19 @@ export default function App() {
       ws = new WebSocket(url);
 
       ws.onopen = () => {
+        wsFailures = 0;
         setWsConnected(true);
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
       };
 
       ws.onmessage = (evt) => {
         try {
           const msg = JSON.parse(evt.data as string) as { event: string; data: unknown };
           if (msg.event === 'market:tick') {
-            const updatedAssets = msg.data as Asset[];
-            setAssets(updatedAssets);
-            const activeAsset = updatedAssets.find((a) => a.symbol === selectedSymbol);
-            if (activeAsset) {
-              setCandles((prev) => {
-                if (prev.length === 0) return prev;
-                const next = [...prev];
-                const last = { ...next[next.length - 1] };
-                last.close = activeAsset.price;
-                last.high = Math.max(last.high, activeAsset.price);
-                last.low = Math.min(last.low, activeAsset.price);
-                next[next.length - 1] = last;
-                setSnapshot(computeTechnicalSnapshot(next));
-                return next;
-              });
-            }
+            applyUpdatedAssets(msg.data as Asset[]);
           } else if (msg.event === 'market:signals') {
             setSignals(msg.data as AssetSignal[]);
           } else if (msg.event === 'workspace:sync') {
@@ -331,8 +397,13 @@ export default function App() {
 
       ws.onclose = () => {
         setWsConnected(false);
+        wsFailures += 1;
         if (!closedByEffect) {
-          reconnectTimer = setTimeout(connect, 2500);
+          if (wsFailures >= 2) {
+            startHttpPolling();
+          } else {
+            reconnectTimer = setTimeout(connect, 2500);
+          }
         }
       };
     };
@@ -342,9 +413,10 @@ export default function App() {
     return () => {
       closedByEffect = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (pollTimer) clearInterval(pollTimer);
       ws?.close();
     };
-  }, [token, selectedSymbol, playSignalChime, pushNotifications.notifyIfBackground]);
+  }, [token, apiFetch, playSignalChime, pushNotifications.notifyIfBackground]);
 
   const unreadCount = useMemo(
     () => workspace?.notifications.filter((n) => !n.read).length ?? 0,

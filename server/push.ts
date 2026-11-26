@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import * as webpush from 'web-push';
 
@@ -26,7 +27,9 @@ interface VapidKeyPair {
   privateKey: string;
 }
 
-const DATA_DIR = path.resolve(process.cwd(), '.data');
+const DATA_DIR = process.env.VERCEL
+  ? path.join(os.tmpdir(), 'vertice-bursatil-data')
+  : path.resolve(process.cwd(), '.data');
 const VAPID_FILE = path.join(DATA_DIR, '.vapid-keys.json');
 
 let cachedKeys: VapidKeyPair | null = null;

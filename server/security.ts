@@ -1,12 +1,20 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+
+function resolveWritableDataDir(): string {
+  if (process.env.VERCEL) {
+    return path.join(os.tmpdir(), 'vertice-bursatil-data');
+  }
+  return path.resolve(process.cwd(), '.data');
+}
 
 function loadOrCreateMasterSecret(envVarName: string, filename: string): string {
   const fromEnv = process.env[envVarName]?.trim();
   if (fromEnv) return fromEnv;
   try {
-    const dir = path.resolve(process.cwd(), '.data');
+    const dir = resolveWritableDataDir();
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     const filePath = path.join(dir, filename);
     if (fs.existsSync(filePath)) {
