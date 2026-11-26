@@ -1,0 +1,453 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import type {
+  AppNotification,
+  BiometricPasskey,
+  DeviceSession,
+  ExchangeConnection,
+  MarketAlert,
+  PortfolioPosition,
+  Transaction,
+  UserSecurityProfile,
+  WorkspaceState,
+} from '../src/lib/types';
+import { decryptSecret, encryptSecret, hashPassword, maskApiKey } from './security';
+import type { StoredPushSubscription } from './push';
+
+interface StoredExchange extends ExchangeConnection {
+  encryptedApiKey: string;
+  encryptedApiSecret: string;
+  encryptedIdentifier?: string;
+}
+
+export interface StoredUser {
+  userId: string;
+  email: string;
+  displayName: string;
+  passwordHash: string | null;
+  isDemo: boolean;
+  twoFactorEnabled: boolean;
+  totpSecret: string | null;
+  pendingTotpSecret: string | null;
+  biometricEnabled: boolean;
+  passkeys: (BiometricPasskey & { publicKeyHint: string })[];
+  vaultLocked: boolean;
+  riskProfile: UserSecurityProfile['riskProfile'];
+  theme: 'dark' | 'light';
+  autoSignalsEnabled?: boolean;
+  cashBalance: number;
+  positions: PortfolioPosition[];
+  transactions: Transaction[];
+  alerts: MarketAlert[];
+  notifications: AppNotification[];
+  exchanges: StoredExchange[];
+  devices: DeviceSession[];
+  pushSubscriptions?: StoredPushSubscription[];
+}
+
+interface StoreFile {
+  users: Record<string, StoredUser>;
+}
+
+const DATA_DIR = path.resolve(process.cwd(), '.data');
+const STORE_PATH = path.join(DATA_DIR, 'vault-store.json');
+
+export class VaultStore {
+  private data: StoreFile = { users: {} };
+
+  constructor() {
+    this.load();
+    this.ensureDemoUser();
+  }
+
+  private load() {
+    try {
+      if (fs.existsSync(STORE_PATH)) {
+        const raw = fs.readFileSync(STORE_PATH, 'utf8');
+        const parsed = JSON.parse(raw) as StoreFile;
+        if (parsed && typeof parsed.users === 'object') {
+          this.data = parsed;
+        }
+      }
+    } catch {
+      this.data = { users: {} };
+    }
+  }
+
+  public save() {
+    try {
+      if (!fs.existsSync(DATA_DIR)) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+      }
+      const tmp = `${STORE_PATH}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8');
+      fs.renameSync(tmp, STORE_PATH);
+    } catch {
+      // Ignore write failures in read-only edge scenarios
+    }
+  }
+
+  public ensureDemoUser(): StoredUser {
+    const existing = this.data.users['demo-vault'];
+    if (existing) {
+      // Clean legacy fake EX-1 dummy Binance key if present from prior boot
+      const hadFakeBinance = existing.exchanges.some(
+        (ex) => ex.id === 'EX-1' && ex.maskedKey.startsWith('bnb_'),
+      );
+      if (hadFakeBinance) {
+        existing.exchanges = existing.exchanges.filter((ex) => ex.id !== 'EX-1');
+        this.save();
+      }
+      return existing;
+    }
+
+    const now = Date.now();
+    const demo: StoredUser = {
+      userId: 'demo-vault',
+      email: 'operador@verticebursatil.io',
+      displayName: 'Portafolio Principal',
+      passwordHash: null,
+      isDemo: true,
+      twoFactorEnabled: false,
+      totpSecret: null,
+      pendingTotpSecret: null,
+      biometricEnabled: false,
+      passkeys: [],
+      vaultLocked: false,
+      riskProfile: 'Moderado',
+      theme: 'dark',
+      autoSignalsEnabled: true,
+      cashBalance: 28450.0,
+      positions: [
+        {
+          symbol: 'NVDA',
+          name: 'NVIDIA Corp.',
+          category: 'Acciones',
+          quantity: 45,
+          avgEntryPrice: 132.4,
+          stopLoss: 124.0,
+          takeProfit: 162.0,
+          exchangeSource: 'Alpaca Markets',
+          updatedAt: now - 86_400_000 * 3,
+        },
+        {
+          symbol: 'BTC-USD',
+          name: 'Bitcoin / USD',
+          category: 'Cripto',
+          quantity: 0.18,
+          avgEntryPrice: 88200.0,
+          stopLoss: 84000.0,
+          takeProfit: 102000.0,
+          exchangeSource: 'Binance Spot',
+          updatedAt: now - 86_400_000 * 2,
+        },
+        {
+          symbol: 'SPY',
+          name: 'SPDR S&P 500 ETF',
+          category: 'ETF',
+          quantity: 18,
+          avgEntryPrice: 576.5,
+          stopLoss: 555.0,
+          takeProfit: 625.0,
+          exchangeSource: 'Interactive Brokers',
+          updatedAt: now - 86_400_000 * 5,
+        },
+      ],
+      transactions: [
+        {
+          id: 'TX-9041',
+          timestamp: now - 86_400_000 * 5,
+          symbol: 'USD',
+          type: 'DEPÓSITO',
+          orderType: 'TRANSFER',
+          quantity: 1,
+          price: 55000,
+          total: 55000,
+          fee: 0,
+          exchange: 'Transferencia Bancaria SPEI/ACH',
+          notes: 'Fondeo inicial verificado en bóveda',
+        },
+        {
+          id: 'TX-9042',
+          timestamp: now - 86_400_000 * 5 + 3600_000,
+          symbol: 'SPY',
+          type: 'COMPRA',
+          orderType: 'LIMIT',
+          quantity: 18,
+          price: 576.5,
+          total: 10377,
+          fee: 2.5,
+          exchange: 'Interactive Brokers',
+          notes: 'Entrada núcleo índice S&P 500',
+        },
+        {
+          id: 'TX-9043',
+          timestamp: now - 86_400_000 * 3,
+          symbol: 'NVDA',
+          type: 'COMPRA',
+          orderType: 'LIMIT',
+          quantity: 45,
+          price: 132.4,
+          total: 5958,
+          fee: 1.95,
+          exchange: 'Alpaca Markets',
+          notes: 'Ruptura de EMA 20 con confirmación de volumen',
+        },
+        {
+          id: 'TX-9044',
+          timestamp: now - 86_400_000 * 2,
+          symbol: 'BTC-USD',
+          type: 'COMPRA',
+          orderType: 'MARKET',
+          quantity: 0.18,
+          price: 88200,
+          total: 15876,
+          fee: 15.88,
+          exchange: 'Binance Spot',
+          notes: 'Acumulación en soporte institucional',
+        },
+      ],
+      alerts: [
+        {
+          id: 'ALT-101',
+          symbol: 'NVDA',
+          indicator: 'RSI',
+          operator: 'BELOW',
+          threshold: 35,
+          active: true,
+          triggeredCount: 0,
+          createdAt: now - 86_400_000,
+          channel: 'App + Push',
+        },
+        {
+          id: 'ALT-102',
+          symbol: 'BTC-USD',
+          indicator: 'PRICE',
+          operator: 'ABOVE',
+          threshold: 98000,
+          active: true,
+          triggeredCount: 0,
+          createdAt: now - 43_200_000,
+          channel: 'App + Push',
+        },
+      ],
+      notifications: [
+        {
+          id: 'NOTIF-1',
+          title: 'Sincronización multi-dispositivo activa',
+          message: 'Tu bóveda está sincronizada en tiempo real con cifrado de extremo a extremo.',
+          severity: 'info',
+          createdAt: now - 1200_000,
+          read: false,
+        },
+      ],
+      exchanges: [
+        {
+          id: 'EX-2',
+          provider: 'Alpaca',
+          label: 'Alpaca Acciones EEUU',
+          mode: 'Paper',
+          maskedKey: maskApiKey('PKALPACA7744112299'),
+          encryptedApiKey: encryptSecret('PKALPACA7744112299'),
+          encryptedApiSecret: encryptSecret('SKALPACA_demo_0000'),
+          status: 'Verificado',
+          lastSyncAt: now - 3600_000,
+          autoSync: true,
+        },
+      ],
+      devices: [],
+    };
+
+    this.data.users[demo.userId] = demo;
+    this.save();
+    return demo;
+  }
+
+  public getUserById(userId: string): StoredUser | undefined {
+    return this.data.users[userId];
+  }
+
+  public getUserByEmail(email: string): StoredUser | undefined {
+    const normalized = email.trim().toLowerCase();
+    return Object.values(this.data.users).find((u) => u.email.toLowerCase() === normalized);
+  }
+
+  public createUser(email: string, displayName: string, password: string): StoredUser {
+    const userId = `usr-${crypto.randomUUID().slice(0, 8)}`;
+    const now = Date.now();
+    const user: StoredUser = {
+      userId,
+      email: email.trim().toLowerCase(),
+      displayName: displayName.trim() || email.split('@')[0],
+      passwordHash: hashPassword(password),
+      isDemo: false,
+      twoFactorEnabled: false,
+      totpSecret: null,
+      pendingTotpSecret: null,
+      biometricEnabled: false,
+      passkeys: [],
+      vaultLocked: false,
+      riskProfile: 'Moderado',
+      theme: 'dark',
+      autoSignalsEnabled: true,
+      cashBalance: 10000.0,
+      positions: [],
+      transactions: [
+        {
+          id: `TX-${Math.floor(1000 + Math.random() * 9000)}`,
+          timestamp: now,
+          symbol: 'USD',
+          type: 'DEPÓSITO',
+          orderType: 'TRANSFER',
+          quantity: 1,
+          price: 10000,
+          total: 10000,
+          fee: 0,
+          exchange: 'Bóveda Inicial',
+          notes: 'Capital inicial de cuenta personal',
+        },
+      ],
+      alerts: [],
+      notifications: [
+        {
+          id: `NOTIF-${crypto.randomUUID().slice(0, 6)}`,
+          title: 'Cuenta personal creada',
+          message: 'Activa la autenticación 2FA o biometría para blindar tus operaciones.',
+          severity: 'success',
+          createdAt: now,
+          read: false,
+        },
+      ],
+      exchanges: [],
+      devices: [],
+    };
+    this.data.users[userId] = user;
+    this.save();
+    return user;
+  }
+
+  public getAllUsers(): StoredUser[] {
+    return Object.values(this.data.users);
+  }
+
+  public upsertDevice(userId: string, device: DeviceSession) {
+    const user = this.data.users[userId];
+    if (!user) return;
+    const idx = user.devices.findIndex((d) => d.id === device.id);
+    if (idx >= 0) {
+      user.devices[idx] = device;
+    } else {
+      user.devices.unshift(device);
+      if (user.devices.length > 8) user.devices.pop();
+    }
+    this.save();
+  }
+
+  public markDeviceOffline(userId: string, deviceId: string) {
+    const user = this.data.users[userId];
+    if (!user) return;
+    const dev = user.devices.find((d) => d.id === deviceId);
+    if (dev) {
+      dev.online = false;
+      dev.lastActiveAt = Date.now();
+      this.save();
+    }
+  }
+
+  public upsertPushSubscription(userId: string, sub: StoredPushSubscription) {
+    const user = this.data.users[userId];
+    if (!user) return;
+    if (!Array.isArray(user.pushSubscriptions)) {
+      user.pushSubscriptions = [];
+    }
+    const idx = user.pushSubscriptions.findIndex((s) => s.endpoint === sub.endpoint);
+    if (idx >= 0) {
+      user.pushSubscriptions[idx] = sub;
+    } else {
+      user.pushSubscriptions.unshift(sub);
+      if (user.pushSubscriptions.length > 10) {
+        user.pushSubscriptions.pop();
+      }
+    }
+    this.save();
+  }
+
+  public removePushSubscription(userId: string, endpoint: string) {
+    const user = this.data.users[userId];
+    if (!user || !Array.isArray(user.pushSubscriptions)) return;
+    const next = user.pushSubscriptions.filter((s) => s.endpoint !== endpoint);
+    if (next.length !== user.pushSubscriptions.length) {
+      user.pushSubscriptions = next;
+      this.save();
+    }
+  }
+
+  public pruneExpiredPushSubscriptions(userId: string, expiredEndpoints: string[]) {
+    if (expiredEndpoints.length === 0) return;
+    const user = this.data.users[userId];
+    if (!user || !Array.isArray(user.pushSubscriptions)) return;
+    const expiredSet = new Set(expiredEndpoints);
+    const next = user.pushSubscriptions.filter((s) => !expiredSet.has(s.endpoint));
+    if (next.length !== user.pushSubscriptions.length) {
+      user.pushSubscriptions = next;
+      this.save();
+    }
+  }
+
+  public getDecryptedExchangeCredentials(
+    userId: string,
+    exchangeId: string,
+  ): { connection: StoredExchange; apiKey: string; apiSecret: string; identifier?: string } | null {
+    const user = this.data.users[userId];
+    if (!user) return null;
+    const ex = user.exchanges.find((e) => e.id === exchangeId);
+    if (!ex) return null;
+    const apiKey = decryptSecret(ex.encryptedApiKey);
+    const apiSecret = decryptSecret(ex.encryptedApiSecret);
+    if (!apiKey || !apiSecret) return null;
+    const identifier = ex.encryptedIdentifier ? decryptSecret(ex.encryptedIdentifier) ?? undefined : undefined;
+    return { connection: ex, apiKey, apiSecret, identifier };
+  }
+
+  public toPublicWorkspace(user: StoredUser): WorkspaceState {
+    return {
+      user: {
+        userId: user.userId,
+        email: user.email,
+        displayName: user.displayName,
+        isDemo: user.isDemo,
+        twoFactorEnabled: user.twoFactorEnabled,
+        biometricEnabled: user.biometricEnabled,
+        passkeys: user.passkeys.map(({ id, label, createdAt, lastUsedAt }) => ({
+          id,
+          label,
+          createdAt,
+          lastUsedAt,
+        })),
+        vaultLocked: user.vaultLocked,
+        riskProfile: user.riskProfile,
+        theme: user.theme,
+        autoSignalsEnabled: user.autoSignalsEnabled ?? true,
+      },
+      cashBalance: Number(user.cashBalance.toFixed(2)),
+      positions: user.positions,
+      transactions: user.transactions,
+      alerts: user.alerts,
+      notifications: user.notifications,
+      exchanges: user.exchanges.map(
+        ({ id, provider, label, mode, maskedKey, status, lastSyncAt, autoSync }) => ({
+          id,
+          provider,
+          label,
+          mode,
+          maskedKey,
+          status,
+          lastSyncAt,
+          autoSync,
+        }),
+      ),
+      devices: user.devices,
+    };
+  }
+}

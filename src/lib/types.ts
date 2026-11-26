@@ -1,0 +1,341 @@
+export type Timeframe = '1m' | '5m' | '15m' | '1H' | '1D';
+
+export type AssetCategory = 'Acciones' | 'ETF' | 'Cripto' | 'Divisas' | 'Materias Primas';
+
+export interface Asset {
+  symbol: string;
+  name: string;
+  category: AssetCategory;
+  exchange: string;
+  dataSource:
+    | 'Capital.com Demo'
+    | 'Capital.com Live'
+    | 'Binance Testnet'
+    | 'Binance Live'
+    | 'Simulador';
+  price: number;
+  open24h: number;
+  high24h: number;
+  low24h: number;
+  volume24h: number;
+  changePct: number;
+  decimals: number;
+  currency: string;
+}
+
+export interface Candle {
+  time: number; // Unix ms
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface BollingerPoint {
+  upper: number | null;
+  middle: number | null;
+  lower: number | null;
+}
+
+export interface MACDResult {
+  macd: (number | null)[];
+  signal: (number | null)[];
+  histogram: (number | null)[];
+}
+
+export interface TechnicalSnapshot {
+  price: number;
+  ema20: number | null;
+  ema50: number | null;
+  rsi14: number | null;
+  macd: number | null;
+  macdSignal: number | null;
+  macdHistogram: number | null;
+  bollingerUpper: number | null;
+  bollingerMiddle: number | null;
+  bollingerLower: number | null;
+  atr14: number | null;
+  support: number;
+  resistance: number;
+  trend: 'Alcista' | 'Bajista' | 'Neutral';
+  action: 'COMPRAR' | 'VENDER' | 'MANTENER';
+  confidence: number;
+  suggestedEntry: number;
+  suggestedStopLoss: number;
+  suggestedTakeProfit: number;
+  riskRewardRatio: number;
+  reasons: string[];
+}
+
+export interface AssetSignal {
+  symbol: string;
+  name: string;
+  category: AssetCategory;
+  exchange: string;
+  dataSource: Asset['dataSource'];
+  price: number;
+  changePct: number;
+  decimals: number;
+  action: 'COMPRAR' | 'VENDER' | 'MANTENER';
+  confidence: number;
+  trend: 'Alcista' | 'Bajista' | 'Neutral';
+  rsi14: number | null;
+  suggestedEntry: number;
+  suggestedStopLoss: number;
+  suggestedTakeProfit: number;
+  riskRewardRatio: number;
+  reasons: string[];
+  updatedAt: number;
+}
+
+export type OrderSide = 'BUY' | 'SELL';
+export type OrderType = 'MARKET' | 'LIMIT' | 'STOP';
+
+export interface PortfolioPosition {
+  symbol: string;
+  name: string;
+  category: AssetCategory;
+  quantity: number;
+  avgEntryPrice: number;
+  stopLoss?: number;
+  takeProfit?: number;
+  exchangeSource: string;
+  updatedAt: number;
+}
+
+export interface Transaction {
+  id: string;
+  timestamp: number;
+  symbol: string;
+  type: 'COMPRA' | 'VENTA' | 'DEPÓSITO' | 'RETIRO';
+  orderType: OrderType | 'TRANSFER';
+  quantity: number;
+  price: number;
+  total: number;
+  fee: number;
+  pnl?: number;
+  exchange: string;
+  notes: string;
+}
+
+export type AlertIndicator = 'PRICE' | 'RSI' | 'EMA20_CROSS' | 'MACD_CROSS' | 'CHANGE_PCT';
+export type AlertOperator = 'ABOVE' | 'BELOW' | 'CROSS_UP' | 'CROSS_DOWN';
+
+export interface MarketAlert {
+  id: string;
+  symbol: string;
+  indicator: AlertIndicator;
+  operator: AlertOperator;
+  threshold: number;
+  active: boolean;
+  triggeredCount: number;
+  lastTriggeredAt?: number;
+  createdAt: number;
+  channel: 'App + Push';
+}
+
+export interface AppNotification {
+  id: string;
+  title: string;
+  message: string;
+  symbol?: string;
+  severity: 'info' | 'success' | 'warning' | 'alert';
+  createdAt: number;
+  read: boolean;
+}
+
+export type BacktestStrategy = 'ema_crossover' | 'rsi_reversion' | 'macd_trend' | 'bollinger_breakout';
+
+export interface BacktestConfig {
+  symbol: string;
+  timeframe: Timeframe;
+  strategy: BacktestStrategy;
+  initialCapital: number;
+  positionSizePct: number;
+  stopLossPct: number;
+  takeProfitPct: number;
+  commissionPct: number;
+  candleCount: number;
+}
+
+export interface BacktestTrade {
+  id: number;
+  entryTime: number;
+  exitTime: number;
+  side: 'LONG';
+  entryPrice: number;
+  exitPrice: number;
+  quantity: number;
+  pnl: number;
+  returnPct: number;
+  reason: string;
+}
+
+export interface BacktestEquityPoint {
+  time: number;
+  equity: number;
+  drawdownPct: number;
+}
+
+export interface BacktestResult {
+  config: BacktestConfig;
+  finalEquity: number;
+  totalReturnPct: number;
+  maxDrawdownPct: number;
+  sharpeRatio: number;
+  winRatePct: number;
+  profitFactor: number;
+  totalTrades: number;
+  winningTrades: number;
+  losingTrades: number;
+  equityCurve: BacktestEquityPoint[];
+  trades: BacktestTrade[];
+}
+
+export interface NewsItem {
+  id: string;
+  title: string;
+  summary: string;
+  source: string;
+  publishedAt: number;
+  category: 'Acciones' | 'Cripto' | 'Macro' | 'Materias Primas';
+  symbols: string[];
+  sentiment: 'Positivo' | 'Negativo' | 'Neutral';
+  impact: 'Alto' | 'Medio' | 'Bajo';
+}
+
+export interface ExchangeConnection {
+  id: string;
+  provider: 'Capital.com' | 'Binance' | 'Interactive Brokers' | 'Alpaca' | 'Coinbase Pro' | 'Kraken';
+  label: string;
+  mode: 'Live' | 'Paper';
+  maskedKey: string;
+  status: 'Conectado' | 'Verificado' | 'Error';
+  lastSyncAt: number;
+  autoSync: boolean;
+}
+
+export interface CapitalAccountSummary {
+  accountId: string;
+  accountName: string;
+  accountType: string;
+  preferred: boolean;
+  currency: string;
+  balance: number;
+  deposit: number;
+  profitLoss: number;
+  available: number;
+}
+
+export interface CapitalPosition {
+  dealId: string;
+  epic: string;
+  instrumentName: string;
+  direction: 'BUY' | 'SELL';
+  size: number;
+  level: number;
+  bid: number;
+  offer: number;
+  upl: number;
+  currency: string;
+  stopLevel?: number;
+  profitLevel?: number;
+}
+
+export interface CapitalWorkingOrder {
+  dealId: string;
+  epic: string;
+  direction: 'BUY' | 'SELL';
+  orderSize: number;
+  orderLevel: number;
+  type: string;
+  currencyCode: string;
+}
+
+export interface CapitalLiveSnapshot {
+  exchange: {
+    id: string;
+    label: string;
+    mode: 'Paper' | 'Live';
+    maskedKey: string;
+    lastSyncAt: number;
+  };
+  accounts: CapitalAccountSummary[];
+  positions: CapitalPosition[];
+  workingOrders: CapitalWorkingOrder[];
+  syncedAt: number;
+}
+
+export interface BinanceBalance {
+  asset: string;
+  free: number;
+  locked: number;
+}
+
+export interface BinanceOpenOrder {
+  orderId: number;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  type: string;
+  price: number;
+  origQty: number;
+  executedQty: number;
+  status: string;
+  time: number;
+}
+
+export interface DeviceSession {
+  id: string;
+  name: string;
+  platform: string;
+  lastActiveAt: number;
+  online: boolean;
+}
+
+export interface BiometricPasskey {
+  id: string;
+  label: string;
+  createdAt: number;
+  lastUsedAt?: number;
+}
+
+export interface UserSecurityProfile {
+  userId: string;
+  email: string;
+  displayName: string;
+  isDemo: boolean;
+  twoFactorEnabled: boolean;
+  biometricEnabled: boolean;
+  passkeys: BiometricPasskey[];
+  vaultLocked: boolean;
+  riskProfile: 'Conservador' | 'Moderado' | 'Agresivo';
+  theme: 'dark' | 'light';
+  autoSignalsEnabled?: boolean;
+}
+
+export interface AIRecommendation {
+  symbol: string;
+  action: 'COMPRAR' | 'VENDER' | 'ESPERAR';
+  confidence: number;
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  riskReward: string;
+  suggestedAllocationPct: number;
+  thesis: string;
+  brokerSteps: string[];
+  riskWarning: string;
+  generatedAt: number;
+}
+
+export interface WorkspaceState {
+  user: UserSecurityProfile;
+  cashBalance: number;
+  positions: PortfolioPosition[];
+  transactions: Transaction[];
+  alerts: MarketAlert[];
+  notifications: AppNotification[];
+  exchanges: ExchangeConnection[];
+  devices: DeviceSession[];
+}

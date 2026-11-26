@@ -1,0 +1,6 @@
+{
+  "name": "Vértice Bursátil",
+  "description": "Terminal financiera con análisis técnico en tiempo real, alertas automáticas de indicadores, portafolio multi-dispositivo, backtesting avanzado, recomendaciones con IA y seguridad bancaria 2FA y biométrica.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

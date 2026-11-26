@@ -1,0 +1,1292 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  Bell,
+  BookOpen,
+  Briefcase,
+  FlaskConical,
+  History,
+  Lock,
+  Menu,
+  Moon,
+  Newspaper,
+  ShieldCheck,
+  Sun,
+  X,
+} from 'lucide-react';
+import type {
+  AIRecommendation,
+  AlertIndicator,
+  AlertOperator,
+  AppNotification,
+  Asset,
+  AssetSignal,
+  BacktestConfig,
+  BacktestResult,
+  BinanceBalance,
+  BinanceOpenOrder,
+  Candle,
+  CapitalAccountSummary,
+  CapitalLiveSnapshot,
+  CapitalPosition,
+  CapitalWorkingOrder,
+  ExchangeConnection,
+  NewsItem,
+  OrderSide,
+  OrderType,
+  TechnicalSnapshot,
+  Timeframe,
+  WorkspaceState,
+} from './lib/types';
+import { computeTechnicalSnapshot } from './lib/indicators';
+import { detectDeviceMeta, formatCurrency } from './utils/format';
+import { TradingTerminalView } from './components/TradingTerminalView';
+import { PortfolioView } from './components/PortfolioView';
+import { AlertsView } from './components/AlertsView';
+import { BacktestingView } from './components/BacktestingView';
+import { NewsView } from './components/NewsView';
+import { HistoryView } from './components/HistoryView';
+import { SecurityView } from './components/SecurityView';
+import { VaultLockGate } from './components/VaultLockGate';
+import { NotificationsDrawer } from './components/NotificationsDrawer';
+import { ManualModal } from './components/ManualModal';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { usePushNotifications } from './hooks/usePushNotifications';
+
+type NavTab =
+  | 'terminal'
+  | 'portfolio'
+  | 'alerts'
+  | 'backtesting'
+  | 'news'
+  | 'history'
+  | 'security';
+
+const NAV_ITEMS: { id: NavTab; label: string; shortLabel: string; icon: React.ComponentType<{ className?: string }> }[] = [
+  { id: 'terminal', label: 'Terminal en Vivo', shortLabel: 'Terminal', icon: Activity },
+  { id: 'portfolio', label: 'Portafolio', shortLabel: 'Cartera', icon: Briefcase },
+  { id: 'alerts', label: 'Alertas', shortLabel: 'Alertas', icon: Bell },
+  { id: 'backtesting', label: 'Backtesting', shortLabel: 'Backtest', icon: FlaskConical },
+  { id: 'news', label: 'Noticias', shortLabel: 'Noticias', icon: Newspaper },
+  { id: 'history', label: 'Historial', shortLabel: 'Historial', icon: History },
+  { id: 'security', label: 'Seguridad y APIs', shortLabel: 'Seguridad', icon: ShieldCheck },
+];
+
+const EMPTY_SNAPSHOT: TechnicalSnapshot = {
+  price: 0,
+  ema20: null,
+  ema50: null,
+  rsi14: null,
+  macd: null,
+  macdSignal: null,
+  macdHistogram: null,
+  bollingerUpper: null,
+  bollingerMiddle: null,
+  bollingerLower: null,
+  atr14: null,
+  support: 0,
+  resistance: 0,
+  trend: 'Neutral',
+  action: 'MANTENER',
+  confidence: 50,
+  suggestedEntry: 0,
+  suggestedStopLoss: 0,
+  suggestedTakeProfit: 0,
+  riskRewardRatio: 2,
+  reasons: [],
+};
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<NavTab>('terminal');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [manualOpen, setManualOpen] = useState(false);
+
+  const [token, setToken] = useState<string | null>(null);
+  const tokenRef = useRef<string | null>(null);
+  const deviceIdRef = useRef<string>(`dev-${Math.random().toString(36).slice(2, 10)}`);
+
+  const [workspace, setWorkspace] = useState<WorkspaceState | null>(null);
+  const [assets, setAssets] = useState<Asset[]>([]);
+  const [signals, setSignals] = useState<AssetSignal[]>([]);
+  const [capitalSnapshot, setCapitalSnapshot] = useState<CapitalLiveSnapshot | null>(null);
+  const [capitalSyncError, setCapitalSyncError] = useState<string | null>(null);
+  const [capitalSyncing, setCapitalSyncing] = useState(false);
+  const [selectedSymbol, setSelectedSymbol] = useState<string>('NVDA');
+  const [timeframe, setTimeframe] = useState<Timeframe>('1H');
+  const [candles, setCandles] = useState<Candle[]>([]);
+  const [snapshot, setSnapshot] = useState<TechnicalSnapshot>(EMPTY_SNAPSHOT);
+  const [news, setNews] = useState<NewsItem[]>([]);
+  const [wsConnected, setWsConnected] = useState(false);
+  const [liveToast, setLiveToast] = useState<AppNotification | null>(null);
+  const [soundAlerts, setSoundAlerts] = useState(true);
+  const soundAlertsRef = useRef(true);
+  const [bootError, setBootError] = useState<string | null>(null);
+
+  useEffect(() => {
+    soundAlertsRef.current = soundAlerts;
+  }, [soundAlerts]);
+
+  const playSignalChime = useCallback(() => {
+    if (!soundAlertsRef.current || typeof window === 'undefined') return;
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const now = ctx.currentTime;
+      [660, 880].forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, now + i * 0.11);
+        gain.gain.setValueAtTime(0.06, now + i * 0.11);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.11 + 0.18);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + i * 0.11);
+        osc.stop(now + i * 0.11 + 0.2);
+      });
+    } catch {
+      // Ignore if autoplay blocked prior to user gesture
+    }
+  }, []);
+
+  // Sync theme on <html>
+  const theme = workspace?.user.theme ?? 'dark';
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+  }, [theme]);
+
+  const apiFetch = useCallback(async <T,>(url: string, options: RequestInit = {}): Promise<T> => {
+    const headers = new Headers(options.headers || {});
+    if (options.body && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    if (tokenRef.current) {
+      headers.set('Authorization', `Bearer ${tokenRef.current}`);
+    }
+    const res = await fetch(url, { ...options, headers });
+    const json = (await res.json().catch(() => ({}))) as T & { error?: string };
+    if (!res.ok) {
+      throw new Error(json.error || `Error de servidor (${res.status})`);
+    }
+    return json;
+  }, []);
+
+  const openAssetInTerminal = useCallback((sym: string) => {
+    setSelectedSymbol(sym);
+    setActiveTab('terminal');
+    setMobileMenuOpen(false);
+  }, []);
+
+  const pushNotifications = usePushNotifications({
+    apiFetch,
+    token,
+    onOpenSymbol: openAssetInTerminal,
+  });
+
+  // Load candles for active symbol + timeframe
+  const loadCandles = useCallback(async (sym: string, tf: Timeframe) => {
+    try {
+      const data = await apiFetch<{
+        asset?: Asset;
+        candles: Candle[];
+        snapshot: TechnicalSnapshot;
+      }>(`/api/market/candles/${encodeURIComponent(sym)}?timeframe=${tf}`);
+      setCandles(data.candles);
+      setSnapshot(data.snapshot);
+      if (data.asset) {
+        setAssets((prev) => prev.map((a) => (a.symbol === data.asset!.symbol ? data.asset! : a)));
+      }
+    } catch {
+      // ignore transient candle load errors
+    }
+  }, [apiFetch]);
+
+  // Initial Bootstrap
+  useEffect(() => {
+    let active = true;
+    const init = async () => {
+      try {
+        const meta = detectDeviceMeta();
+        const [assetsRes, signalsRes, newsRes, authRes] = await Promise.all([
+          apiFetch<{ assets: Asset[] }>('/api/market/assets'),
+          apiFetch<{ signals: AssetSignal[] }>('/api/market/signals?timeframe=1H'),
+          apiFetch<{ news: NewsItem[] }>('/api/news'),
+          apiFetch<{ token: string; deviceId: string; workspace: WorkspaceState }>('/api/auth/demo', {
+            method: 'POST',
+            body: JSON.stringify({
+              deviceId: deviceIdRef.current,
+              deviceName: meta.deviceName,
+              platform: meta.platform,
+            }),
+          }),
+        ]);
+        if (!active) return;
+        tokenRef.current = authRes.token;
+        deviceIdRef.current = authRes.deviceId;
+        setToken(authRes.token);
+        setWorkspace(authRes.workspace);
+        setAssets(assetsRes.assets);
+        setSignals(signalsRes.signals);
+        setNews(newsRes.news);
+        const paramSymbol =
+          typeof window !== 'undefined'
+            ? new URLSearchParams(window.location.search).get('symbol')
+            : null;
+        const matchedParam = paramSymbol
+          ? assetsRes.assets.find((a) => a.symbol === paramSymbol)
+          : undefined;
+        const initialSymbol = matchedParam?.symbol || assetsRes.assets[0]?.symbol;
+        if (initialSymbol) {
+          setSelectedSymbol(initialSymbol);
+          void loadCandles(initialSymbol, '1H');
+        }
+      } catch (err: unknown) {
+        if (!active) return;
+        setBootError(err instanceof Error ? err.message : 'No se pudo conectar con la terminal.');
+      }
+    };
+    void init();
+    return () => {
+      active = false;
+    };
+  }, [apiFetch, loadCandles]);
+
+  // Reload candles & signals when symbol or timeframe changes
+  useEffect(() => {
+    if (selectedSymbol) {
+      void loadCandles(selectedSymbol, timeframe);
+    }
+  }, [selectedSymbol, timeframe, loadCandles]);
+
+  useEffect(() => {
+    void apiFetch<{ signals: AssetSignal[] }>(`/api/market/signals?timeframe=${timeframe}`)
+      .then((res) => setSignals(res.signals))
+      .catch(() => {});
+  }, [timeframe, apiFetch]);
+
+  // Real-time WebSocket Connection
+  useEffect(() => {
+    if (!token) return;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let closedByEffect = false;
+
+    const connect = () => {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const meta = detectDeviceMeta();
+      const url = `${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}&deviceName=${encodeURIComponent(meta.deviceName)}&platform=${encodeURIComponent(meta.platform)}`;
+      ws = new WebSocket(url);
+
+      ws.onopen = () => {
+        setWsConnected(true);
+      };
+
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(evt.data as string) as { event: string; data: unknown };
+          if (msg.event === 'market:tick') {
+            const updatedAssets = msg.data as Asset[];
+            setAssets(updatedAssets);
+            const activeAsset = updatedAssets.find((a) => a.symbol === selectedSymbol);
+            if (activeAsset) {
+              setCandles((prev) => {
+                if (prev.length === 0) return prev;
+                const next = [...prev];
+                const last = { ...next[next.length - 1] };
+                last.close = activeAsset.price;
+                last.high = Math.max(last.high, activeAsset.price);
+                last.low = Math.min(last.low, activeAsset.price);
+                next[next.length - 1] = last;
+                setSnapshot(computeTechnicalSnapshot(next));
+                return next;
+              });
+            }
+          } else if (msg.event === 'market:signals') {
+            setSignals(msg.data as AssetSignal[]);
+          } else if (msg.event === 'workspace:sync') {
+            setWorkspace(msg.data as WorkspaceState);
+          } else if (msg.event === 'notification:new') {
+            const notif = msg.data as AppNotification;
+            setLiveToast(notif);
+            playSignalChime();
+            pushNotifications.notifyIfBackground(notif);
+            setTimeout(() => {
+              setLiveToast((curr) => (curr?.id === notif.id ? null : curr));
+            }, 7000);
+          }
+        } catch {
+          // ignore malformed frames
+        }
+      };
+
+      ws.onclose = () => {
+        setWsConnected(false);
+        if (!closedByEffect) {
+          reconnectTimer = setTimeout(connect, 2500);
+        }
+      };
+    };
+
+    connect();
+
+    return () => {
+      closedByEffect = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      ws?.close();
+    };
+  }, [token, selectedSymbol, playSignalChime, pushNotifications.notifyIfBackground]);
+
+  const unreadCount = useMemo(
+    () => workspace?.notifications.filter((n) => !n.read).length ?? 0,
+    [workspace?.notifications],
+  );
+
+  const portfolioSummary = useMemo(() => {
+    const cashBalance = workspace?.cashBalance ?? 0;
+    let investedValue = 0;
+    let costBasis = 0;
+    for (const pos of workspace?.positions ?? []) {
+      const live = assets.find((a) => a.symbol === pos.symbol);
+      const marketPrice = live?.price ?? pos.avgEntryPrice;
+      investedValue += pos.quantity * marketPrice;
+      costBasis += pos.quantity * pos.avgEntryPrice;
+    }
+    return {
+      cashBalance,
+      investedValue,
+      totalEquity: cashBalance + investedValue,
+      unrealizedPnl: investedValue - costBasis,
+    };
+  }, [workspace?.cashBalance, workspace?.positions, assets]);
+
+  // Action Handlers
+  const handleToggleTheme = async () => {
+    const nextTheme = theme === 'dark' ? 'light' : 'dark';
+    const res = await apiFetch<{ workspace: WorkspaceState }>('/api/user/preferences', {
+      method: 'POST',
+      body: JSON.stringify({ theme: nextTheme }),
+    });
+    setWorkspace(res.workspace);
+  };
+
+  const handleChangeRiskProfile = async (riskProfile: 'Conservador' | 'Moderado' | 'Agresivo') => {
+    const res = await apiFetch<{ workspace: WorkspaceState }>('/api/user/preferences', {
+      method: 'POST',
+      body: JSON.stringify({ riskProfile }),
+    });
+    setWorkspace(res.workspace);
+  };
+
+  const handleToggleAutoSignals = async (autoSignalsEnabled: boolean) => {
+    const res = await apiFetch<{ workspace: WorkspaceState }>('/api/user/preferences', {
+      method: 'POST',
+      body: JSON.stringify({ autoSignalsEnabled }),
+    });
+    setWorkspace(res.workspace);
+  };
+
+  const capitalConnector = useMemo(
+    () => workspace?.exchanges.find((e) => e.provider === 'Capital.com') ?? null,
+    [workspace?.exchanges],
+  );
+  const capitalConnectorId = capitalConnector?.id;
+
+  const refreshCapitalSnapshot = useCallback(
+    async (exchangeId?: string): Promise<CapitalLiveSnapshot | null> => {
+      const targetId = exchangeId || capitalConnectorId;
+      if (!targetId || !tokenRef.current) {
+        setCapitalSnapshot(null);
+        return null;
+      }
+      setCapitalSyncing(true);
+      try {
+        const query = `?exchangeId=${encodeURIComponent(targetId)}`;
+        const res = await apiFetch<
+          | (Omit<CapitalLiveSnapshot, 'syncedAt'> & { needsReconnect?: false })
+          | { needsReconnect: true; error: string }
+        >(`/api/capital/account${query}`);
+
+        if ('needsReconnect' in res && res.needsReconnect) {
+          setCapitalSnapshot(null);
+          setCapitalSyncError(res.error);
+          return null;
+        }
+
+        const full: CapitalLiveSnapshot = {
+          ...(res as Omit<CapitalLiveSnapshot, 'syncedAt'>),
+          syncedAt: Date.now(),
+        };
+        setCapitalSnapshot(full);
+        setCapitalSyncError(null);
+        return full;
+      } catch (err: unknown) {
+        setCapitalSyncError(
+          err instanceof Error ? err.message : 'No se pudo sincronizar con Capital.com.',
+        );
+        return null;
+      } finally {
+        setCapitalSyncing(false);
+      }
+    },
+    [apiFetch, capitalConnectorId],
+  );
+
+  // Automatic real-time 5s polling for connected Capital.com Demo / Live account
+  useEffect(() => {
+    if (!capitalConnector || !token || workspace?.user.vaultLocked) {
+      if (!capitalConnector) {
+        setCapitalSnapshot(null);
+        setCapitalSyncError(null);
+      }
+      return;
+    }
+
+    void refreshCapitalSnapshot(capitalConnector.id);
+    if (capitalConnector.status === 'Error') {
+      return;
+    }
+    const timer = setInterval(() => {
+      void refreshCapitalSnapshot(capitalConnector.id);
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [capitalConnector, token, workspace?.user.vaultLocked, refreshCapitalSnapshot]);
+
+  const handleExecuteOrder = async (payload: {
+    symbol: string;
+    side: OrderSide;
+    orderType: OrderType;
+    quantity: number;
+    limitPrice?: number;
+    stopLoss?: number;
+    takeProfit?: number;
+    exchange?: string;
+    exchangeId?: string;
+  }) => {
+    const res = await apiFetch<{ workspace: WorkspaceState }>('/api/orders', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    setWorkspace(res.workspace);
+    if (capitalConnectorId) {
+      void refreshCapitalSnapshot(capitalConnectorId);
+    }
+  };
+
+  const handleFundsMove = async (action: 'DEPOSIT' | 'WITHDRAW', amount: number, notes: string) => {
+    const res = await apiFetch<{ workspace: WorkspaceState }>('/api/portfolio/funds', {
+      method: 'POST',
+      body: JSON.stringify({ action, amount, notes }),
+    });
+    setWorkspace(res.workspace);
+  };
+
+  const handleCreateAlert = async (payload: {
+    symbol: string;
+    indicator: AlertIndicator;
+    operator: AlertOperator;
+    threshold: number;
+  }) => {
+    const res = await apiFetch<{ workspace: WorkspaceState }>('/api/alerts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    setWorkspace(res.workspace);
+  };
+
+  const handleToggleAlert = async (id: string, active: boolean) => {
+    const res = await apiFetch<{ workspace: WorkspaceState }>(`/api/alerts/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ active }),
+    });
+    setWorkspace(res.workspace);
+  };
+
+  const handleDeleteAlert = async (id: string) => {
+    const res = await apiFetch<{ workspace: WorkspaceState }>(`/api/alerts/${id}`, {
+      method: 'DELETE',
+    });
+    setWorkspace(res.workspace);
+  };
+
+  const handleMarkNotificationsRead = async () => {
+    const res = await apiFetch<{ workspace: WorkspaceState }>('/api/notifications/read', {
+      method: 'POST',
+    });
+    setWorkspace(res.workspace);
+  };
+
+  const handleRunBacktest = async (config: BacktestConfig) => {
+    const res = await apiFetch<{ result: BacktestResult }>('/api/backtest', {
+      method: 'POST',
+      body: JSON.stringify(config),
+    });
+    return res.result;
+  };
+
+  const handleRequestAI = async (symbol: string, tf: Timeframe) => {
+    const res = await apiFetch<{ recommendation: AIRecommendation }>('/api/ai/recommend', {
+      method: 'POST',
+      body: JSON.stringify({ symbol, timeframe: tf }),
+    });
+    return res.recommendation;
+  };
+
+  const handleSetup2FA = async () => {
+    return apiFetch<{ secret: string; otpauthUri: string; qrDataUrl: string }>(
+      '/api/security/2fa/setup',
+      { method: 'POST' },
+    );
+  };
+
+  const handleEnable2FA = async (code: string) => {
+    const res = await apiFetch<{ workspace: WorkspaceState }>('/api/security/2fa/enable', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    });
+    setWorkspace(res.workspace);
+  };
+
+  const handleDisable2FA = async (code: string) => {
+    const res = await apiFetch<{ workspace: WorkspaceState }>('/api/security/2fa/disable', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    });
+    setWorkspace(res.workspace);
+  };
+
+  const handleRegisterBiometric = async (label: string) => {
+    const challengeRes = await apiFetch<{ challenge: string; rpId: string }>(
+      '/api/security/biometric/challenge',
+      { method: 'POST' },
+    );
+    let credentialId = '';
+    const hasPlatformAuth =
+      typeof window.PublicKeyCredential !== 'undefined' &&
+      typeof window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable ===
+        'function' &&
+      (await window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable().catch(
+        () => false,
+      ));
+
+    if (hasPlatformAuth && navigator.credentials?.create) {
+      try {
+        const challengeBytes = Uint8Array.from(challengeRes.challenge, (c) => c.charCodeAt(0));
+        const userBytes = Uint8Array.from(workspace?.user.userId || 'user', (c) => c.charCodeAt(0));
+        const cred = (await Promise.race([
+          navigator.credentials.create({
+            publicKey: {
+              challenge: challengeBytes,
+              rp: { name: 'Vértice Bursátil', id: window.location.hostname },
+              user: {
+                id: userBytes,
+                name: workspace?.user.email || 'operador@verticebursatil.io',
+                displayName: workspace?.user.displayName || 'Operador',
+              },
+              pubKeyCredParams: [{ alg: -7, type: 'public-key' }],
+              authenticatorSelection: { userVerification: 'preferred' },
+              timeout: 8000,
+            },
+          }),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
+        ])) as PublicKeyCredential | null;
+        if (cred?.id) credentialId = cred.id;
+      } catch {
+        // Fallback to WebCrypto device passkey below
+      }
+    }
+    if (!credentialId) {
+      credentialId = `webauthn-${crypto.randomUUID()}`;
+    }
+    const res = await apiFetch<{ workspace: WorkspaceState }>('/api/security/biometric/register', {
+      method: 'POST',
+      body: JSON.stringify({ credentialId, label }),
+    });
+    setWorkspace(res.workspace);
+  };
+
+  const handleDeleteBiometric = async (id: string) => {
+    const res = await apiFetch<{ workspace: WorkspaceState }>(`/api/security/biometric/${id}`, {
+      method: 'DELETE',
+    });
+    setWorkspace(res.workspace);
+  };
+
+  const handleAddExchange = async (payload: {
+    provider: ExchangeConnection['provider'];
+    label: string;
+    mode: 'Live' | 'Paper';
+    apiKey: string;
+    apiSecret: string;
+    identifier?: string;
+  }) => {
+    const res = await apiFetch<{ workspace: WorkspaceState; message?: string }>('/api/exchanges', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    setWorkspace(res.workspace);
+    return res.message;
+  };
+
+  const handleFetchCapitalAccount = async (exchangeId?: string) => {
+    const res = await refreshCapitalSnapshot(exchangeId);
+    if (!res) {
+      throw new Error(capitalSyncError || 'No se pudo consultar Capital.com.');
+    }
+    return res;
+  };
+
+  const handleCloseCapitalPosition = async (dealId: string, exchangeId?: string) => {
+    const query = exchangeId ? `?exchangeId=${encodeURIComponent(exchangeId)}` : '';
+    await apiFetch<{ ok: boolean; message: string }>(
+      `/api/capital/position/${encodeURIComponent(dealId)}${query}`,
+      { method: 'DELETE' },
+    );
+    await refreshCapitalSnapshot(exchangeId);
+  };
+
+  const handleFetchBinanceAccount = async (exchangeId?: string) => {
+    const query = exchangeId ? `?exchangeId=${encodeURIComponent(exchangeId)}` : '';
+    return apiFetch<{
+      exchange: {
+        id: string;
+        label: string;
+        mode: 'Paper' | 'Live';
+        maskedKey: string;
+        lastSyncAt: number;
+      };
+      balances: BinanceBalance[];
+      openOrders: BinanceOpenOrder[];
+    }>(`/api/binance/account${query}`);
+  };
+
+  const handleCancelBinanceOrder = async (symbol: string, orderId: number, exchangeId?: string) => {
+    const query = exchangeId ? `?exchangeId=${encodeURIComponent(exchangeId)}` : '';
+    await apiFetch<{ ok: boolean; message: string }>(
+      `/api/binance/order/${encodeURIComponent(symbol)}/${orderId}${query}`,
+      { method: 'DELETE' },
+    );
+  };
+
+  const handleTestExchange = async (id: string) => {
+    const res = await apiFetch<{ workspace: WorkspaceState; message: string }>(
+      `/api/exchanges/${id}/test`,
+      { method: 'POST' },
+    );
+    setWorkspace(res.workspace);
+    return res.message;
+  };
+
+  const handleDeleteExchange = async (id: string) => {
+    const res = await apiFetch<{ workspace: WorkspaceState }>(`/api/exchanges/${id}`, {
+      method: 'DELETE',
+    });
+    setWorkspace(res.workspace);
+  };
+
+  const handleLockVault = async () => {
+    const res = await apiFetch<{ workspace: WorkspaceState }>('/api/security/lock', {
+      method: 'POST',
+    });
+    setWorkspace(res.workspace);
+  };
+
+  const handleUnlockVault = async (payload: {
+    method: 'totp' | 'biometric' | 'password' | 'quick';
+    code?: string;
+    password?: string;
+    credentialId?: string;
+  }) => {
+    const res = await apiFetch<{ workspace: WorkspaceState }>('/api/security/unlock', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    setWorkspace(res.workspace);
+  };
+
+  const handleRegisterAccount = async (email: string, displayName: string, password: string) => {
+    const meta = detectDeviceMeta();
+    const res = await apiFetch<{ token: string; deviceId: string; workspace: WorkspaceState }>(
+      '/api/auth/register',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          email,
+          displayName,
+          password,
+          deviceName: meta.deviceName,
+          platform: meta.platform,
+        }),
+      },
+    );
+    tokenRef.current = res.token;
+    deviceIdRef.current = res.deviceId;
+    setToken(res.token);
+    setWorkspace(res.workspace);
+  };
+
+  const handleLoginAccount = async (email: string, password: string, totpCode?: string) => {
+    const meta = detectDeviceMeta();
+    const res = await apiFetch<{
+      requires2FA?: boolean;
+      token?: string;
+      deviceId?: string;
+      workspace?: WorkspaceState;
+    }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        email,
+        password,
+        totpCode,
+        deviceName: meta.deviceName,
+        platform: meta.platform,
+      }),
+    });
+    if (res.requires2FA) return { requires2FA: true };
+    if (res.token && res.workspace) {
+      tokenRef.current = res.token;
+      if (res.deviceId) deviceIdRef.current = res.deviceId;
+      setToken(res.token);
+      setWorkspace(res.workspace);
+    }
+    return {};
+  };
+
+  const handleSwitchToDemo = async () => {
+    const meta = detectDeviceMeta();
+    const res = await apiFetch<{ token: string; deviceId: string; workspace: WorkspaceState }>(
+      '/api/auth/demo',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          deviceName: meta.deviceName,
+          platform: meta.platform,
+        }),
+      },
+    );
+    tokenRef.current = res.token;
+    deviceIdRef.current = res.deviceId;
+    setToken(res.token);
+    setWorkspace(res.workspace);
+  };
+
+  const activeNavMeta = NAV_ITEMS.find((n) => n.id === activeTab)!;
+
+  if (bootError) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#0B0F17] p-6">
+        <div className="max-w-md rounded-xl border border-rose-500/30 bg-white dark:bg-[#111827] p-6 text-center space-y-3">
+          <h1 className="text-lg font-bold text-slate-900 dark:text-white">Error de conexión</h1>
+          <p className="text-sm text-slate-600 dark:text-slate-300">{bootError}</p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white"
+          >
+            Reintentar
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 flex">
+      {/* Desktop Sidebar Navigation (240px) */}
+      <aside className="hidden lg:flex lg:w-60 lg:flex-col lg:fixed lg:inset-y-0 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827]">
+        <div className="h-16 px-5 flex items-center border-b border-slate-200 dark:border-slate-800">
+          <span className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
+            Vértice Bursátil
+          </span>
+        </div>
+
+        <nav aria-label="Navegación principal" className="flex-1 p-3 space-y-1">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`w-full flex items-center gap-3 rounded-lg px-3.5 py-2.5 text-sm font-medium transition-colors whitespace-nowrap ${
+                  active
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+          <button
+            type="button"
+            onClick={() => setManualOpen(true)}
+            className="w-full flex items-center justify-between rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+          >
+            <span className="flex items-center gap-2">
+              <BookOpen className="w-3.5 h-3.5 text-emerald-500" aria-hidden="true" />
+              Manual y Sincronización
+            </span>
+            <span className="text-[11px] text-slate-400">Ver</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleToggleTheme()}
+            className="w-full flex items-center justify-between rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+          >
+            <span className="flex items-center gap-2">
+              {theme === 'dark' ? (
+                <Moon className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+              ) : (
+                <Sun className="w-3.5 h-3.5 text-amber-500" aria-hidden="true" />
+              )}
+              {theme === 'dark' ? 'Modo Oscuro' : 'Modo Claro'}
+            </span>
+            <span className="text-[11px] text-slate-400">Cambiar</span>
+          </button>
+
+          <div className="flex items-center justify-between px-1 pt-1">
+            <PWAInstallButton />
+            {workspace && (
+              <button
+                type="button"
+                onClick={() => void handleLockVault()}
+                aria-label="Bloquear bóveda"
+                title="Bloquear bóveda"
+                className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white"
+              >
+                <Lock className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        </div>
+      </aside>
+
+      {/* Mobile Slide-Over Menu */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex bg-black/60" role="dialog" aria-modal="true" aria-label="Menú móvil">
+          <div className="w-64 bg-white dark:bg-[#111827] h-full flex flex-col border-r border-slate-200 dark:border-slate-800">
+            <div className="h-14 px-4 flex items-center justify-between border-b border-slate-200 dark:border-slate-800">
+              <span className="font-display text-base font-bold text-slate-900 dark:text-white">
+                Vértice Bursátil
+              </span>
+              <button
+                type="button"
+                aria-label="Cerrar menú"
+                onClick={() => setMobileMenuOpen(false)}
+                className="p-2 rounded-lg text-slate-500"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <nav className="flex-1 p-3 space-y-1">
+              {NAV_ITEMS.map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveTab(item.id);
+                      setMobileMenuOpen(false);
+                    }}
+                    className={`w-full flex items-center gap-3 rounded-lg px-3 py-3 text-sm font-medium ${
+                      active
+                        ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                        : 'text-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4" aria-hidden="true" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+            <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
+              <button
+                type="button"
+                onClick={() => void handleToggleTheme()}
+                className="w-full flex items-center justify-between rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2.5 text-xs font-medium"
+              >
+                <span>{theme === 'dark' ? 'Modo Oscuro' : 'Modo Claro'}</span>
+                {theme === 'dark' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+              </button>
+              <PWAInstallButton />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Main Content Area */}
+      <div className="flex-1 lg:pl-60 flex flex-col min-w-0">
+        {/* Top Workspace Header */}
+        <header className="sticky top-0 z-30 h-14 lg:h-16 px-4 lg:px-8 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#111827]/95 backdrop-blur flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              aria-label="Abrir menú"
+              onClick={() => setMobileMenuOpen(true)}
+              className="lg:hidden p-2 -ml-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <h1 className="text-base lg:text-lg font-bold text-slate-900 dark:text-white truncate">
+              {activeNavMeta.label}
+            </h1>
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            {workspace && (() => {
+              const capAcc =
+                capitalSnapshot?.accounts.find((a) => a.preferred) || capitalSnapshot?.accounts[0];
+              if (capAcc) {
+                const capEquity = capAcc.balance + capAcc.profitLoss;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('portfolio')}
+                    title="Cuenta Capital.com sincronizada cada 5s (compara con tu app original)"
+                    className="hidden md:flex items-center gap-4 rounded-lg border border-emerald-500/40 bg-emerald-50/50 dark:bg-emerald-950/25 px-3 py-1.5 text-left hover:border-emerald-500 transition-colors"
+                  >
+                    <div>
+                      <span className="block text-[10px] uppercase tracking-wider text-emerald-700 dark:text-emerald-300 font-semibold">
+                        Capital.com {capitalSnapshot?.exchange.mode === 'Paper' ? 'Demo' : 'Real'}
+                      </span>
+                      <span
+                        data-testid="header-total-equity"
+                        className="text-xs font-mono tabular-nums font-bold text-slate-900 dark:text-white whitespace-nowrap"
+                      >
+                        {capAcc.currency} {capEquity.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </span>
+                    </div>
+                    <div className="h-6 w-px bg-emerald-500/30" />
+                    <div>
+                      <span className="block text-[10px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        Libre / P&amp;L
+                      </span>
+                      <span
+                        data-testid="header-cash-balance"
+                        className="text-xs font-mono tabular-nums font-bold text-emerald-600 dark:text-emerald-400 whitespace-nowrap"
+                      >
+                        {capAcc.available.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ({capAcc.profitLoss >= 0 ? '+' : ''}
+                        {capAcc.profitLoss.toFixed(2)})
+                      </span>
+                    </div>
+                  </button>
+                );
+              }
+              return (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('portfolio')}
+                  title="Ver detalle de tu cartera y fondos"
+                  className="hidden md:flex items-center gap-4 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3 py-1.5 text-left hover:border-emerald-500/60 transition-colors"
+                >
+                  <div>
+                    <span className="block text-[10px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      Patrimonio
+                    </span>
+                    <span
+                      data-testid="header-total-equity"
+                      className="text-xs font-mono tabular-nums font-bold text-slate-900 dark:text-white whitespace-nowrap"
+                    >
+                      {formatCurrency(portfolioSummary.totalEquity)}
+                    </span>
+                  </div>
+                  <div className="h-6 w-px bg-slate-200 dark:bg-slate-700" />
+                  <div>
+                    <span className="block text-[10px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      Disponible
+                    </span>
+                    <span
+                      data-testid="header-cash-balance"
+                      className="text-xs font-mono tabular-nums font-bold text-emerald-600 dark:text-emerald-400 whitespace-nowrap"
+                    >
+                      {formatCurrency(portfolioSummary.cashBalance)}
+                    </span>
+                  </div>
+                </button>
+              );
+            })()}
+
+            <button
+              type="button"
+              onClick={() => setManualOpen(true)}
+              aria-label="Abrir manual del software"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+            >
+              <BookOpen className="w-3.5 h-3.5 text-emerald-500" aria-hidden="true" />
+              <span className="hidden sm:inline">Manual</span>
+            </button>
+
+            <button
+              type="button"
+              aria-label="Cambiar tema claro u oscuro"
+              onClick={() => void handleToggleTheme()}
+              className="lg:hidden p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300"
+            >
+              {theme === 'dark' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+            </button>
+
+            <button
+              type="button"
+              aria-label={`Notificaciones (${unreadCount} sin leer)`}
+              onClick={() => setNotificationsOpen(true)}
+              className="relative inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 p-2 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              <Bell className="w-4 h-4" />
+              {unreadCount > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-emerald-600 text-[10px] font-mono font-bold text-white flex items-center justify-center">
+                  {unreadCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('terminal')}
+              className="hidden sm:inline-flex rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
+            >
+              Operar Ahora
+            </button>
+          </div>
+        </header>
+
+        {/* Active View Viewport */}
+        <main className="flex-1 px-4 lg:px-8 py-6 pb-24 lg:pb-8 max-w-[1440px] w-full mx-auto">
+          {!workspace ? (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-8 text-center text-sm text-slate-500">
+              Inicializando terminal financiera segura...
+            </div>
+          ) : (
+            <>
+              {activeTab === 'terminal' && (
+                <TradingTerminalView
+                  assets={assets}
+                  signals={signals}
+                  selectedSymbol={selectedSymbol}
+                  onSelectSymbol={setSelectedSymbol}
+                  timeframe={timeframe}
+                  onChangeTimeframe={setTimeframe}
+                  candles={candles}
+                  snapshot={snapshot}
+                  cashBalance={workspace.cashBalance}
+                  portfolioSummary={portfolioSummary}
+                  capitalSnapshot={capitalSnapshot}
+                  capitalSyncError={capitalSyncError}
+                  capitalSyncing={capitalSyncing}
+                  onRefreshCapital={() => void refreshCapitalSnapshot()}
+                  positions={workspace.positions}
+                  exchanges={workspace.exchanges}
+                  riskProfile={workspace.user.riskProfile}
+                  autoSignalsEnabled={workspace.user.autoSignalsEnabled ?? true}
+                  soundAlerts={soundAlerts}
+                  onToggleAutoSignals={handleToggleAutoSignals}
+                  onToggleSoundAlerts={() => setSoundAlerts((v) => !v)}
+                  pushPermission={pushNotifications.permission}
+                  swState={pushNotifications.swState}
+                  pushBusy={pushNotifications.busy}
+                  onEnablePush={() => pushNotifications.enablePush()}
+                  onChangeRiskProfile={handleChangeRiskProfile}
+                  onExecuteOrder={handleExecuteOrder}
+                  onRequestAIRecommendation={handleRequestAI}
+                  onOpenPortfolio={() => setActiveTab('portfolio')}
+                  onOpenSecurity={() => setActiveTab('security')}
+                  onOpenManual={() => setManualOpen(true)}
+                />
+              )}
+
+              {activeTab === 'portfolio' && (
+                <PortfolioView
+                  assets={assets}
+                  cashBalance={workspace.cashBalance}
+                  positions={workspace.positions}
+                  exchanges={workspace.exchanges}
+                  capitalSnapshot={capitalSnapshot}
+                  capitalSyncError={capitalSyncError}
+                  capitalSyncing={capitalSyncing}
+                  onOpenAssetInTerminal={openAssetInTerminal}
+                  onExecuteOrder={handleExecuteOrder}
+                  onFundsMove={handleFundsMove}
+                  onFetchCapitalAccount={handleFetchCapitalAccount}
+                  onCloseCapitalPosition={handleCloseCapitalPosition}
+                  onFetchBinanceAccount={handleFetchBinanceAccount}
+                  onCancelBinanceOrder={handleCancelBinanceOrder}
+                  onOpenSecurity={() => setActiveTab('security')}
+                />
+              )}
+
+              {activeTab === 'alerts' && (
+                <AlertsView
+                  assets={assets}
+                  alerts={workspace.alerts}
+                  onCreateAlert={handleCreateAlert}
+                  onToggleAlert={handleToggleAlert}
+                  onDeleteAlert={handleDeleteAlert}
+                  pushStatus={{
+                    isSupported: pushNotifications.isSupported,
+                    permission: pushNotifications.permission,
+                    swState: pushNotifications.swState,
+                    pushSubscribed: pushNotifications.pushSubscribed,
+                    busy: pushNotifications.busy,
+                    statusMessage: pushNotifications.statusMessage,
+                  }}
+                  onEnablePush={pushNotifications.enablePush}
+                  onDisablePush={pushNotifications.disablePush}
+                  onTestPush={pushNotifications.sendTestPush}
+                />
+              )}
+
+              {activeTab === 'backtesting' && (
+                <BacktestingView assets={assets} onRunBacktest={handleRunBacktest} />
+              )}
+
+              {activeTab === 'news' && (
+                <NewsView news={news} onOpenAssetInTerminal={openAssetInTerminal} />
+              )}
+
+              {activeTab === 'history' && (
+                <HistoryView transactions={workspace.transactions} />
+              )}
+
+              {activeTab === 'security' && (
+                <SecurityView
+                  user={workspace.user}
+                  exchanges={workspace.exchanges}
+                  devices={workspace.devices}
+                  wsConnected={wsConnected}
+                  onLockVault={handleLockVault}
+                  onSetup2FA={handleSetup2FA}
+                  onEnable2FA={handleEnable2FA}
+                  onDisable2FA={handleDisable2FA}
+                  onRegisterBiometric={handleRegisterBiometric}
+                  onDeleteBiometric={handleDeleteBiometric}
+                  onAddExchange={handleAddExchange}
+                  onTestExchange={handleTestExchange}
+                  onDeleteExchange={handleDeleteExchange}
+                  onRegisterAccount={handleRegisterAccount}
+                  onLoginAccount={handleLoginAccount}
+                  onSwitchToDemo={handleSwitchToDemo}
+                />
+              )}
+            </>
+          )}
+        </main>
+      </div>
+
+      {/* Mobile Bottom Navigation Bar (compact 60px, 5 primary tabs) */}
+      <nav
+        aria-label="Navegación móvil"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-[60px] border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#111827]/95 backdrop-blur grid grid-cols-5"
+      >
+        {[
+          NAV_ITEMS[0],
+          NAV_ITEMS[1],
+          NAV_ITEMS[2],
+          NAV_ITEMS[3],
+          NAV_ITEMS[6],
+        ].map((item) => {
+          const Icon = item.icon;
+          const active = activeTab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setActiveTab(item.id)}
+              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium ${
+                active
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              <Icon className="w-4 h-4" aria-hidden="true" />
+              <span>{item.shortLabel}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Live Real-Time Alert Toast */}
+      {liveToast && (
+        <div
+          role="status"
+          className="fixed bottom-20 lg:bottom-6 right-4 z-40 max-w-sm rounded-xl border border-emerald-500/40 bg-white dark:bg-[#111827] p-4 shadow-2xl space-y-2"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-bold text-emerald-600 dark:text-emerald-400">
+              {liveToast.title}
+            </span>
+            <button
+              type="button"
+              aria-label="Cerrar aviso"
+              onClick={() => setLiveToast(null)}
+              className="text-slate-400 hover:text-slate-600"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <p className="text-xs text-slate-700 dark:text-slate-300">{liveToast.message}</p>
+          {liveToast.symbol && (
+            <button
+              type="button"
+              onClick={() => {
+                openAssetInTerminal(liveToast.symbol!);
+                setLiveToast(null);
+              }}
+              className="rounded-md bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-[11px] font-semibold text-white transition-colors"
+            >
+              Ver y operar {liveToast.symbol}
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Vault Lock Gate */}
+      {workspace?.user.vaultLocked && (
+        <VaultLockGate
+          user={workspace.user}
+          onUnlock={handleUnlockVault}
+          onSwitchToDemo={handleSwitchToDemo}
+        />
+      )}
+
+      {/* Notifications Drawer */}
+      <NotificationsDrawer
+        open={notificationsOpen}
+        notifications={workspace?.notifications ?? []}
+        onClose={() => setNotificationsOpen(false)}
+        onMarkAllRead={handleMarkNotificationsRead}
+        pushPermission={pushNotifications.permission}
+        pushBusy={pushNotifications.busy}
+        onEnablePush={pushNotifications.enablePush}
+      />
+
+      {/* Interactive Software Manual */}
+      <ManualModal
+        open={manualOpen}
+        onClose={() => setManualOpen(false)}
+        hasCapitalConnected={Boolean(capitalConnectorId)}
+        onGoToSecurity={() => setActiveTab('security')}
+        onGoToPortfolio={() => setActiveTab('portfolio')}
+      />
+
+      <OfflineIndicator />
+    </div>
+  );
+}

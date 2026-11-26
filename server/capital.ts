@@ -1,0 +1,684 @@
+import type {
+  Candle,
+  CapitalAccountSummary,
+  CapitalPosition,
+  CapitalWorkingOrder,
+  OrderSide,
+  OrderType,
+  Timeframe,
+} from '../src/lib/types';
+
+export type CapitalMode = 'Paper' | 'Live';
+
+export interface CapitalCredentials {
+  apiKey: string;
+  identifier: string;
+  apiPassword: string;
+  mode: CapitalMode;
+}
+
+interface CapitalSessionTokens {
+  cst: string;
+  securityToken: string;
+  expiresAt: number;
+}
+
+const sessionCache = new Map<string, CapitalSessionTokens>();
+const inFlightSessionCache = new Map<string, Promise<CapitalSessionTokens>>();
+
+const EPIC_MAP: Record<string, string> = {
+  NVDA: 'NVDA',
+  AAPL: 'AAPL',
+  MSFT: 'MSFT',
+  SPY: 'SPY',
+  'BTC-USD': 'BTCUSD',
+  'ETH-USD': 'ETHUSD',
+  'SOL-USD': 'SOLUSD',
+  'BNB-USD': 'BNBUSD',
+  'EUR/USD': 'EURUSD',
+  'XAU/USD': 'GOLD',
+};
+
+const RESOLUTION_MAP: Record<Timeframe, string> = {
+  '1m': 'MINUTE',
+  '5m': 'MINUTE_5',
+  '15m': 'MINUTE_15',
+  '1H': 'HOUR',
+  '1D': 'DAY',
+};
+
+export function getCapitalBaseUrl(mode: CapitalMode): string {
+  return mode === 'Live'
+    ? 'https://api-capital.backend-capital.com'
+    : 'https://demo-api-capital.backend-capital.com';
+}
+
+export function mapSymbolToCapitalEpic(symbol: string): string | null {
+  return EPIC_MAP[symbol] ?? null;
+}
+
+export function mapTimeframeToCapitalResolution(tf: Timeframe): string {
+  return RESOLUTION_MAP[tf] ?? 'HOUR';
+}
+
+const REVERSE_EPIC_MAP: Record<string, string> = Object.fromEntries(
+  Object.entries(EPIC_MAP).map(([sym, epic]) => [epic, sym]),
+);
+
+export function formatCapitalErrorMessage(rawCode: string, context?: { epic?: string; side?: OrderSide }): string {
+  const code = rawCode.trim();
+  const minTpMatch = code.match(/error\.invalid\.takeprofit\.minvalue:\s*([0-9.]+)/i);
+  if (minTpMatch) {
+    return `Capital.com exige que el Take-Profit sea mayor a ${minTpMatch[1]} para comprar ${context?.epic || 'este activo'}.`;
+  }
+  const maxTpMatch = code.match(/error\.invalid\.takeprofit\.maxvalue:\s*([0-9.]+)/i);
+  if (maxTpMatch) {
+    return `Capital.com exige que el Take-Profit sea menor a ${maxTpMatch[1]} para vender ${context?.epic || 'este activo'}.`;
+  }
+  const minSlMatch = code.match(/error\.invalid\.stoploss\.minvalue:\s*([0-9.]+)/i);
+  if (minSlMatch) {
+    return `Capital.com exige que el Stop-Loss sea mayor a ${minSlMatch[1]}.`;
+  }
+  const maxSlMatch = code.match(/error\.invalid\.stoploss\.maxvalue:\s*([0-9.]+)/i);
+  if (maxSlMatch) {
+    return `Capital.com exige que el Stop-Loss sea menor a ${maxSlMatch[1]}.`;
+  }
+  if (/error\.market\.closed/i.test(code)) {
+    return `El mercado ${context?.epic || ''} está cerrado ahora en Capital.com. Usa orden Límite o prueba un activo abierto 24h (BTC-USD, ETH-USD, EUR/USD).`;
+  }
+  if (/error\.invalid\.size/i.test(code)) {
+    return `El tamaño/cantidad de la orden no cumple el mínimo permitido en Capital.com (${code}).`;
+  }
+  if (/error\.insufficient\.funds|not enough/i.test(code)) {
+    return 'Margen o saldo disponible insuficiente en Capital.com para abrir esa cantidad.';
+  }
+  return code;
+}
+
+export interface CapitalMarketQuote {
+  symbol: string;
+  epic: string;
+  bid: number;
+  offer: number;
+  mid: number;
+  high?: number;
+  low?: number;
+  changePct?: number;
+  marketStatus?: string;
+}
+
+export function parseCapitalMarketsQuotes(raw: unknown): CapitalMarketQuote[] {
+  const markets = (
+    raw as {
+      markets?: Array<{
+        epic?: string;
+        bid?: number;
+        offer?: number;
+        high?: number;
+        low?: number;
+        percentageChange?: number;
+        marketStatus?: string;
+      }>;
+    }
+  )?.markets;
+
+  if (!Array.isArray(markets)) return [];
+  const out: CapitalMarketQuote[] = [];
+  for (const m of markets) {
+    const epic = String(m.epic || '');
+    const symbol = REVERSE_EPIC_MAP[epic];
+    const bid = Number(m.bid);
+    const offer = Number(m.offer);
+    if (!symbol || !Number.isFinite(bid) || !Number.isFinite(offer) || bid <= 0 || offer <= 0) {
+      continue;
+    }
+    out.push({
+      symbol,
+      epic,
+      bid,
+      offer,
+      mid: (bid + offer) / 2,
+      high: Number.isFinite(Number(m.high)) ? Number(m.high) : undefined,
+      low: Number.isFinite(Number(m.low)) ? Number(m.low) : undefined,
+      changePct: Number.isFinite(Number(m.percentageChange)) ? Number(m.percentageChange) : undefined,
+      marketStatus: m.marketStatus,
+    });
+  }
+  return out;
+}
+
+export function normalizeCapitalOrderLevels(params: {
+  side: OrderSide;
+  referencePrice: number;
+  minStopDistance: number;
+  stopLoss?: number;
+  takeProfit?: number;
+  decimals?: number;
+}): { stopLevel?: number; profitLevel?: number } {
+  const { side, referencePrice, minStopDistance, stopLoss, takeProfit, decimals = 2 } = params;
+  const safeMinDist = Math.max(minStopDistance, referencePrice * 0.0025);
+  const defaultSlDist = Math.max(safeMinDist * 2, referencePrice * 0.02);
+  const defaultTpDist = Math.max(safeMinDist * 3, referencePrice * 0.04);
+  const round = (v: number) => Number(v.toFixed(decimals));
+
+  let stopLevel = stopLoss && stopLoss > 0 ? stopLoss : undefined;
+  let profitLevel = takeProfit && takeProfit > 0 ? takeProfit : undefined;
+
+  if (side === 'BUY') {
+    if (stopLevel !== undefined && (stopLevel >= referencePrice - safeMinDist || stopLevel < referencePrice * 0.4)) {
+      stopLevel = round(referencePrice - defaultSlDist);
+    }
+    if (profitLevel !== undefined && (profitLevel <= referencePrice + safeMinDist || profitLevel < referencePrice * 0.4)) {
+      profitLevel = round(referencePrice + defaultTpDist);
+    }
+  } else {
+    if (stopLevel !== undefined && (stopLevel <= referencePrice + safeMinDist || stopLevel > referencePrice * 1.8)) {
+      stopLevel = round(referencePrice + defaultSlDist);
+    }
+    if (profitLevel !== undefined && (profitLevel >= referencePrice - safeMinDist || profitLevel > referencePrice * 1.8 || profitLevel <= 0)) {
+      profitLevel = round(Math.max(0.0001, referencePrice - defaultTpDist));
+    }
+  }
+
+  return { stopLevel, profitLevel };
+}
+
+export function parseCapitalPrices(raw: unknown): Candle[] {
+  const prices = (
+    raw as {
+      prices?: Array<{
+        snapshotTimeUTC?: string;
+        snapshotTime?: string;
+        openPrice?: { bid?: number; ask?: number };
+        highPrice?: { bid?: number; ask?: number };
+        lowPrice?: { bid?: number; ask?: number };
+        closePrice?: { bid?: number; ask?: number };
+        lastTradedVolume?: number;
+      }>;
+    }
+  )?.prices;
+
+  if (!Array.isArray(prices)) return [];
+
+  const mid = (pair?: { bid?: number; ask?: number }): number | null => {
+    if (!pair) return null;
+    const b = Number(pair.bid);
+    const a = Number(pair.ask);
+    if (Number.isFinite(b) && Number.isFinite(a)) return (b + a) / 2;
+    if (Number.isFinite(b)) return b;
+    if (Number.isFinite(a)) return a;
+    return null;
+  };
+
+  const candles: Candle[] = [];
+  for (const row of prices) {
+    const rawTime = row.snapshotTimeUTC || row.snapshotTime || '';
+    const iso = rawTime.endsWith('Z') ? rawTime : `${rawTime}Z`;
+    const time = Date.parse(iso);
+    const open = mid(row.openPrice);
+    const high = mid(row.highPrice);
+    const low = mid(row.lowPrice);
+    const close = mid(row.closePrice);
+    if (
+      Number.isFinite(time) &&
+      open !== null &&
+      high !== null &&
+      low !== null &&
+      close !== null
+    ) {
+      candles.push({
+        time,
+        open,
+        high,
+        low,
+        close,
+        volume: Number.isFinite(Number(row.lastTradedVolume)) ? Number(row.lastTradedVolume) : 0,
+      });
+    }
+  }
+  return candles;
+}
+
+export function parseCapitalAccounts(raw: unknown): CapitalAccountSummary[] {
+  const accounts = (
+    raw as {
+      accounts?: Array<{
+        accountId: string;
+        accountName: string;
+        accountType: string;
+        preferred: boolean;
+        currency: string;
+        balance?: {
+          balance?: number;
+          deposit?: number;
+          profitLoss?: number;
+          available?: number;
+        };
+      }>;
+    }
+  )?.accounts;
+
+  if (!Array.isArray(accounts)) return [];
+  return accounts.map((a) => ({
+    accountId: String(a.accountId),
+    accountName: String(a.accountName || a.accountType || 'Cuenta Capital.com'),
+    accountType: String(a.accountType || 'CFD'),
+    preferred: Boolean(a.preferred),
+    currency: String(a.currency || 'USD'),
+    balance: Number(a.balance?.balance ?? 0),
+    deposit: Number(a.balance?.deposit ?? 0),
+    profitLoss: Number(a.balance?.profitLoss ?? 0),
+    available: Number(a.balance?.available ?? 0),
+  }));
+}
+
+export function parseCapitalPositions(raw: unknown): CapitalPosition[] {
+  const list = (
+    raw as {
+      positions?: Array<{
+        position?: {
+          dealId: string;
+          size: number;
+          direction: 'BUY' | 'SELL';
+          level: number;
+          upl: number;
+          stopLevel?: number;
+          profitLevel?: number;
+          currency: string;
+        };
+        market?: {
+          epic: string;
+          instrumentName: string;
+          bid: number;
+          offer: number;
+        };
+      }>;
+    }
+  )?.positions;
+
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((item) => item.position && item.market)
+    .map((item) => ({
+      dealId: String(item.position!.dealId),
+      epic: String(item.market!.epic),
+      instrumentName: String(item.market!.instrumentName || item.market!.epic),
+      direction: item.position!.direction,
+      size: Number(item.position!.size),
+      level: Number(item.position!.level),
+      bid: Number(item.market!.bid),
+      offer: Number(item.market!.offer),
+      upl: Number(item.position!.upl ?? 0),
+      currency: String(item.position!.currency || 'USD'),
+      stopLevel: item.position!.stopLevel ? Number(item.position!.stopLevel) : undefined,
+      profitLevel: item.position!.profitLevel ? Number(item.position!.profitLevel) : undefined,
+    }));
+}
+
+export function parseCapitalWorkingOrders(raw: unknown): CapitalWorkingOrder[] {
+  const list = (
+    raw as {
+      workingOrders?: Array<{
+        workingOrderData?: {
+          dealId: string;
+          epic: string;
+          direction: 'BUY' | 'SELL';
+          orderSize: number;
+          orderLevel: number;
+          type: string;
+          currencyCode: string;
+        };
+      }>;
+    }
+  )?.workingOrders;
+
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((item) => item.workingOrderData)
+    .map((item) => ({
+      dealId: String(item.workingOrderData!.dealId),
+      epic: String(item.workingOrderData!.epic),
+      direction: item.workingOrderData!.direction,
+      orderSize: Number(item.workingOrderData!.orderSize),
+      orderLevel: Number(item.workingOrderData!.orderLevel),
+      type: String(item.workingOrderData!.type),
+      currencyCode: String(item.workingOrderData!.currencyCode || 'USD'),
+    }));
+}
+
+function getCacheKey(creds: CapitalCredentials): string {
+  return `${creds.mode}:${creds.identifier}:${creds.apiKey.slice(0, 8)}`;
+}
+
+export async function createCapitalSession(creds: CapitalCredentials): Promise<CapitalSessionTokens> {
+  const baseUrl = getCapitalBaseUrl(creds.mode);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    const res = await fetch(`${baseUrl}/api/v1/session`, {
+      method: 'POST',
+      headers: {
+        'X-CAP-API-KEY': creds.apiKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        identifier: creds.identifier,
+        password: creds.apiPassword,
+        encryptedPassword: false,
+      }),
+      signal: controller.signal,
+    });
+
+    const text = await res.text();
+    let parsed: { errorCode?: string } = {};
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = {};
+    }
+
+    if (!res.ok) {
+      const code = parsed.errorCode || `HTTP ${res.status}`;
+      throw new Error(
+        `Capital.com ${creds.mode === 'Paper' ? 'Demo' : 'Live'} rechazó el inicio de sesión (${code}). Verifica tu correo, API Key y contraseña de API.`,
+      );
+    }
+
+    const cst = res.headers.get('CST') || res.headers.get('cst') || '';
+    const securityToken =
+      res.headers.get('X-SECURITY-TOKEN') || res.headers.get('x-security-token') || '';
+
+    if (!cst || !securityToken) {
+      throw new Error('Capital.com no devolvió los tokens de sesión (CST / X-SECURITY-TOKEN).');
+    }
+
+    const session: CapitalSessionTokens = {
+      cst,
+      securityToken,
+      expiresAt: Date.now() + 8 * 60_000,
+    };
+    sessionCache.set(getCacheKey(creds), session);
+    return session;
+  } catch (err: unknown) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error(
+        `Tiempo de espera agotado conectando con Capital.com ${creds.mode === 'Paper' ? 'Demo' : 'Live'}.`,
+      );
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getActiveSession(creds: CapitalCredentials, forceRefresh = false): Promise<CapitalSessionTokens> {
+  const key = getCacheKey(creds);
+  const cached = sessionCache.get(key);
+  if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
+    return cached;
+  }
+  const existing = inFlightSessionCache.get(key);
+  if (existing) {
+    return existing;
+  }
+  const pending = createCapitalSession(creds).finally(() => {
+    inFlightSessionCache.delete(key);
+  });
+  inFlightSessionCache.set(key, pending);
+  return pending;
+}
+
+async function capitalRequest<T>(
+  creds: CapitalCredentials,
+  path: string,
+  options: { method?: 'GET' | 'POST' | 'DELETE'; body?: Record<string, unknown> } = {},
+  retryOn401 = true,
+): Promise<T> {
+  const session = await getActiveSession(creds, false);
+  const baseUrl = getCapitalBaseUrl(creds.mode);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    const res = await fetch(`${baseUrl}${path}`, {
+      method: options.method ?? 'GET',
+      headers: {
+        'X-CAP-API-KEY': creds.apiKey,
+        CST: session.cst,
+        'X-SECURITY-TOKEN': session.securityToken,
+        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: options.body ? JSON.stringify(options.body) : undefined,
+      signal: controller.signal,
+    });
+
+    if (res.status === 401 && retryOn401) {
+      sessionCache.delete(getCacheKey(creds));
+      await getActiveSession(creds, true);
+      return capitalRequest<T>(creds, path, options, false);
+    }
+
+    const text = await res.text();
+    let parsed: unknown = {};
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = { errorCode: text };
+    }
+
+    if (!res.ok) {
+      const errObj = parsed as { errorCode?: string };
+      const rawCode = String(errObj.errorCode || res.status);
+      const translated = formatCapitalErrorMessage(rawCode);
+      throw new Error(
+        translated === rawCode
+          ? `Capital.com ${creds.mode === 'Paper' ? 'Demo' : 'Live'} error (${rawCode}).`
+          : translated,
+      );
+    }
+    return parsed as T;
+  } catch (err: unknown) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error(`Tiempo de espera agotado en Capital.com ${creds.mode === 'Paper' ? 'Demo' : 'Live'}.`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchCapitalAccountSnapshot(creds: CapitalCredentials): Promise<{
+  accounts: CapitalAccountSummary[];
+  positions: CapitalPosition[];
+  workingOrders: CapitalWorkingOrder[];
+}> {
+  const [accRaw, posRaw, ordRaw] = await Promise.all([
+    capitalRequest<unknown>(creds, '/api/v1/accounts'),
+    capitalRequest<unknown>(creds, '/api/v1/positions'),
+    capitalRequest<unknown>(creds, '/api/v1/workingorders'),
+  ]);
+  return {
+    accounts: parseCapitalAccounts(accRaw),
+    positions: parseCapitalPositions(posRaw),
+    workingOrders: parseCapitalWorkingOrders(ordRaw),
+  };
+}
+
+export async function fetchCapitalPrices(
+  creds: CapitalCredentials,
+  appSymbol: string,
+  timeframe: Timeframe,
+  max = 160,
+): Promise<Candle[]> {
+  const epic = mapSymbolToCapitalEpic(appSymbol);
+  if (!epic) return [];
+  const resolution = mapTimeframeToCapitalResolution(timeframe);
+  const raw = await capitalRequest<unknown>(
+    creds,
+    `/api/v1/prices/${encodeURIComponent(epic)}?resolution=${resolution}&max=${max}`,
+  );
+  return parseCapitalPrices(raw);
+}
+
+export interface CapitalOrderResult {
+  dealReference: string;
+  epic: string;
+  direction: 'BUY' | 'SELL';
+  size: number;
+  orderType: OrderType;
+}
+
+export async function fetchCapitalMarketsQuotes(creds: CapitalCredentials): Promise<CapitalMarketQuote[]> {
+  const epics = Object.values(EPIC_MAP).join(',');
+  const raw = await capitalRequest<unknown>(creds, `/api/v1/markets?epics=${encodeURIComponent(epics)}`);
+  return parseCapitalMarketsQuotes(raw);
+}
+
+interface CapitalSingleMarketInfo {
+  snapshot?: {
+    bid?: number;
+    offer?: number;
+    marketStatus?: string;
+    decimalPlacesFactor?: number;
+  };
+  dealingRules?: {
+    minStopOrProfitDistance?: { unit?: string; value?: number };
+    minDealSize?: { value?: number };
+  };
+}
+
+export async function placeCapitalOrder(
+  creds: CapitalCredentials,
+  input: {
+    appSymbol: string;
+    side: OrderSide;
+    orderType: OrderType;
+    quantity: number;
+    limitPrice?: number;
+    stopLoss?: number;
+    takeProfit?: number;
+  },
+): Promise<CapitalOrderResult> {
+  const epic = mapSymbolToCapitalEpic(input.appSymbol);
+  if (!epic) {
+    throw new Error(`No se encontró símbolo (epic) en Capital.com para ${input.appSymbol}.`);
+  }
+
+  let liveBid = 0;
+  let liveOffer = 0;
+  let minDist = 0;
+  let minDealSize = 0;
+  let decimals = input.appSymbol === 'EUR/USD' ? 4 : 2;
+  let marketStatus = 'TRADEABLE';
+
+  try {
+    const info = await capitalRequest<CapitalSingleMarketInfo>(
+      creds,
+      `/api/v1/markets/${encodeURIComponent(epic)}`,
+    );
+    liveBid = Number(info.snapshot?.bid || 0);
+    liveOffer = Number(info.snapshot?.offer || 0);
+    marketStatus = String(info.snapshot?.marketStatus || 'TRADEABLE');
+    if (info.snapshot?.decimalPlacesFactor && info.snapshot.decimalPlacesFactor >= 1000) {
+      decimals = 4;
+    }
+    const ruleVal = Number(info.dealingRules?.minStopOrProfitDistance?.value || 0);
+    const ruleUnit = info.dealingRules?.minStopOrProfitDistance?.unit;
+    const mid = liveBid > 0 && liveOffer > 0 ? (liveBid + liveOffer) / 2 : 0;
+    if (ruleVal > 0) {
+      minDist = ruleUnit === 'PERCENTAGE' && mid > 0 ? (mid * ruleVal) / 100 : ruleVal;
+    }
+    const dealMin = Number(info.dealingRules?.minDealSize?.value || 0);
+    if (Number.isFinite(dealMin) && dealMin > 0) {
+      minDealSize = dealMin;
+    }
+  } catch {
+    // Proceed cleanly if single-market metadata endpoint is unavailable
+  }
+
+  if (input.orderType === 'MARKET' && marketStatus === 'CLOSED') {
+    throw new Error(formatCapitalErrorMessage('error.market.closed', { epic, side: input.side }));
+  }
+
+  const refPrice =
+    input.orderType === 'MARKET'
+      ? input.side === 'BUY'
+        ? liveOffer || liveBid
+        : liveBid || liveOffer
+      : Number(input.limitPrice) || liveOffer || liveBid;
+
+  let orderSize = Number(input.quantity.toFixed(4));
+  if (minDealSize > 0 && orderSize < minDealSize) {
+    if (refPrice > 0 && minDealSize * refPrice <= 2500) {
+      orderSize = minDealSize;
+    } else {
+      throw new Error(`El tamaño mínimo en Capital.com para ${epic} es ${minDealSize}.`);
+    }
+  }
+
+  const { stopLevel, profitLevel } =
+    refPrice > 0
+      ? normalizeCapitalOrderLevels({
+          side: input.side,
+          referencePrice: refPrice,
+          minStopDistance: minDist,
+          stopLoss: input.stopLoss,
+          takeProfit: input.takeProfit,
+          decimals,
+        })
+      : { stopLevel: input.stopLoss, profitLevel: input.takeProfit };
+
+  if (input.orderType === 'MARKET') {
+    const body: Record<string, unknown> = {
+      epic,
+      direction: input.side,
+      size: orderSize,
+    };
+    if (stopLevel && stopLevel > 0) body.stopLevel = stopLevel;
+    if (profitLevel && profitLevel > 0) body.profitLevel = profitLevel;
+
+    const res = await capitalRequest<{ dealReference?: string }>(creds, '/api/v1/positions', {
+      method: 'POST',
+      body,
+    });
+    return {
+      dealReference: res.dealReference || 'OK',
+      epic,
+      direction: input.side,
+      size: orderSize,
+      orderType: 'MARKET',
+    };
+  }
+
+  if (!input.limitPrice || input.limitPrice <= 0) {
+    throw new Error('Ingresa un precio objetivo válido para orden Límite/Stop en Capital.com.');
+  }
+  const body: Record<string, unknown> = {
+    epic,
+    direction: input.side,
+    size: Number(input.quantity.toFixed(4)),
+    level: input.limitPrice,
+    type: input.orderType === 'STOP' ? 'STOP' : 'LIMIT',
+  };
+  if (stopLevel && stopLevel > 0) body.stopLevel = stopLevel;
+  if (profitLevel && profitLevel > 0) body.profitLevel = profitLevel;
+
+  const res = await capitalRequest<{ dealReference?: string }>(creds, '/api/v1/workingorders', {
+    method: 'POST',
+    body,
+  });
+  return {
+    dealReference: res.dealReference || 'OK',
+    epic,
+    direction: input.side,
+    size: Number(input.quantity.toFixed(4)),
+    orderType: input.orderType,
+  };
+}
+
+export async function closeCapitalPosition(creds: CapitalCredentials, dealId: string): Promise<void> {
+  await capitalRequest(creds, `/api/v1/positions/${encodeURIComponent(dealId)}`, {
+    method: 'DELETE',
+  });
+}

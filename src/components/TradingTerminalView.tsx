@@ -1,0 +1,1694 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowDownRight,
+  ArrowUpRight,
+  Bell,
+  BellOff,
+  BookOpen,
+  BrainCircuit,
+  Briefcase,
+  CheckCircle2,
+  Radar,
+  RefreshCw,
+  ShieldAlert,
+  TrendingUp,
+  Volume2,
+  VolumeX,
+  Wallet,
+} from 'lucide-react';
+import type {
+  AIRecommendation,
+  Asset,
+  AssetSignal,
+  Candle,
+  CapitalLiveSnapshot,
+  ExchangeConnection,
+  OrderSide,
+  OrderType,
+  PortfolioPosition,
+  TechnicalSnapshot,
+  Timeframe,
+} from '../lib/types';
+import { CandlestickChart } from './CandlestickChart';
+import { formatCurrency, formatPct, formatPrice, formatTimeOnly } from '../utils/format';
+
+interface PortfolioSummary {
+  cashBalance: number;
+  investedValue: number;
+  totalEquity: number;
+  unrealizedPnl: number;
+}
+
+interface TradingTerminalViewProps {
+  assets: Asset[];
+  signals: AssetSignal[];
+  selectedSymbol: string;
+  onSelectSymbol: (symbol: string) => void;
+  timeframe: Timeframe;
+  onChangeTimeframe: (tf: Timeframe) => void;
+  candles: Candle[];
+  snapshot: TechnicalSnapshot;
+  cashBalance: number;
+  portfolioSummary: PortfolioSummary;
+  capitalSnapshot: CapitalLiveSnapshot | null;
+  capitalSyncError: string | null;
+  capitalSyncing: boolean;
+  onRefreshCapital: () => void;
+  positions: PortfolioPosition[];
+  exchanges: ExchangeConnection[];
+  riskProfile: 'Conservador' | 'Moderado' | 'Agresivo';
+  autoSignalsEnabled: boolean;
+  soundAlerts: boolean;
+  onToggleAutoSignals: (enabled: boolean) => Promise<void>;
+  onToggleSoundAlerts: () => void;
+  pushPermission?: 'default' | 'granted' | 'denied' | 'unsupported';
+  swState?: 'checking' | 'ready' | 'unsupported' | 'error';
+  pushBusy?: boolean;
+  onEnablePush?: () => Promise<boolean>;
+  onChangeRiskProfile: (profile: 'Conservador' | 'Moderado' | 'Agresivo') => Promise<void>;
+  onExecuteOrder: (payload: {
+    symbol: string;
+    side: OrderSide;
+    orderType: OrderType;
+    quantity: number;
+    limitPrice?: number;
+    stopLoss?: number;
+    takeProfit?: number;
+    exchange?: string;
+    exchangeId?: string;
+  }) => Promise<void>;
+  onRequestAIRecommendation: (symbol: string, timeframe: Timeframe) => Promise<AIRecommendation>;
+  onOpenPortfolio: () => void;
+  onOpenSecurity: () => void;
+  onOpenManual: () => void;
+}
+
+const BINANCE_SPOT_SYMBOLS = new Set(['BTC-USD', 'ETH-USD', 'SOL-USD', 'BNB-USD']);
+
+const TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '1H', '1D'];
+
+export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
+  assets,
+  signals,
+  selectedSymbol,
+  onSelectSymbol,
+  timeframe,
+  onChangeTimeframe,
+  candles,
+  snapshot,
+  cashBalance,
+  portfolioSummary,
+  capitalSnapshot,
+  capitalSyncError,
+  capitalSyncing,
+  onRefreshCapital,
+  positions,
+  exchanges,
+  riskProfile,
+  autoSignalsEnabled,
+  soundAlerts,
+  onToggleAutoSignals,
+  onToggleSoundAlerts,
+  pushPermission,
+  swState,
+  pushBusy,
+  onEnablePush,
+  onChangeRiskProfile,
+  onExecuteOrder,
+  onRequestAIRecommendation,
+  onOpenPortfolio,
+  onOpenSecurity,
+  onOpenManual,
+}) => {
+  const asset = useMemo(
+    () => assets.find((a) => a.symbol === selectedSymbol) || assets[0],
+    [assets, selectedSymbol],
+  );
+
+  const [showEMA, setShowEMA] = useState(true);
+  const [showBollinger, setShowBollinger] = useState(true);
+  const [showRSI, setShowRSI] = useState(true);
+  const [showMACD, setShowMACD] = useState(false);
+  const [showTargets, setShowTargets] = useState(true);
+
+  const [side, setSide] = useState<OrderSide>('BUY');
+  const [orderType, setOrderType] = useState<OrderType>('MARKET');
+  const [quantity, setQuantity] = useState('2');
+  const [limitPrice, setLimitPrice] = useState('');
+  const [stopLoss, setStopLoss] = useState('');
+  const [takeProfit, setTakeProfit] = useState('');
+  const [selectedExchangeId, setSelectedExchangeId] = useState('SIMULATOR');
+  const [orderBusy, setOrderBusy] = useState(false);
+  const [orderMessage, setOrderMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiRec, setAiRec] = useState<AIRecommendation | null>(null);
+  const [showAllRadar, setShowAllRadar] = useState(false);
+  const [autoToggleBusy, setAutoToggleBusy] = useState(false);
+  const [quickAmountUsd, setQuickAmountUsd] = useState<number>(250);
+  const [quickBusyKey, setQuickBusyKey] = useState<string | null>(null);
+  const [quickFeedback, setQuickFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const orderTicketRef = useRef<HTMLFormElement | null>(null);
+  const pendingSignalRef = useRef<AssetSignal | null>(null);
+  const manualLevelsRef = useRef(false);
+
+  const signalBySymbol = useMemo(() => {
+    const map = new Map<string, AssetSignal>();
+    for (const s of signals) map.set(s.symbol, s);
+    return map;
+  }, [signals]);
+
+  const computeSafeLevels = (
+    refPrice: number,
+    decimals: number,
+    targetSide: OrderSide,
+    candSl?: number,
+    candTp?: number,
+  ) => {
+    const validSl =
+      candSl &&
+      candSl > 0 &&
+      (targetSide === 'BUY' ? candSl < refPrice * 0.996 && candSl > refPrice * 0.45 : candSl > refPrice * 1.004 && candSl < refPrice * 1.8)
+        ? candSl
+        : targetSide === 'BUY'
+          ? refPrice * 0.975
+          : refPrice * 1.025;
+    const validTp =
+      candTp &&
+      candTp > 0 &&
+      (targetSide === 'BUY' ? candTp > refPrice * 1.004 && candTp < refPrice * 1.8 : candTp < refPrice * 0.996 && candTp > refPrice * 0.45)
+        ? candTp
+        : targetSide === 'BUY'
+          ? refPrice * 1.05
+          : refPrice * 0.95;
+    return {
+      sl: validSl.toFixed(decimals),
+      tp: validTp.toFixed(decimals),
+    };
+  };
+
+  useEffect(() => {
+    if (!asset) return;
+    manualLevelsRef.current = false;
+    setOrderMessage(null);
+
+    if (pendingSignalRef.current && pendingSignalRef.current.symbol === asset.symbol) {
+      const sig = pendingSignalRef.current;
+      pendingSignalRef.current = null;
+      const targetSide: OrderSide = sig.action === 'VENDER' ? 'SELL' : 'BUY';
+      const levels = computeSafeLevels(
+        sig.suggestedEntry || asset.price,
+        asset.decimals,
+        targetSide,
+        sig.suggestedStopLoss,
+        sig.suggestedTakeProfit,
+      );
+      setSide(targetSide);
+      setOrderType('LIMIT');
+      setLimitPrice(sig.suggestedEntry.toFixed(asset.decimals));
+      setStopLoss(levels.sl);
+      setTakeProfit(levels.tp);
+      setOrderMessage({
+        type: 'ok',
+        text: `Plan cargado para ${sig.symbol} (${sig.action}): revisa la cantidad y confirma.`,
+      });
+    } else {
+      const symSignal = signalBySymbol.get(asset.symbol);
+      const snapshotMatchesAsset =
+        snapshot.suggestedEntry > 0 &&
+        Math.abs(snapshot.suggestedEntry - asset.price) / Math.max(asset.price, 0.0001) < 0.15;
+      const candSl = snapshotMatchesAsset ? snapshot.suggestedStopLoss : symSignal?.suggestedStopLoss;
+      const candTp = snapshotMatchesAsset ? snapshot.suggestedTakeProfit : symSignal?.suggestedTakeProfit;
+      const levels = computeSafeLevels(asset.price, asset.decimals, side, candSl, candTp);
+      setLimitPrice(asset.price.toFixed(asset.decimals));
+      setStopLoss(levels.sl);
+      setTakeProfit(levels.tp);
+    }
+    setAiRec(null);
+    setAiError(null);
+  }, [asset?.symbol]);
+
+  useEffect(() => {
+    if (!asset || manualLevelsRef.current) return;
+    const snapshotMatchesAsset =
+      snapshot.suggestedEntry > 0 &&
+      Math.abs(snapshot.suggestedEntry - asset.price) / Math.max(asset.price, 0.0001) < 0.15;
+    if (!snapshotMatchesAsset) return;
+    const levels = computeSafeLevels(
+      asset.price,
+      asset.decimals,
+      side,
+      snapshot.suggestedStopLoss,
+      snapshot.suggestedTakeProfit,
+    );
+    setStopLoss(levels.sl);
+    setTakeProfit(levels.tp);
+  }, [asset?.symbol, snapshot.suggestedEntry, snapshot.suggestedStopLoss, snapshot.suggestedTakeProfit]);
+
+  const capitalExchange = exchanges.find((ex) => ex.provider === 'Capital.com') ?? null;
+  const didAutoSelectCapitalRef = useRef(false);
+
+  useEffect(() => {
+    if (capitalExchange && !didAutoSelectCapitalRef.current) {
+      didAutoSelectCapitalRef.current = true;
+      setSelectedExchangeId(capitalExchange.id);
+    } else if (!capitalExchange && selectedExchangeId !== 'SIMULATOR' && !exchanges.some((ex) => ex.id === selectedExchangeId)) {
+      setSelectedExchangeId('SIMULATOR');
+    }
+  }, [capitalExchange, exchanges, selectedExchangeId]);
+
+  if (!asset) {
+    return (
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-8 text-center text-sm text-slate-500">
+        Cargando cotizaciones en vivo...
+      </div>
+    );
+  }
+
+  const activeExchange = exchanges.find((ex) => ex.id === selectedExchangeId) ?? null;
+  const isBinanceSelected = activeExchange?.provider === 'Binance';
+  const isCapitalSelected = activeExchange?.provider === 'Capital.com';
+  const isBinancePairSupported = BINANCE_SPOT_SYMBOLS.has(asset.symbol);
+  const currentHolding = positions.find((p) => p.symbol === asset.symbol);
+  const qtyNum = Number(quantity) || 0;
+  const execPrice = orderType === 'LIMIT' && Number(limitPrice) > 0 ? Number(limitPrice) : asset.price;
+  const estTotal = qtyNum * execPrice;
+  const estFee = estTotal * 0.0008;
+
+  const handleOrderSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setOrderMessage(null);
+    if (qtyNum <= 0) {
+      setOrderMessage({ type: 'err', text: 'Ingresa una cantidad mayor a cero.' });
+      return;
+    }
+
+    const slNum = Number(stopLoss);
+    const tpNum = Number(takeProfit);
+    if (side === 'BUY') {
+      if (slNum > 0 && slNum >= execPrice) {
+        setOrderMessage({
+          type: 'err',
+          text: `En una compra (Largo), el Stop-Loss debe ser menor al precio actual ($${execPrice.toFixed(asset.decimals)}).`,
+        });
+        return;
+      }
+      if (tpNum > 0 && tpNum <= execPrice) {
+        setOrderMessage({
+          type: 'err',
+          text: `En una compra (Largo), el Take-Profit debe ser mayor al precio actual ($${execPrice.toFixed(asset.decimals)}).`,
+        });
+        return;
+      }
+    } else {
+      if (slNum > 0 && slNum <= execPrice) {
+        setOrderMessage({
+          type: 'err',
+          text: `En una venta (Corto), el Stop-Loss debe ser mayor al precio actual ($${execPrice.toFixed(asset.decimals)}).`,
+        });
+        return;
+      }
+      if (tpNum > 0 && tpNum >= execPrice) {
+        setOrderMessage({
+          type: 'err',
+          text: `En una venta (Corto), el Take-Profit debe ser menor al precio actual ($${execPrice.toFixed(asset.decimals)}).`,
+        });
+        return;
+      }
+    }
+
+    setOrderBusy(true);
+    try {
+      await onExecuteOrder({
+        symbol: asset.symbol,
+        side,
+        orderType,
+        quantity: qtyNum,
+        limitPrice: orderType === 'LIMIT' ? Number(limitPrice) : undefined,
+        stopLoss: slNum > 0 ? slNum : undefined,
+        takeProfit: tpNum > 0 ? tpNum : undefined,
+        exchange: activeExchange ? activeExchange.label : 'Simulador Local',
+        exchangeId: selectedExchangeId,
+      });
+      setOrderMessage({
+        type: 'ok',
+        text: isCapitalSelected
+          ? `Operación enviada a Capital.com ${activeExchange?.mode === 'Paper' ? 'Demo' : 'Live (Real)'}: ${qtyNum} ${asset.symbol}.`
+          : isBinanceSelected
+            ? `Orden enviada a Binance ${activeExchange?.mode === 'Paper' ? 'Testnet (Demo)' : 'Live (Real)'}: ${qtyNum} ${asset.symbol}.`
+            : `Orden de ${side === 'BUY' ? 'compra' : 'venta'} ejecutada (${qtyNum} ${asset.symbol}).`,
+      });
+    } catch (err: unknown) {
+      setOrderMessage({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'No se pudo procesar la orden.',
+      });
+    } finally {
+      setOrderBusy(false);
+    }
+  };
+
+  const handleAnalyzeAI = async () => {
+    setAiLoading(true);
+    setAiError(null);
+    try {
+      const rec = await onRequestAIRecommendation(asset.symbol, timeframe);
+      setAiRec(rec);
+    } catch (err: unknown) {
+      setAiError(err instanceof Error ? err.message : 'No se pudo generar la recomendación IA.');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const applySuggestedLevels = () => {
+    manualLevelsRef.current = false;
+    const entry = aiRec ? aiRec.entryPrice : snapshot.suggestedEntry;
+    const sl = aiRec ? aiRec.stopLoss : snapshot.suggestedStopLoss;
+    const tp = aiRec ? aiRec.takeProfit : snapshot.suggestedTakeProfit;
+    const nextSide: OrderSide =
+      aiRec?.action === 'VENDER' || (!aiRec && snapshot.action === 'VENDER') ? 'SELL' : 'BUY';
+    const levels = computeSafeLevels(entry || asset.price, asset.decimals, nextSide, sl, tp);
+    setSide(nextSide);
+    setLimitPrice(entry.toFixed(asset.decimals));
+    setStopLoss(levels.sl);
+    setTakeProfit(levels.tp);
+  };
+
+  const displayedSignals = useMemo(() => {
+    if (showAllRadar) return signals;
+    return signals.slice(0, 4);
+  }, [signals, showAllRadar]);
+
+  const capitalConnected = exchanges.some((e) => e.provider === 'Capital.com');
+  const capitalAccount =
+    capitalSnapshot?.accounts.find((a) => a.preferred) || capitalSnapshot?.accounts[0] || null;
+  const currentHoldingValue = currentHolding ? currentHolding.quantity * asset.price : 0;
+  const currentHoldingPnl = currentHolding
+    ? (asset.price - currentHolding.avgEntryPrice) * currentHolding.quantity
+    : 0;
+
+  const handleLoadSignalIntoTicket = (sig: AssetSignal) => {
+    manualLevelsRef.current = false;
+    if (sig.symbol === asset.symbol) {
+      const targetSide: OrderSide = sig.action === 'VENDER' ? 'SELL' : 'BUY';
+      const levels = computeSafeLevels(
+        sig.suggestedEntry || asset.price,
+        sig.decimals,
+        targetSide,
+        sig.suggestedStopLoss,
+        sig.suggestedTakeProfit,
+      );
+      setSide(targetSide);
+      setOrderType('LIMIT');
+      setLimitPrice(sig.suggestedEntry.toFixed(sig.decimals));
+      setStopLoss(levels.sl);
+      setTakeProfit(levels.tp);
+      setOrderMessage({
+        type: 'ok',
+        text: `Plan cargado para ${sig.symbol} (${sig.action}): revisa la cantidad y confirma.`,
+      });
+    } else {
+      pendingSignalRef.current = sig;
+      onSelectSymbol(sig.symbol);
+    }
+    orderTicketRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+
+  const handleToggleAuto = async () => {
+    setAutoToggleBusy(true);
+    try {
+      await onToggleAutoSignals(!autoSignalsEnabled);
+    } finally {
+      setAutoToggleBusy(false);
+    }
+  };
+
+  const computeQuickQuantity = (symbol: string, price: number): number => {
+    if (!Number.isFinite(price) || price <= 0) return 1;
+    const raw = quickAmountUsd / price;
+    if (symbol === 'EUR/USD') {
+      return Math.max(100, Math.round(raw));
+    }
+    if (price >= 10_000) {
+      return Math.max(0.001, Number(raw.toFixed(4)));
+    }
+    if (price >= 200) {
+      return Math.max(0.01, Number(raw.toFixed(2)));
+    }
+    if (price >= 20) {
+      return Math.max(0.1, Number(raw.toFixed(2)));
+    }
+    return Math.max(1, Number(raw.toFixed(2)));
+  };
+
+  const handleQuickCardOrder = async (
+    targetAsset: Asset,
+    targetSide: OrderSide,
+    sig?: AssetSignal,
+  ) => {
+    const busyId = `${targetAsset.symbol}:${targetSide}`;
+    setQuickBusyKey(busyId);
+    setQuickFeedback(null);
+
+    const levels = computeSafeLevels(
+      targetAsset.price,
+      targetAsset.decimals,
+      targetSide,
+      sig?.suggestedStopLoss,
+      sig?.suggestedTakeProfit,
+    );
+    const slNum = Number(levels.sl);
+    const tpNum = Number(levels.tp);
+    const quickQty = computeQuickQuantity(targetAsset.symbol, targetAsset.price);
+
+    manualLevelsRef.current = true;
+    onSelectSymbol(targetAsset.symbol);
+    setSide(targetSide);
+    setOrderType('MARKET');
+    setQuantity(String(quickQty));
+    setLimitPrice(targetAsset.price.toFixed(targetAsset.decimals));
+    setStopLoss(levels.sl);
+    setTakeProfit(levels.tp);
+
+    try {
+      await onExecuteOrder({
+        symbol: targetAsset.symbol,
+        side: targetSide,
+        orderType: 'MARKET',
+        quantity: quickQty,
+        stopLoss: slNum > 0 ? slNum : undefined,
+        takeProfit: tpNum > 0 ? tpNum : undefined,
+        exchange: activeExchange ? activeExchange.label : 'Simulador Local',
+        exchangeId: selectedExchangeId,
+      });
+
+      const brokerName = isCapitalSelected
+        ? `Capital.com ${activeExchange?.mode === 'Paper' ? 'Demo' : 'Live'}`
+        : isBinanceSelected
+          ? `Binance ${activeExchange?.mode === 'Paper' ? 'Testnet' : 'Live'}`
+          : 'Simulador Local';
+
+      const okMsg = `${targetSide === 'BUY' ? 'Compra' : 'Venta'} ejecutada en ${brokerName}: ${quickQty} ${targetAsset.symbol} · SL $${levels.sl} · TP $${levels.tp}.`;
+      setQuickFeedback({ type: 'ok', text: okMsg });
+      setOrderMessage({ type: 'ok', text: okMsg });
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : 'No se pudo enviar la orden rápida.';
+      setQuickFeedback({ type: 'err', text: `${targetAsset.symbol}: ${errMsg}` });
+      setOrderMessage({ type: 'err', text: errMsg });
+    } finally {
+      setQuickBusyKey(null);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* 1. Clear "Cuánto Tengo" Money Summary Bar */}
+      <section
+        aria-label="Resumen claro de tu saldo y posición"
+        data-testid="money-summary-bar"
+        className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-4 sm:p-5 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
+          <div className="flex items-center gap-2">
+            <Wallet className="w-4 h-4 text-emerald-500 shrink-0" aria-hidden="true" />
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+              Tu Dinero Hoy (Resumen Claro)
+            </h2>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onOpenManual}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <BookOpen className="w-3.5 h-3.5 text-emerald-500" aria-hidden="true" />
+              Manual y Sincronización
+            </button>
+            <button
+              type="button"
+              onClick={onOpenPortfolio}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <Briefcase className="w-3.5 h-3.5" aria-hidden="true" />
+              Depositar / Ver Cartera
+            </button>
+            {!capitalConnected && (
+              <button
+                type="button"
+                onClick={onOpenSecurity}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 dark:hover:bg-slate-700 px-3 py-1.5 text-xs font-medium text-white whitespace-nowrap"
+              >
+                Conectar Capital.com Demo
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Connected Capital.com Real-Time Account Comparison Strip */}
+        {capitalConnected && (
+          <div
+            data-testid="capital-live-sync-box"
+            className="rounded-lg border border-emerald-500/40 bg-emerald-50/60 dark:bg-emerald-950/25 p-3.5 space-y-2.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-bold text-emerald-800 dark:text-emerald-300">
+                Cuenta Conectada: Capital.com{' '}
+                {capitalSnapshot?.exchange.mode === 'Live' ? 'Live (Real)' : 'Demo'} · Sincronizada cada 5s
+              </div>
+              <div className="flex items-center gap-2 text-[11px] font-mono text-slate-600 dark:text-slate-300">
+                {capitalSnapshot && <span>Última lectura: {formatTimeOnly(capitalSnapshot.syncedAt)}</span>}
+                <button
+                  type="button"
+                  onClick={onRefreshCapital}
+                  disabled={capitalSyncing}
+                  className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-white dark:bg-slate-900 px-2 py-0.5 text-[11px] font-sans font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-slate-800"
+                >
+                  <RefreshCw className={`w-3 h-3 ${capitalSyncing ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  Refrescar
+                </button>
+              </div>
+            </div>
+
+            {capitalAccount ? (
+              <>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                  <div>
+                    <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                      Balance Capital.com
+                    </span>
+                    <strong className="text-sm sm:text-base font-mono tabular-nums text-slate-900 dark:text-white">
+                      {capitalAccount.currency} {(capitalAccount.balance + capitalAccount.profitLoss).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                      Disponible para operar
+                    </span>
+                    <strong className="text-sm sm:text-base font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                      {capitalAccount.currency} {capitalAccount.available.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                      Ganancia / Pérdida en vivo
+                    </span>
+                    <strong
+                      className={`text-sm sm:text-base font-mono tabular-nums ${
+                        capitalAccount.profitLoss >= 0
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      {capitalAccount.profitLoss >= 0 ? '+' : ''}
+                      {capitalAccount.profitLoss.toFixed(2)} {capitalAccount.currency}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                      Posiciones abiertas allá
+                    </span>
+                    <strong className="text-sm sm:text-base font-mono tabular-nums text-slate-900 dark:text-white">
+                      {capitalSnapshot?.positions.length ?? 0} operación(es)
+                    </strong>
+                  </div>
+                </div>
+                <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                  Compara estos montos con tu cuenta original en Capital.com: ambos muestran exactamente el mismo saldo y P&amp;L en vivo.
+                </p>
+              </>
+            ) : capitalSyncError ? (
+              <p className="text-xs text-rose-600 dark:text-rose-400">{capitalSyncError}</p>
+            ) : (
+              <p className="text-xs text-slate-600 dark:text-slate-300">
+                Consultando saldo en directo desde Capital.com...
+              </p>
+            )}
+          </div>
+        )}
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          <div>
+            <span className="block text-xs text-slate-500 dark:text-slate-400">
+              Patrimonio Total
+            </span>
+            <span
+              data-testid="terminal-total-equity"
+              className="mt-0.5 block text-lg sm:text-xl font-mono tabular-nums font-bold text-slate-900 dark:text-white"
+            >
+              {formatCurrency(portfolioSummary.totalEquity)}
+            </span>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              Efectivo + acciones/cripto
+            </span>
+          </div>
+
+          <div>
+            <span className="block text-xs text-slate-500 dark:text-slate-400">
+              Efectivo Libre (para comprar)
+            </span>
+            <span
+              data-testid="terminal-cash-balance"
+              className="mt-0.5 block text-lg sm:text-xl font-mono tabular-nums font-bold text-emerald-600 dark:text-emerald-400"
+            >
+              {formatCurrency(portfolioSummary.cashBalance)}
+            </span>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              Disponible inmediato
+            </span>
+          </div>
+
+          <div>
+            <span className="block text-xs text-slate-500 dark:text-slate-400">
+              Invertido y Ganancia / Pérdida
+            </span>
+            <span className="mt-0.5 block text-lg sm:text-xl font-mono tabular-nums font-bold text-slate-900 dark:text-white">
+              {formatCurrency(portfolioSummary.investedValue)}
+            </span>
+            <span
+              className={`text-[11px] font-mono tabular-nums font-semibold ${
+                portfolioSummary.unrealizedPnl >= 0
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              P&L abierto: {portfolioSummary.unrealizedPnl >= 0 ? '+' : ''}
+              {formatCurrency(portfolioSummary.unrealizedPnl)}
+            </span>
+          </div>
+
+          <div>
+            <span className="block text-xs text-slate-500 dark:text-slate-400">
+              Tienes en {asset.symbol}
+            </span>
+            <span className="mt-0.5 block text-lg sm:text-xl font-mono tabular-nums font-bold text-slate-900 dark:text-white">
+              {currentHolding ? `${currentHolding.quantity} uds` : '0 uds'}
+            </span>
+            <span
+              className={`text-[11px] font-mono tabular-nums ${
+                currentHolding
+                  ? currentHoldingPnl >= 0
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-rose-600 dark:text-rose-400'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              {currentHolding
+                ? `Valor ${formatCurrency(currentHoldingValue)} (${currentHoldingPnl >= 0 ? '+' : ''}${formatCurrency(currentHoldingPnl)})`
+                : 'Sin posición abierta'}
+            </span>
+          </div>
+        </div>
+      </section>
+
+      {/* 2. Automatic Buy / Sell Radar ("Qué Comprar, Cómo Comprar y Cuándo Vender") */}
+      <section
+        aria-label="Radar automático de oportunidades"
+        data-testid="auto-signal-radar"
+        className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-4 sm:p-5 space-y-4"
+      >
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <Radar className="w-4 h-4 text-emerald-500 shrink-0" aria-hidden="true" />
+              <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                Radar Automático: Qué Comprar, Cómo Comprar y Cuándo Vender
+              </h2>
+            </div>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Cómo operar: 1) Revisa tu efectivo arriba · 2) Elige una señal COMPRAR o VENDER y pulsa{' '}
+              <strong className="text-slate-700 dark:text-slate-200">Cargar en Boleta</strong> · 3) Verifica el Stop-Loss y confirma tu orden.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleToggleAuto()}
+              disabled={autoToggleBusy}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                autoSignalsEnabled
+                  ? 'border-emerald-500/50 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              {autoSignalsEnabled ? (
+                <Bell className="w-3.5 h-3.5" aria-hidden="true" />
+              ) : (
+                <BellOff className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+              {autoSignalsEnabled ? 'Avisos Automáticos: Activos' : 'Avisos Automáticos: Pausados'}
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleSoundAlerts}
+              aria-label="Activar o silenciar sonido de avisos"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              {soundAlerts ? (
+                <Volume2 className="w-3.5 h-3.5 text-emerald-500" aria-hidden="true" />
+              ) : (
+                <VolumeX className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+              )}
+              {soundAlerts ? 'Sonido' : 'Silencio'}
+            </button>
+
+            {onEnablePush && pushPermission && pushPermission !== 'unsupported' && (
+              <button
+                type="button"
+                disabled={pushBusy}
+                onClick={() => void onEnablePush()}
+                title={
+                  pushPermission === 'granted'
+                    ? 'Service Worker activo para alertas en segundo plano'
+                    : 'Activar alertas nativas del navegador cuando la pestaña esté inactiva'
+                }
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                  pushPermission === 'granted'
+                    ? 'border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Bell className="w-3.5 h-3.5" aria-hidden="true" />
+                {pushBusy
+                  ? 'Activando...'
+                  : pushPermission === 'granted'
+                    ? swState === 'ready'
+                      ? 'Push 2º Plano: Activo'
+                      : 'Push: Activo'
+                    : 'Activar Push'}
+              </button>
+            )}
+
+            {signals.length > 4 && (
+              <button
+                type="button"
+                onClick={() => setShowAllRadar((v) => !v)}
+                className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                {showAllRadar ? 'Ver Top 4' : `Ver todos (${signals.length})`}
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+          {displayedSignals.map((sig) => {
+            const isBuy = sig.action === 'COMPRAR';
+            const isSell = sig.action === 'VENDER';
+            const actionLabel = sig.action === 'MANTENER' ? 'ESPERAR' : sig.action;
+            const actionColor = isBuy
+              ? 'text-emerald-600 dark:text-emerald-400'
+              : isSell
+                ? 'text-rose-600 dark:text-rose-400'
+                : 'text-amber-600 dark:text-amber-400';
+
+            return (
+              <div
+                key={sig.symbol}
+                className={`rounded-lg border p-3.5 flex flex-col justify-between gap-3 transition-colors ${
+                  sig.symbol === asset.symbol
+                    ? 'border-emerald-500/70 bg-emerald-50/40 dark:bg-emerald-950/20'
+                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50'
+                }`}
+              >
+                <div className="space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-bold text-slate-900 dark:text-white">
+                        {sig.symbol}{' '}
+                        <span className="font-normal text-slate-500 dark:text-slate-400">
+                          · ${formatPrice(sig.price, sig.decimals)}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[165px]">
+                        {sig.name}
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <div className={`text-xs font-bold tracking-wide ${actionColor}`}>
+                        {actionLabel}
+                      </div>
+                      <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                        {sig.confidence}% conf.
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1.5 pt-2 border-t border-slate-200/80 dark:border-slate-800 text-[11px] font-mono tabular-nums">
+                    <div>
+                      <span className="block text-[10px] font-sans text-slate-500 dark:text-slate-400">
+                        Cómo entrar
+                      </span>
+                      <strong className="text-slate-900 dark:text-white">
+                        ${formatPrice(sig.suggestedEntry, sig.decimals)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="block text-[10px] font-sans text-slate-500 dark:text-slate-400">
+                        Vender si baja
+                      </span>
+                      <strong className="text-rose-600 dark:text-rose-400">
+                        ${formatPrice(sig.suggestedStopLoss, sig.decimals)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="block text-[10px] font-sans text-slate-500 dark:text-slate-400">
+                        Vender ganancia
+                      </span>
+                      <strong className="text-emerald-600 dark:text-emerald-400">
+                        ${formatPrice(sig.suggestedTakeProfit, sig.decimals)}
+                      </strong>
+                    </div>
+                  </div>
+
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug line-clamp-2">
+                    {sig.reasons[0]}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => handleLoadSignalIntoTicket(sig)}
+                  className={`w-full rounded-md py-1.5 px-3 text-xs font-semibold transition-colors whitespace-nowrap ${
+                    isBuy
+                      ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                      : isSell
+                        ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                        : 'border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  Cargar en Boleta
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Live Watchlist + Quantitative Signal Quick-Trade Grid */}
+      <section
+        aria-label="Activos en vivo y compra rápida con señal cuantitativa"
+        data-testid="watchlist-quick-trade-grid"
+        className="space-y-3"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] px-4 py-3">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              Señal Cuantitativa y Botones de Compra / Venta Directa
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Cada tarjeta incluye su señal cuantitativa, Stop-Loss y Take-Profit listos. Presiona{' '}
+              <strong className="text-slate-700 dark:text-slate-200">Comprar</strong> o{' '}
+              <strong className="text-slate-700 dark:text-slate-200">Vender</strong> para operar en{' '}
+              <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                {activeExchange
+                  ? `${activeExchange.label} (${activeExchange.mode === 'Paper' ? 'Demo' : 'Real'})`
+                  : 'Simulador Local'}
+              </span>
+              .
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
+              Monto por botón:
+            </span>
+            <div
+              role="group"
+              aria-label="Monto rápido de operación"
+              className="inline-flex items-center rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1"
+            >
+              {[100, 250, 500, 1000].map((amt) => (
+                <button
+                  key={amt}
+                  type="button"
+                  onClick={() => setQuickAmountUsd(amt)}
+                  className={`px-2.5 py-1 text-xs font-mono tabular-nums font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                    quickAmountUsd === amt
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  ${amt}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {quickFeedback && (
+          <div
+            role="status"
+            data-testid="quick-trade-feedback"
+            className={`flex items-center gap-2 rounded-lg border px-3.5 py-2.5 text-xs ${
+              quickFeedback.type === 'ok'
+                ? 'border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/35 text-emerald-800 dark:text-emerald-300'
+                : 'border-rose-500/40 bg-rose-50 dark:bg-rose-950/35 text-rose-800 dark:text-rose-300'
+            }`}
+          >
+            {quickFeedback.type === 'ok' ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+            ) : (
+              <ShieldAlert className="w-4 h-4 shrink-0" aria-hidden="true" />
+            )}
+            <span>{quickFeedback.text}</span>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+          {assets.map((item) => {
+            const active = item.symbol === asset.symbol;
+            const up = item.changePct >= 0;
+            const itemSignal = signalBySymbol.get(item.symbol);
+            const sigAction = itemSignal?.action ?? 'MANTENER';
+            const sigLabel =
+              sigAction === 'COMPRAR'
+                ? 'COMPRAR'
+                : sigAction === 'VENDER'
+                  ? 'VENDER'
+                  : 'ESPERAR';
+            const sigColor =
+              sigAction === 'COMPRAR'
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : sigAction === 'VENDER'
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : 'text-amber-600 dark:text-amber-400';
+
+            const previewSide: OrderSide = sigAction === 'VENDER' ? 'SELL' : 'BUY';
+            const previewLevels = computeSafeLevels(
+              item.price,
+              item.decimals,
+              previewSide,
+              itemSignal?.suggestedStopLoss,
+              itemSignal?.suggestedTakeProfit,
+            );
+            const buyingThis = quickBusyKey === `${item.symbol}:BUY`;
+            const sellingThis = quickBusyKey === `${item.symbol}:SELL`;
+            const anyBusyThis = buyingThis || sellingThis;
+
+            return (
+              <div
+                key={item.symbol}
+                data-testid={`asset-quick-card-${item.symbol}`}
+                className={`flex flex-col justify-between rounded-lg border p-3 transition-colors ${
+                  active
+                    ? 'border-emerald-500 bg-emerald-50/70 dark:bg-emerald-950/30'
+                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] hover:border-slate-300 dark:hover:border-slate-700'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => onSelectSymbol(item.symbol)}
+                  className="text-left space-y-1.5 focus-visible:outline-none"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                      {item.symbol}
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-0.5 text-[11px] font-mono tabular-nums font-medium shrink-0 ${
+                        up ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      {up ? <ArrowUpRight className="w-3 h-3" /> : <ArrowDownRight className="w-3 h-3" />}
+                      {formatPct(item.changePct)}
+                    </span>
+                  </div>
+
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="text-base font-mono tabular-nums font-bold text-slate-900 dark:text-white whitespace-nowrap">
+                      ${formatPrice(item.price, item.decimals)}
+                    </span>
+                    <span className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                      {itemSignal ? `${itemSignal.confidence}%` : '—'}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-1 text-[11px]">
+                    <span className="text-slate-500 dark:text-slate-400">Señal cuant.:</span>
+                    <span className={`font-bold tracking-wide whitespace-nowrap ${sigColor}`}>
+                      {sigLabel}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5 pt-1.5 border-t border-slate-200/80 dark:border-slate-800 text-[10px] font-mono tabular-nums">
+                    <div>
+                      <span className="block font-sans text-slate-500 dark:text-slate-400">
+                        Stop-Loss
+                      </span>
+                      <span className="font-semibold text-rose-600 dark:text-rose-400">
+                        ${previewLevels.sl}
+                      </span>
+                    </div>
+                    <div className="text-right">
+                      <span className="block font-sans text-slate-500 dark:text-slate-400">
+                        Take-Profit
+                      </span>
+                      <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                        ${previewLevels.tp}
+                      </span>
+                    </div>
+                  </div>
+                </button>
+
+                <div className="mt-2.5 pt-2 border-t border-slate-200/80 dark:border-slate-800 flex items-center gap-1.5">
+                  {sigAction === 'COMPRAR' ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={anyBusyThis}
+                        onClick={() => void handleQuickCardOrder(item, 'BUY', itemSignal)}
+                        className="flex-1 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-2.5 py-1.5 text-[11px] font-semibold text-white transition-colors whitespace-nowrap"
+                      >
+                        {buyingThis ? 'Comprando...' : 'Comprar SL/TP'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={anyBusyThis}
+                        onClick={() => void handleQuickCardOrder(item, 'SELL', itemSignal)}
+                        className="rounded-md border border-slate-200 dark:border-slate-700 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-60 px-2 py-1.5 text-[11px] font-medium text-rose-600 dark:text-rose-400 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        {sellingThis ? '...' : 'Vender'}
+                      </button>
+                    </>
+                  ) : sigAction === 'VENDER' ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={anyBusyThis}
+                        onClick={() => void handleQuickCardOrder(item, 'SELL', itemSignal)}
+                        className="flex-1 rounded-md bg-rose-600 hover:bg-rose-700 disabled:opacity-60 px-2.5 py-1.5 text-[11px] font-semibold text-white transition-colors whitespace-nowrap"
+                      >
+                        {sellingThis ? 'Vendiendo...' : 'Vender SL/TP'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={anyBusyThis}
+                        onClick={() => void handleQuickCardOrder(item, 'BUY', itemSignal)}
+                        className="rounded-md border border-slate-200 dark:border-slate-700 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 disabled:opacity-60 px-2 py-1.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        {buyingThis ? '...' : 'Comprar'}
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        disabled={anyBusyThis}
+                        onClick={() => void handleQuickCardOrder(item, 'BUY', itemSignal)}
+                        className="flex-1 rounded-md border border-emerald-500/40 bg-emerald-50/70 dark:bg-emerald-950/30 hover:bg-emerald-600 hover:text-white disabled:opacity-60 px-2 py-1.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 transition-colors whitespace-nowrap"
+                      >
+                        {buyingThis ? '...' : 'Comprar'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={anyBusyThis}
+                        onClick={() => void handleQuickCardOrder(item, 'SELL', itemSignal)}
+                        className="flex-1 rounded-md border border-rose-500/40 bg-rose-50/70 dark:bg-rose-950/30 hover:bg-rose-600 hover:text-white disabled:opacity-60 px-2 py-1.5 text-[11px] font-semibold text-rose-700 dark:text-rose-300 transition-colors whitespace-nowrap"
+                      >
+                        {sellingThis ? '...' : 'Vender'}
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Main Workspace Split: Chart & Indicators (left) + Broker Guide / Order Ticket (right) */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+        <div className="xl:col-span-8 space-y-5">
+          {/* Asset Header & Chart Controls */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
+              <div>
+                <div className="flex flex-wrap items-baseline gap-2.5">
+                  <h2 className="text-xl font-bold text-slate-900 dark:text-white">
+                    {asset.symbol} · {asset.name}
+                  </h2>
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    {asset.exchange} · {asset.category} ·{' '}
+                    <strong
+                      className={
+                        asset.dataSource === 'Simulador'
+                          ? 'text-slate-600 dark:text-slate-300'
+                          : 'text-emerald-600 dark:text-emerald-400'
+                      }
+                    >
+                      {asset.dataSource}
+                    </strong>
+                  </span>
+                </div>
+                <div className="mt-1.5 flex flex-wrap items-baseline gap-4">
+                  <span
+                    data-testid="live-asset-price"
+                    className="text-2xl font-mono tabular-nums font-bold text-slate-900 dark:text-white"
+                  >
+                    ${formatPrice(asset.price, asset.decimals)}
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-1 text-sm font-mono tabular-nums font-semibold ${
+                      asset.changePct >= 0
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-rose-600 dark:text-rose-400'
+                    }`}
+                  >
+                    {asset.changePct >= 0 ? (
+                      <ArrowUpRight className="w-4 h-4" />
+                    ) : (
+                      <ArrowDownRight className="w-4 h-4" />
+                    )}
+                    {formatPct(asset.changePct)} (24h)
+                  </span>
+                  <span className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                    Máx {formatPrice(asset.high24h, asset.decimals)} · Mín{' '}
+                    {formatPrice(asset.low24h, asset.decimals)}
+                  </span>
+                </div>
+              </div>
+
+              {/* Timeframe & Indicator Toggles */}
+              <div className="flex flex-wrap items-center gap-2">
+                <div
+                  role="group"
+                  aria-label="Temporalidad"
+                  className="inline-flex items-center rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1"
+                >
+                  {TIMEFRAMES.map((tf) => (
+                    <button
+                      key={tf}
+                      type="button"
+                      onClick={() => onChangeTimeframe(tf)}
+                      className={`px-2.5 py-1 text-xs font-mono font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                        timeframe === tf
+                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      {tf}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Indicator Overlay Buttons */}
+            <div className="flex flex-wrap items-center gap-2 py-3">
+              {[
+                { label: 'EMA 20/50', active: showEMA, toggle: () => setShowEMA((v) => !v) },
+                { label: 'Bollinger', active: showBollinger, toggle: () => setShowBollinger((v) => !v) },
+                { label: 'RSI (14)', active: showRSI, toggle: () => setShowRSI((v) => !v) },
+                { label: 'MACD', active: showMACD, toggle: () => setShowMACD((v) => !v) },
+                { label: 'Niveles SL/TP', active: showTargets, toggle: () => setShowTargets((v) => !v) },
+              ].map((ind) => (
+                <button
+                  key={ind.label}
+                  type="button"
+                  aria-pressed={ind.active}
+                  onClick={ind.toggle}
+                  className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    ind.active
+                      ? 'border-emerald-500/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  {ind.label}
+                </button>
+              ))}
+            </div>
+
+            <CandlestickChart
+              candles={candles}
+              decimals={asset.decimals}
+              snapshot={snapshot}
+              showEMA={showEMA}
+              showBollinger={showBollinger}
+              showRSI={showRSI}
+              showMACD={showMACD}
+              showTargets={showTargets}
+            />
+          </div>
+
+          {/* Technical Indicators Matrix */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5">
+            <div className="flex items-center justify-between gap-4 pb-3 border-b border-slate-200 dark:border-slate-800">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                Lectura Técnica en Tiempo Real
+              </h3>
+              <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                Sesgo técnico: <strong className="text-slate-900 dark:text-white">{snapshot.trend}</strong> · Confianza{' '}
+                <strong className="font-mono tabular-nums">{snapshot.confidence}%</strong>
+              </span>
+            </div>
+
+            <div className="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-4">
+              <div>
+                <div className="text-xs text-slate-500 dark:text-slate-400">RSI (14)</div>
+                <div className="mt-1 text-lg font-mono tabular-nums font-semibold text-slate-900 dark:text-white">
+                  {snapshot.rsi14 !== null ? snapshot.rsi14.toFixed(1) : '—'}
+                </div>
+                <div className="text-xs text-slate-500 dark:text-slate-400">
+                  {snapshot.rsi14 !== null && snapshot.rsi14 < 35
+                    ? 'Sobreventa'
+                    : snapshot.rsi14 !== null && snapshot.rsi14 > 70
+                      ? 'Sobrecompra'
+                      : 'Zona neutral'}
+                </div>
+              </div>
+              <div>
+                <div className="text-xs text-slate-500 dark:text-slate-400">EMA 20 / EMA 50</div>
+                <div className="mt-1 text-lg font-mono tabular-nums font-semibold text-slate-900 dark:text-white">
+                  {snapshot.ema20 !== null ? formatPrice(snapshot.ema20, asset.decimals) : '—'}
+                </div>
+                <div className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  EMA50: {snapshot.ema50 !== null ? formatPrice(snapshot.ema50, asset.decimals) : '—'}
+                </div>
+              </div>
+              <div>
+                <div className="text-xs text-slate-500 dark:text-slate-400">Histograma MACD</div>
+                <div
+                  className={`mt-1 text-lg font-mono tabular-nums font-semibold ${
+                    (snapshot.macdHistogram ?? 0) >= 0
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-rose-600 dark:text-rose-400'
+                  }`}
+                >
+                  {snapshot.macdHistogram !== null ? snapshot.macdHistogram.toFixed(4) : '—'}
+                </div>
+                <div className="text-xs text-slate-500 dark:text-slate-400">
+                  {(snapshot.macdHistogram ?? 0) >= 0 ? 'Impulso alcista' : 'Presión bajista'}
+                </div>
+              </div>
+              <div>
+                <div className="text-xs text-slate-500 dark:text-slate-400">Soporte / Resistencia</div>
+                <div className="mt-1 text-sm font-mono tabular-nums font-semibold text-slate-900 dark:text-white">
+                  S: {formatPrice(snapshot.support, asset.decimals)}
+                </div>
+                <div className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  R: {formatPrice(snapshot.resistance, asset.decimals)}
+                </div>
+              </div>
+            </div>
+
+            <ul className="mt-4 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
+              {snapshot.reasons.map((r, i) => (
+                <li key={i} className="flex items-start gap-2">
+                  <TrendingUp className="w-3.5 h-3.5 mt-0.5 text-emerald-500 shrink-0" aria-hidden="true" />
+                  <span>{r}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+
+        {/* Right Column: AI Trading Strategy + How to Bet in Broker + Order Ticket */}
+        <div className="xl:col-span-4 space-y-5">
+          {/* AI Trading Advisor & Broker Execution Plan */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+                <BrainCircuit className="w-4 h-4 text-emerald-500" aria-hidden="true" />
+                Guía de Operación e IA
+              </h3>
+              <select
+                aria-label="Perfil de riesgo"
+                value={riskProfile}
+                onChange={(e) =>
+                  void onChangeRiskProfile(
+                    e.target.value as 'Conservador' | 'Moderado' | 'Agresivo',
+                  )
+                }
+                className="rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1 text-xs font-medium text-slate-700 dark:text-slate-200"
+              >
+                <option value="Conservador">Conservador</option>
+                <option value="Moderado">Moderado</option>
+                <option value="Agresivo">Agresivo</option>
+              </select>
+            </div>
+
+            {/* Quantitative Signal + AI Trigger */}
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs text-slate-500 dark:text-slate-400">
+                  {aiRec ? 'Recomendación IA' : 'Señal Cuantitativa'}
+                </span>
+                <span
+                  className={`text-sm font-bold tracking-wide ${
+                    (aiRec?.action ?? snapshot.action) === 'COMPRAR'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : (aiRec?.action ?? snapshot.action) === 'VENDER'
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  {aiRec?.action ?? snapshot.action} · {aiRec?.confidence ?? snapshot.confidence}%
+                </span>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2 pt-1 text-xs font-mono tabular-nums">
+                <div>
+                  <span className="block text-[11px] text-slate-500 dark:text-slate-400 font-sans">Entrada</span>
+                  <strong className="text-slate-900 dark:text-white">
+                    {formatPrice(aiRec?.entryPrice ?? snapshot.suggestedEntry, asset.decimals)}
+                  </strong>
+                </div>
+                <div>
+                  <span className="block text-[11px] text-slate-500 dark:text-slate-400 font-sans">Stop-Loss</span>
+                  <strong className="text-rose-600 dark:text-rose-400">
+                    {formatPrice(aiRec?.stopLoss ?? snapshot.suggestedStopLoss, asset.decimals)}
+                  </strong>
+                </div>
+                <div>
+                  <span className="block text-[11px] text-slate-500 dark:text-slate-400 font-sans">Take-Profit</span>
+                  <strong className="text-emerald-600 dark:text-emerald-400">
+                    {formatPrice(aiRec?.takeProfit ?? snapshot.suggestedTakeProfit, asset.decimals)}
+                  </strong>
+                </div>
+              </div>
+
+              {aiRec ? (
+                <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                  <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                    {aiRec.thesis}
+                  </p>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Ratio R:B {aiRec.riskReward} · Asignación sugerida {aiRec.suggestedAllocationPct}% ·{' '}
+                    {formatTimeOnly(aiRec.generatedAt)}
+                  </div>
+                  <ol className="space-y-1 text-xs text-slate-700 dark:text-slate-300 list-decimal list-inside">
+                    {aiRec.brokerSteps.map((step, idx) => (
+                      <li key={idx}>{step}</li>
+                    ))}
+                  </ol>
+                </div>
+              ) : (
+                <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
+                  <p className="font-medium text-slate-800 dark:text-slate-200">
+                    Cómo operar en tu broker paso a paso:
+                  </p>
+                  <ol className="space-y-1 list-decimal list-inside">
+                    <li>Elige orden Límite cerca de ${formatPrice(snapshot.suggestedEntry, asset.decimals)}.</li>
+                    <li>Fija Stop-Loss automático en ${formatPrice(snapshot.suggestedStopLoss, asset.decimals)}.</li>
+                    <li>Programa Take-Profit en ${formatPrice(snapshot.suggestedTakeProfit, asset.decimals)} (R:B 1:{snapshot.riskRewardRatio}).</li>
+                  </ol>
+                </div>
+              )}
+            </div>
+
+            {aiError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 p-3 text-xs text-amber-800 dark:text-amber-300"
+              >
+                <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{aiError}</span>
+              </div>
+            )}
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleAnalyzeAI()}
+                disabled={aiLoading}
+                className="flex-1 inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-4 py-2.5 text-xs font-semibold text-white transition-colors whitespace-nowrap"
+              >
+                <BrainCircuit className="w-4 h-4" aria-hidden="true" />
+                {aiLoading ? 'Analizando mercado...' : 'Analizar con IA'}
+              </button>
+              <button
+                type="button"
+                onClick={applySuggestedLevels}
+                className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+              >
+                Cargar niveles
+              </button>
+            </div>
+          </div>
+
+          {/* Order Execution Ticket */}
+          <form
+            ref={orderTicketRef}
+            onSubmit={(e) => void handleOrderSubmit(e)}
+            className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                Boleta de Orden · {asset.symbol}
+              </h3>
+              <span className="text-xs font-mono tabular-nums text-emerald-600 dark:text-emerald-400 font-semibold">
+                Libre: {formatCurrency(cashBalance)}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5 rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setSide('BUY');
+                  manualLevelsRef.current = false;
+                  const levels = computeSafeLevels(execPrice, asset.decimals, 'BUY');
+                  setStopLoss(levels.sl);
+                  setTakeProfit(levels.tp);
+                }}
+                className={`rounded-md py-2 text-xs font-semibold transition-colors ${
+                  side === 'BUY'
+                    ? 'bg-emerald-600 text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                Comprar (Largo)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSide('SELL');
+                  manualLevelsRef.current = false;
+                  const levels = computeSafeLevels(execPrice, asset.decimals, 'SELL');
+                  setStopLoss(levels.sl);
+                  setTakeProfit(levels.tp);
+                }}
+                className={`rounded-md py-2 text-xs font-semibold transition-colors ${
+                  side === 'SELL'
+                    ? 'bg-rose-600 text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                Vender (Cerrar)
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label
+                  htmlFor="order-type"
+                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                >
+                  Tipo de orden
+                </label>
+                <select
+                  id="order-type"
+                  value={orderType}
+                  onChange={(e) => setOrderType(e.target.value as OrderType)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
+                >
+                  <option value="MARKET">Mercado</option>
+                  <option value="LIMIT">Límite</option>
+                  <option value="STOP">Stop</option>
+                </select>
+              </div>
+              <div>
+                <label
+                  htmlFor="order-exchange"
+                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                >
+                  Broker / Exchange
+                </label>
+                <select
+                  id="order-exchange"
+                  value={selectedExchangeId}
+                  onChange={(e) => setSelectedExchangeId(e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
+                >
+                  <option value="SIMULATOR">Simulador Local (USD)</option>
+                  {exchanges.map((ex) => (
+                    <option key={ex.id} value={ex.id}>
+                      {ex.label} ({ex.provider === 'Binance' && ex.mode === 'Paper' ? 'Testnet' : ex.mode === 'Paper' ? 'Demo' : 'Real'})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {isCapitalSelected && (
+              <div
+                className={`rounded-lg border px-3 py-2 text-xs ${
+                  activeExchange.mode === 'Live'
+                    ? 'border-rose-500/40 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300'
+                    : 'border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                }`}
+              >
+                {activeExchange.mode === 'Live'
+                  ? 'ADVERTENCIA: Esta orden abrirá una posición con dinero real en Capital.com Live.'
+                  : 'Modo Demo activo: la operación se enviará a Capital.com Demo con capital virtual.'}
+              </div>
+            )}
+
+            {isBinanceSelected && (
+              <div
+                className={`rounded-lg border px-3 py-2 text-xs ${
+                  !isBinancePairSupported
+                    ? 'border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
+                    : activeExchange.mode === 'Live'
+                      ? 'border-rose-500/40 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300'
+                      : 'border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                }`}
+              >
+                {!isBinancePairSupported
+                  ? `Binance Spot solo opera pares Cripto (BTC-USD, ETH-USD, SOL-USD, BNB-USD). Selecciona Simulador Local para ${asset.symbol}.`
+                  : activeExchange.mode === 'Live'
+                    ? 'ADVERTENCIA: Las órdenes se ejecutarán con fondos reales en Binance Live.'
+                    : 'Modo Demo activo: las órdenes se enviarán a Binance Spot Testnet con saldo virtual.'}
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label
+                  htmlFor="order-qty"
+                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                >
+                  Cantidad ({asset.symbol})
+                </label>
+                <input
+                  id="order-qty"
+                  type="number"
+                  step="any"
+                  min="0.0001"
+                  value={quantity}
+                  onChange={(e) => setQuantity(e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm font-mono tabular-nums text-slate-900 dark:text-white"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="order-limit-price"
+                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                >
+                  {orderType === 'MARKET' ? 'Precio mercado' : 'Precio límite'}
+                </label>
+                <input
+                  id="order-limit-price"
+                  type="number"
+                  step="any"
+                  disabled={orderType === 'MARKET'}
+                  value={orderType === 'MARKET' ? asset.price.toFixed(asset.decimals) : limitPrice}
+                  onChange={(e) => setLimitPrice(e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 disabled:opacity-60 px-3 py-2 text-sm font-mono tabular-nums text-slate-900 dark:text-white"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label
+                  htmlFor="order-sl"
+                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                >
+                  Stop-Loss (cortar si baja)
+                </label>
+                <input
+                  id="order-sl"
+                  type="number"
+                  step="any"
+                  value={stopLoss}
+                  onChange={(e) => {
+                    manualLevelsRef.current = true;
+                    setStopLoss(e.target.value);
+                  }}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono tabular-nums text-slate-900 dark:text-white"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="order-tp"
+                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                >
+                  Take-Profit (vender ganancia)
+                </label>
+                <input
+                  id="order-tp"
+                  type="number"
+                  step="any"
+                  value={takeProfit}
+                  onChange={(e) => {
+                    manualLevelsRef.current = true;
+                    setTakeProfit(e.target.value);
+                  }}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono tabular-nums text-slate-900 dark:text-white"
+                />
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 px-3 py-2.5 space-y-1 text-xs font-mono tabular-nums">
+              <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                <span>Subtotal estimado</span>
+                <span className="text-slate-900 dark:text-white font-medium">{formatCurrency(estTotal)}</span>
+              </div>
+              <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                <span>Comisión broker (0.08%)</span>
+                <span>{formatCurrency(estFee)}</span>
+              </div>
+              {currentHolding && (
+                <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                  <span>Tenencia actual</span>
+                  <span className="text-emerald-600 dark:text-emerald-400">
+                    {currentHolding.quantity} {asset.symbol}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {orderMessage && (
+              <div
+                role="status"
+                className={`flex items-center gap-2 rounded-lg px-3 py-2 text-xs ${
+                  orderMessage.type === 'ok'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                    : 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-500/30'
+                }`}
+              >
+                {orderMessage.type === 'ok' ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                ) : (
+                  <ShieldAlert className="w-4 h-4 shrink-0" aria-hidden="true" />
+                )}
+                <span>{orderMessage.text}</span>
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={orderBusy}
+              className={`w-full rounded-lg py-2.5 text-sm font-semibold text-white transition-colors disabled:opacity-60 ${
+                side === 'BUY'
+                  ? 'bg-emerald-600 hover:bg-emerald-700'
+                  : 'bg-rose-600 hover:bg-rose-700'
+              }`}
+            >
+              {orderBusy
+                ? 'Enviando orden...'
+                : side === 'BUY'
+                  ? `Comprar ${asset.symbol}`
+                  : `Vender ${asset.symbol}`}
+            </button>
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+};
