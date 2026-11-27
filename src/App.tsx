@@ -119,6 +119,7 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<TechnicalSnapshot>(EMPTY_SNAPSHOT);
   const [news, setNews] = useState<NewsItem[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
+  const [isServerless, setIsServerless] = useState(false);
   const [liveToast, setLiveToast] = useState<AppNotification | null>(null);
   const [soundAlerts, setSoundAlerts] = useState(true);
   const soundAlertsRef = useRef(true);
@@ -253,7 +254,12 @@ export default function App() {
           apiFetch<{ assets: Asset[] }>('/api/market/assets'),
           apiFetch<{ signals: AssetSignal[] }>('/api/market/signals?timeframe=1H'),
           apiFetch<{ news: NewsItem[] }>('/api/news'),
-          apiFetch<{ token: string; deviceId: string; workspace: WorkspaceState }>('/api/auth/demo', {
+          apiFetch<{
+            token: string;
+            deviceId: string;
+            serverless?: boolean;
+            workspace: WorkspaceState;
+          }>('/api/auth/demo', {
             method: 'POST',
             body: JSON.stringify({
               deviceId: deviceIdRef.current,
@@ -265,6 +271,7 @@ export default function App() {
         if (!active) return;
         tokenRef.current = authRes.token;
         deviceIdRef.current = authRes.deviceId;
+        setIsServerless(Boolean(authRes.serverless));
         setToken(authRes.token);
         setWorkspace(authRes.workspace);
         setAssets(assetsRes.assets);
@@ -340,6 +347,7 @@ export default function App() {
 
     const startHttpPolling = () => {
       if (pollTimer) return;
+      setWsConnected(true);
       pollTimer = setInterval(() => {
         if (closedByEffect) return;
         void Promise.all([
@@ -350,6 +358,7 @@ export default function App() {
         ])
           .then(([assetsRes, signalsRes]) => {
             if (closedByEffect) return;
+            setWsConnected(true);
             applyUpdatedAssets(assetsRes.assets);
             setSignals(signalsRes.signals);
           })
@@ -408,7 +417,11 @@ export default function App() {
       };
     };
 
-    connect();
+    if (isServerless) {
+      startHttpPolling();
+    } else {
+      connect();
+    }
 
     return () => {
       closedByEffect = true;
@@ -416,7 +429,7 @@ export default function App() {
       if (pollTimer) clearInterval(pollTimer);
       ws?.close();
     };
-  }, [token, apiFetch, playSignalChime, pushNotifications.notifyIfBackground]);
+  }, [token, isServerless, apiFetch, playSignalChime, pushNotifications.notifyIfBackground]);
 
   const unreadCount = useMemo(
     () => workspace?.notifications.filter((n) => !n.read).length ?? 0,
@@ -1243,6 +1256,7 @@ export default function App() {
                   exchanges={workspace.exchanges}
                   devices={workspace.devices}
                   wsConnected={wsConnected}
+                  isServerless={isServerless}
                   onLockVault={handleLockVault}
                   onSetup2FA={handleSetup2FA}
                   onEnable2FA={handleEnable2FA}

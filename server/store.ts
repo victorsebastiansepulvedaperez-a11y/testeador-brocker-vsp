@@ -45,6 +45,7 @@ export interface StoredUser {
   exchanges: StoredExchange[];
   devices: DeviceSession[];
   pushSubscriptions?: StoredPushSubscription[];
+  envCapitalDismissed?: boolean;
 }
 
 interface StoreFile {
@@ -91,6 +92,55 @@ export class VaultStore {
     }
   }
 
+  private syncEnvCapitalConnector(user: StoredUser): void {
+    const apiKey = process.env.CAPITAL_API_KEY?.trim();
+    const identifier = process.env.CAPITAL_IDENTIFIER?.trim();
+    const apiPassword = process.env.CAPITAL_API_PASSWORD?.trim();
+    if (!apiKey || !identifier || !apiPassword) {
+      const before = user.exchanges.length;
+      user.exchanges = user.exchanges.filter((ex) => ex.id !== 'EX-ENV-CAPITAL');
+      if (user.exchanges.length !== before) {
+        this.save();
+      }
+      return;
+    }
+    if (user.envCapitalDismissed) {
+      return;
+    }
+
+    const mode: 'Live' | 'Paper' =
+      process.env.CAPITAL_MODE?.trim().toLowerCase() === 'live' ? 'Live' : 'Paper';
+    const label = mode === 'Live' ? 'Capital.com Real (Env)' : 'Capital.com Demo (Env)';
+    const maskedKey = maskApiKey(apiKey);
+    const existingIdx = user.exchanges.findIndex((ex) => ex.id === 'EX-ENV-CAPITAL');
+
+    const connector: StoredExchange = {
+      id: 'EX-ENV-CAPITAL',
+      provider: 'Capital.com',
+      label,
+      mode,
+      maskedKey,
+      encryptedApiKey: encryptSecret(apiKey),
+      encryptedApiSecret: encryptSecret(apiPassword),
+      encryptedIdentifier: encryptSecret(identifier),
+      status: 'Verificado',
+      lastSyncAt: Date.now(),
+      autoSync: true,
+    };
+
+    if (existingIdx >= 0) {
+      const prev = user.exchanges[existingIdx];
+      if (prev.maskedKey !== maskedKey || prev.mode !== mode) {
+        user.exchanges[existingIdx] = connector;
+        this.save();
+      }
+      return;
+    }
+
+    user.exchanges.unshift(connector);
+    this.save();
+  }
+
   public ensureDemoUser(): StoredUser {
     const existing = this.data.users['demo-vault'];
     if (existing) {
@@ -102,6 +152,7 @@ export class VaultStore {
         existing.exchanges = existing.exchanges.filter((ex) => ex.id !== 'EX-1');
         this.save();
       }
+      this.syncEnvCapitalConnector(existing);
       return existing;
     }
 
@@ -263,17 +314,26 @@ export class VaultStore {
     };
 
     this.data.users[demo.userId] = demo;
+    this.syncEnvCapitalConnector(demo);
     this.save();
     return demo;
   }
 
   public getUserById(userId: string): StoredUser | undefined {
-    return this.data.users[userId];
+    const user = this.data.users[userId];
+    if (user) {
+      this.syncEnvCapitalConnector(user);
+    }
+    return user;
   }
 
   public getUserByEmail(email: string): StoredUser | undefined {
     const normalized = email.trim().toLowerCase();
-    return Object.values(this.data.users).find((u) => u.email.toLowerCase() === normalized);
+    const user = Object.values(this.data.users).find((u) => u.email.toLowerCase() === normalized);
+    if (user) {
+      this.syncEnvCapitalConnector(user);
+    }
+    return user;
   }
 
   public createUser(email: string, displayName: string, password: string): StoredUser {
@@ -326,6 +386,7 @@ export class VaultStore {
       devices: [],
     };
     this.data.users[userId] = user;
+    this.syncEnvCapitalConnector(user);
     this.save();
     return user;
   }

@@ -24,6 +24,7 @@ interface SecurityViewProps {
   exchanges: ExchangeConnection[];
   devices: DeviceSession[];
   wsConnected: boolean;
+  isServerless?: boolean;
   onLockVault: () => Promise<void>;
   onSetup2FA: () => Promise<{ secret: string; otpauthUri: string; qrDataUrl: string }>;
   onEnable2FA: (code: string) => Promise<void>;
@@ -52,6 +53,7 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
   exchanges,
   devices,
   wsConnected,
+  isServerless = false,
   onLockVault,
   onSetup2FA,
   onEnable2FA,
@@ -668,7 +670,11 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
               Dispositivos Sincronizados en Tiempo Real
             </h3>
             <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
-              {wsConnected ? 'WebSocket En Línea' : 'Reconectando...'}
+              {wsConnected
+                ? isServerless
+                  ? 'Sincronización HTTPS En Línea'
+                  : 'WebSocket En Línea'
+                : 'Reconectando...'}
             </span>
           </div>
 

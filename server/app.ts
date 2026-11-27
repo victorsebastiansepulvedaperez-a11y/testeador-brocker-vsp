@@ -352,6 +352,7 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     res.json({
       token,
       deviceId,
+      serverless: Boolean(process.env.VERCEL),
       workspace: store.toPublicWorkspace(demo),
     });
   });
@@ -392,6 +393,7 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     res.status(201).json({
       token,
       deviceId,
+      serverless: Boolean(process.env.VERCEL),
       workspace: store.toPublicWorkspace(user),
     });
   });
@@ -440,6 +442,7 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     res.json({
       token,
       deviceId,
+      serverless: Boolean(process.env.VERCEL),
       workspace: store.toPublicWorkspace(user),
     });
   });
@@ -1390,6 +1393,9 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
 
   app.delete('/api/exchanges/:id', requireAuth, requireUnlocked, (req: AuthedRequest, res) => {
     const user = req.auth!.user;
+    if (req.params.id === 'EX-ENV-CAPITAL') {
+      user.envCapitalDismissed = true;
+    }
     user.exchanges = user.exchanges.filter((e) => e.id !== req.params.id);
     store.save();
     const workspace = store.toPublicWorkspace(user);

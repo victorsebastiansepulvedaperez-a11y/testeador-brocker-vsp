@@ -148,3 +148,44 @@ test('normalizeCapitalOrderLevels prevents stale SL/TP from another asset and ke
   assert.ok((invertedSell.stopLevel ?? 0) > 1698.6);
   assert.ok((invertedSell.profitLevel ?? 0) < 1694.4 && (invertedSell.profitLevel ?? 0) > 0);
 });
+
+test('VaultStore auto-provisions Capital.com connector from env vars and masks public output', async () => {
+  const prevKey = process.env.CAPITAL_API_KEY;
+  const prevId = process.env.CAPITAL_IDENTIFIER;
+  const prevPass = process.env.CAPITAL_API_PASSWORD;
+  const prevMode = process.env.CAPITAL_MODE;
+
+  process.env.CAPITAL_API_KEY = 'CAP_TEST_API_KEY_12345';
+  process.env.CAPITAL_IDENTIFIER = 'trader@example.com';
+  process.env.CAPITAL_API_PASSWORD = 'SecretApiPassword99';
+  process.env.CAPITAL_MODE = 'Paper';
+
+  try {
+    const { VaultStore } = await import('./store');
+    const store = new VaultStore();
+    const demo = store.ensureDemoUser();
+    const pub = store.toPublicWorkspace(demo);
+    const cap = pub.exchanges.find((ex) => ex.id === 'EX-ENV-CAPITAL');
+    assert.ok(cap);
+    assert.equal(cap?.provider, 'Capital.com');
+    assert.equal(cap?.mode, 'Paper');
+    assert.ok(!JSON.stringify(pub).includes('CAP_TEST_API_KEY_12345'));
+    assert.ok(!JSON.stringify(pub).includes('SecretApiPassword99'));
+
+    const decrypted = store.getDecryptedExchangeCredentials(demo.userId, 'EX-ENV-CAPITAL');
+    assert.equal(decrypted?.apiKey, 'CAP_TEST_API_KEY_12345');
+    assert.equal(decrypted?.identifier, 'trader@example.com');
+    assert.equal(decrypted?.apiSecret, 'SecretApiPassword99');
+  } finally {
+    if (prevKey === undefined) delete process.env.CAPITAL_API_KEY;
+    else process.env.CAPITAL_API_KEY = prevKey;
+    if (prevId === undefined) delete process.env.CAPITAL_IDENTIFIER;
+    else process.env.CAPITAL_IDENTIFIER = prevId;
+    if (prevPass === undefined) delete process.env.CAPITAL_API_PASSWORD;
+    else process.env.CAPITAL_API_PASSWORD = prevPass;
+    if (prevMode === undefined) delete process.env.CAPITAL_MODE;
+    else process.env.CAPITAL_MODE = prevMode;
+    const { VaultStore } = await import('./store');
+    new VaultStore().ensureDemoUser();
+  }
+});
