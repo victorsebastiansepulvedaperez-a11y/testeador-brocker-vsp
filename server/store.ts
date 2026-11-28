@@ -13,7 +13,14 @@ import type {
   UserSecurityProfile,
   WorkspaceState,
 } from '../src/lib/types';
-import { decryptSecret, encryptSecret, hashPassword, maskApiKey } from './security';
+import {
+  decryptSecret,
+  encryptSecret,
+  hashPassword,
+  maskApiKey,
+  timingSafeEqualStrings,
+  verifyPassword,
+} from './security';
 import type { StoredPushSubscription } from './push';
 
 interface StoredExchange extends ExchangeConnection {
@@ -28,6 +35,7 @@ export interface StoredUser {
   displayName: string;
   passwordHash: string | null;
   isDemo: boolean;
+  isOwner?: boolean;
   twoFactorEnabled: boolean;
   totpSecret: string | null;
   pendingTotpSecret: string | null;
@@ -62,7 +70,6 @@ export class VaultStore {
 
   constructor() {
     this.load();
-    this.ensureDemoUser();
   }
 
   private load() {
@@ -93,6 +100,9 @@ export class VaultStore {
   }
 
   private syncEnvCapitalConnector(user: StoredUser): void {
+    if (!user.isOwner && user.userId !== 'demo-vault') {
+      return;
+    }
     const apiKey = process.env.CAPITAL_API_KEY?.trim();
     const identifier = process.env.CAPITAL_IDENTIFIER?.trim();
     const apiPassword = process.env.CAPITAL_API_PASSWORD?.trim();
@@ -327,6 +337,228 @@ export class VaultStore {
     return demo;
   }
 
+  public getEnvLoginConfig(): { email: string | null; password: string | null } {
+    const email = process.env.APP_LOGIN_EMAIL?.trim().toLowerCase() || null;
+    const password = process.env.APP_LOGIN_PASSWORD?.trim() || null;
+    return { email, password };
+  }
+
+  public isEnvLoginActive(): boolean {
+    return Boolean(this.getEnvLoginConfig().password);
+  }
+
+  public getOwnerUser(): StoredUser | undefined {
+    const owner =
+      this.data.users['owner-vault'] ||
+      Object.values(this.data.users).find((u) => u.isOwner === true);
+    if (owner) {
+      this.syncEnvCapitalConnector(owner);
+    }
+    return owner;
+  }
+
+  public isSetupRequired(): boolean {
+    if (this.isEnvLoginActive()) {
+      return false;
+    }
+    const owner = this.getOwnerUser();
+    return !Boolean(owner?.passwordHash);
+  }
+
+  private buildStarterOwnerUser(
+    email: string,
+    displayName: string,
+    passwordHash: string | null,
+  ): StoredUser {
+    const now = Date.now();
+    return {
+      userId: 'owner-vault',
+      email: email.trim().toLowerCase(),
+      displayName: displayName.trim() || 'Portafolio Principal',
+      passwordHash,
+      isDemo: false,
+      isOwner: true,
+      twoFactorEnabled: false,
+      totpSecret: null,
+      pendingTotpSecret: null,
+      biometricEnabled: false,
+      passkeys: [],
+      vaultLocked: false,
+      riskProfile: 'Moderado',
+      theme: 'dark',
+      autoSignalsEnabled: true,
+      cashBalance: 28450.0,
+      positions: [
+        {
+          symbol: 'NVDA',
+          name: 'NVIDIA Corp.',
+          category: 'Acciones',
+          quantity: 45,
+          avgEntryPrice: 132.4,
+          stopLoss: 124.0,
+          takeProfit: 162.0,
+          exchangeSource: 'Simulador Local',
+          updatedAt: now - 86_400_000 * 3,
+        },
+        {
+          symbol: 'BTC-USD',
+          name: 'Bitcoin / USD',
+          category: 'Cripto',
+          quantity: 0.18,
+          avgEntryPrice: 88200.0,
+          stopLoss: 84000.0,
+          takeProfit: 102000.0,
+          exchangeSource: 'Simulador Local',
+          updatedAt: now - 86_400_000 * 2,
+        },
+      ],
+      transactions: [
+        {
+          id: 'TX-9041',
+          timestamp: now - 86_400_000 * 5,
+          symbol: 'USD',
+          type: 'DEPÓSITO',
+          orderType: 'TRANSFER',
+          quantity: 1,
+          price: 55000,
+          total: 55000,
+          fee: 0,
+          exchange: 'Bóveda Principal',
+          notes: 'Fondeo inicial de cuenta privada',
+        },
+      ],
+      alerts: [
+        {
+          id: 'ALT-101',
+          symbol: 'NVDA',
+          indicator: 'RSI',
+          operator: 'BELOW',
+          threshold: 35,
+          active: true,
+          triggeredCount: 0,
+          createdAt: now - 86_400_000,
+          channel: 'App + Push',
+        },
+      ],
+      notifications: [
+        {
+          id: 'NOTIF-1',
+          title: 'Acceso privado protegido activo',
+          message: 'Tu terminal y conectores de broker están resguardados bajo sesión autenticada.',
+          severity: 'success',
+          createdAt: now - 600_000,
+          read: false,
+        },
+      ],
+      exchanges: [],
+      devices: [],
+    };
+  }
+
+  public claimOwnerAccount(email: string, password: string, displayName?: string): StoredUser {
+    if (!this.isSetupRequired()) {
+      throw new Error('La cuenta principal ya fue configurada.');
+    }
+    const existing = this.getOwnerUser();
+    const normalizedEmail = email.trim().toLowerCase();
+    const hashed = hashPassword(password);
+    if (existing) {
+      existing.email = normalizedEmail;
+      existing.passwordHash = hashed;
+      existing.isDemo = false;
+      existing.isOwner = true;
+      if (displayName?.trim()) existing.displayName = displayName.trim();
+      this.syncEnvCapitalConnector(existing);
+      this.save();
+      return existing;
+    }
+
+    const owner = this.buildStarterOwnerUser(
+      normalizedEmail,
+      displayName || 'Portafolio Principal',
+      hashed,
+    );
+    this.data.users[owner.userId] = owner;
+    this.syncEnvCapitalConnector(owner);
+    this.save();
+    return owner;
+  }
+
+  public verifyLoginCredentials(email: string, password: string): StoredUser | null {
+    const normalizedEmail = email.trim().toLowerCase();
+    const envCfg = this.getEnvLoginConfig();
+
+    if (envCfg.password) {
+      if (envCfg.email && !timingSafeEqualStrings(normalizedEmail, envCfg.email)) {
+        return null;
+      }
+      if (!timingSafeEqualStrings(password, envCfg.password)) {
+        return null;
+      }
+
+      let owner = this.getOwnerUser();
+      if (owner) {
+        let dirty = false;
+        if (!envCfg.email && owner.email.toLowerCase() !== normalizedEmail) {
+          // If APP_LOGIN_EMAIL was omitted, require matching owner email when owner exists
+          return null;
+        }
+        if (owner.email !== normalizedEmail) {
+          owner.email = normalizedEmail;
+          dirty = true;
+        }
+        if (owner.isDemo || !owner.isOwner) {
+          owner.isDemo = false;
+          owner.isOwner = true;
+          dirty = true;
+        }
+        this.syncEnvCapitalConnector(owner);
+        if (dirty) this.save();
+        return owner;
+      }
+
+      owner = this.buildStarterOwnerUser(normalizedEmail, 'Portafolio Principal', null);
+      this.data.users[owner.userId] = owner;
+      this.syncEnvCapitalConnector(owner);
+      this.save();
+      return owner;
+    }
+
+    const user = this.getUserByEmail(normalizedEmail);
+    if (!user || !user.passwordHash || !verifyPassword(password, user.passwordHash)) {
+      return null;
+    }
+    return user;
+  }
+
+  public verifyUserPasswordSecret(user: StoredUser, password: string): boolean {
+    const envCfg = this.getEnvLoginConfig();
+    if (envCfg.password && user.isOwner) {
+      return timingSafeEqualStrings(password, envCfg.password);
+    }
+    return Boolean(user.passwordHash && verifyPassword(password, user.passwordHash));
+  }
+
+  public updateOwnerPassword(
+    user: StoredUser,
+    currentPassword: string,
+    newPassword: string,
+  ): { ok: boolean; error?: string } {
+    if (this.isEnvLoginActive()) {
+      return {
+        ok: false,
+        error:
+          'La contraseña está controlada por la variable de entorno APP_LOGIN_PASSWORD del servidor. Actualízala en Vercel o Settings > Secrets.',
+      };
+    }
+    if (!user.passwordHash || !verifyPassword(currentPassword, user.passwordHash)) {
+      return { ok: false, error: 'La contraseña actual no coincide.' };
+    }
+    user.passwordHash = hashPassword(newPassword);
+    this.save();
+    return { ok: true };
+  }
+
   public getUserById(userId: string): StoredUser | undefined {
     const user = this.data.users[userId];
     if (user) {
@@ -394,7 +626,6 @@ export class VaultStore {
       devices: [],
     };
     this.data.users[userId] = user;
-    this.syncEnvCapitalConnector(user);
     this.save();
     return user;
   }

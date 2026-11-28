@@ -12,7 +12,6 @@ import {
   generateTotpSecret,
   maskApiKey,
   signSessionToken,
-  verifyPassword,
   verifySessionToken,
   verifyTotpCode,
 } from './security';
@@ -48,6 +47,7 @@ import type {
   AlertOperator,
   AssetSignal,
   BacktestConfig,
+  Candle,
   ExchangeConnection,
   MarketAlert,
   OrderSide,
@@ -193,13 +193,13 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     });
   });
 
-  // Public Market Routes
-  app.get('/api/market/assets', (_req, res) => {
+  // Authenticated Market Routes
+  app.get('/api/market/assets', requireAuth, (_req, res) => {
     maybeTickServerless();
     res.json({ assets: market.getAssets() });
   });
 
-  app.get('/api/market/signals', (req, res) => {
+  app.get('/api/market/signals', requireAuth, (req, res) => {
     maybeTickServerless();
     const tf = (req.query.timeframe as Timeframe) || '1H';
     const validTf: Timeframe[] = ['1m', '5m', '15m', '1H', '1D'];
@@ -207,7 +207,22 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     res.json({ timeframe, signals: market.getSignals(timeframe) });
   });
 
-  app.get('/api/market/candles/:symbol', async (req, res) => {
+  app.get('/api/market/charts', requireAuth, (req, res) => {
+    maybeTickServerless();
+    const tf = (req.query.timeframe as Timeframe) || '1H';
+    const validTf: Timeframe[] = ['1m', '5m', '15m', '1H', '1D'];
+    const timeframe: Timeframe = validTf.includes(tf) ? tf : '1H';
+    const rawLimit = Number(req.query.limit) || 120;
+    const limit = Math.min(160, Math.max(24, rawLimit));
+    const assets = market.getAssets();
+    const charts: Record<string, Candle[]> = {};
+    for (const asset of assets) {
+      charts[asset.symbol] = market.getCandles(asset.symbol, timeframe, limit);
+    }
+    res.json({ timeframe, charts });
+  });
+
+  app.get('/api/market/candles/:symbol', requireAuth, async (req: AuthedRequest, res) => {
     const symbol = decodeURIComponent(req.params.symbol);
     const timeframe = (req.query.timeframe as Timeframe) || '1H';
     const validTf: Timeframe[] = ['1m', '5m', '15m', '1H', '1D'];
@@ -222,40 +237,34 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     }
 
     let loadedCapital = false;
-    const authHeader = req.headers.authorization;
-    if (authHeader?.startsWith('Bearer ')) {
-      const tokenPayload = verifySessionToken(authHeader.slice(7).trim());
-      if (tokenPayload) {
-        const user = store.getUserById(tokenPayload.userId);
-        const capEx = user?.exchanges.find((e) => e.provider === 'Capital.com');
-        if (user && capEx) {
-          const creds = store.getDecryptedExchangeCredentials(user.userId, capEx.id);
-          if (creds?.identifier) {
-            try {
-              const capCandles = await fetchCapitalPrices(
-                {
-                  apiKey: creds.apiKey,
-                  identifier: creds.identifier,
-                  apiPassword: creds.apiSecret,
-                  mode: capEx.mode,
-                },
-                symbol,
-                timeframe,
-                160,
-              );
-              if (capCandles.length > 0) {
-                market.setExternalCandles(
-                  symbol,
-                  timeframe,
-                  capCandles,
-                  capEx.mode === 'Live' ? 'Capital.com Live' : 'Capital.com Demo',
-                );
-                loadedCapital = true;
-              }
-            } catch {
-              // Fall back cleanly if Capital.com price endpoint rejects an asset or times out
-            }
+    const user = req.auth!.user;
+    const capEx = user.exchanges.find((e) => e.provider === 'Capital.com');
+    if (capEx) {
+      const creds = store.getDecryptedExchangeCredentials(user.userId, capEx.id);
+      if (creds?.identifier) {
+        try {
+          const capCandles = await fetchCapitalPrices(
+            {
+              apiKey: creds.apiKey,
+              identifier: creds.identifier,
+              apiPassword: creds.apiSecret,
+              mode: capEx.mode,
+            },
+            symbol,
+            timeframe,
+            160,
+          );
+          if (capCandles.length > 0) {
+            market.setExternalCandles(
+              symbol,
+              timeframe,
+              capCandles,
+              capEx.mode === 'Live' ? 'Capital.com Live' : 'Capital.com Demo',
+            );
+            loadedCapital = true;
           }
+        } catch {
+          // Fall back cleanly if Capital.com price endpoint rejects an asset or times out
         }
       }
     }
@@ -288,12 +297,12 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     res.json({ asset: updatedAsset, timeframe, candles, snapshot });
   });
 
-  app.get('/api/news', (req, res) => {
+  app.get('/api/news', requireAuth, (req, res) => {
     const symbol = typeof req.query.symbol === 'string' ? req.query.symbol : 'ALL';
     res.json({ news: market.getNews(symbol) });
   });
 
-  app.post('/api/backtest', (req, res) => {
+  app.post('/api/backtest', requireAuth, (req, res) => {
     const body = req.body as Partial<BacktestConfig>;
     const symbol = typeof body.symbol === 'string' ? body.symbol : 'NVDA';
     const timeframe: Timeframe =
@@ -334,48 +343,33 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
   });
 
   // Auth Routes
-  app.post('/api/auth/demo', (req, res) => {
-    const demo = store.ensureDemoUser();
-    const deviceId =
-      typeof req.body?.deviceId === 'string' && req.body.deviceId.trim()
-        ? req.body.deviceId.trim().slice(0, 48)
-        : `dev-${crypto.randomUUID().slice(0, 8)}`;
-    const deviceName =
-      typeof req.body?.deviceName === 'string' && req.body.deviceName.trim()
-        ? req.body.deviceName.trim().slice(0, 60)
-        : 'Navegador Web';
-    const platform =
-      typeof req.body?.platform === 'string' && req.body.platform.trim()
-        ? req.body.platform.trim().slice(0, 40)
-        : 'Desktop';
-
-    store.upsertDevice(demo.userId, {
-      id: deviceId,
-      name: deviceName,
-      platform,
-      lastActiveAt: Date.now(),
-      online: true,
-    });
-
-    const token = signSessionToken({ userId: demo.userId, deviceId });
+  app.get('/api/auth/status', (_req, res) => {
     res.json({
-      token,
-      deviceId,
+      requiresLogin: true,
+      needsSetup: store.isSetupRequired(),
+      envControlled: store.isEnvLoginActive(),
       serverless: Boolean(process.env.VERCEL),
-      workspace: store.toPublicWorkspace(demo),
     });
   });
 
-  app.post('/api/auth/register', (req, res) => {
-    const { email, displayName, password, deviceName, platform } = req.body as {
+  app.post('/api/auth/setup', (req, res) => {
+    if (!store.isSetupRequired()) {
+      res.status(409).json({
+        error: 'El acceso privado ya está configurado. Inicia sesión con tu usuario y clave.',
+      });
+      return;
+    }
+
+    const { email, displayName, password, deviceId: reqDevId, deviceName, platform } = req.body as {
       email?: string;
       displayName?: string;
       password?: string;
+      deviceId?: string;
       deviceName?: string;
       platform?: string;
     };
 
-    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
       res.status(400).json({ error: 'Ingresa un correo electrónico válido.' });
       return;
     }
@@ -383,14 +377,13 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       res.status(400).json({ error: 'La contraseña debe tener al menos 8 caracteres.' });
       return;
     }
-    if (store.getUserByEmail(email)) {
-      res.status(409).json({ error: 'Ya existe una cuenta registrada con este correo.' });
-      return;
-    }
 
-    const user = store.createUser(email, displayName || '', password);
-    const deviceId = `dev-${crypto.randomUUID().slice(0, 8)}`;
-    store.upsertDevice(user.userId, {
+    const owner = store.claimOwnerAccount(email, password, displayName);
+    const deviceId =
+      typeof reqDevId === 'string' && reqDevId.trim()
+        ? reqDevId.trim().slice(0, 48)
+        : `dev-${crypto.randomUUID().slice(0, 8)}`;
+    store.upsertDevice(owner.userId, {
       id: deviceId,
       name: deviceName?.slice(0, 60) || 'Dispositivo Principal',
       platform: platform?.slice(0, 40) || 'Web',
@@ -398,20 +391,41 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       online: true,
     });
 
-    const token = signSessionToken({ userId: user.userId, deviceId });
+    const token = signSessionToken({ userId: owner.userId, deviceId });
     res.status(201).json({
       token,
       deviceId,
+      envControlled: store.isEnvLoginActive(),
       serverless: Boolean(process.env.VERCEL),
-      workspace: store.toPublicWorkspace(user),
+      workspace: store.toPublicWorkspace(owner),
+    });
+  });
+
+  app.post('/api/auth/demo', (_req, res) => {
+    res.status(403).json({
+      error: 'El acceso demo automático está deshabilitado. Inicia sesión con tus credenciales.',
+    });
+  });
+
+  app.post('/api/auth/register', (_req, res) => {
+    res.status(403).json({
+      error: 'El registro público está deshabilitado en este terminal privado.',
     });
   });
 
   app.post('/api/auth/login', (req, res) => {
-    const { email, password, totpCode, deviceName, platform } = req.body as {
+    if (store.isSetupRequired()) {
+      res.status(409).json({
+        error: 'Primero configura tu usuario y clave inicial de acceso.',
+      });
+      return;
+    }
+
+    const { email, password, totpCode, deviceId: reqDevId, deviceName, platform } = req.body as {
       email?: string;
       password?: string;
       totpCode?: string;
+      deviceId?: string;
       deviceName?: string;
       platform?: string;
     };
@@ -421,9 +435,9 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       return;
     }
 
-    const user = store.getUserByEmail(email);
-    if (!user || !user.passwordHash || !verifyPassword(password, user.passwordHash)) {
-      res.status(401).json({ error: 'Credenciales inválidas.' });
+    const user = store.verifyLoginCredentials(email, password);
+    if (!user) {
+      res.status(401).json({ error: 'Usuario o clave incorrectos.' });
       return;
     }
 
@@ -438,7 +452,10 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       }
     }
 
-    const deviceId = `dev-${crypto.randomUUID().slice(0, 8)}`;
+    const deviceId =
+      typeof reqDevId === 'string' && reqDevId.trim()
+        ? reqDevId.trim().slice(0, 48)
+        : `dev-${crypto.randomUUID().slice(0, 8)}`;
     store.upsertDevice(user.userId, {
       id: deviceId,
       name: deviceName?.slice(0, 60) || 'Dispositivo Verificado',
@@ -451,6 +468,7 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     res.json({
       token,
       deviceId,
+      envControlled: store.isEnvLoginActive(),
       serverless: Boolean(process.env.VERCEL),
       workspace: store.toPublicWorkspace(user),
     });
@@ -1540,15 +1558,13 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       }
       found.lastUsedAt = Date.now();
     } else if (method === 'password') {
-      if (!user.passwordHash || !verifyPassword(String(password || ''), user.passwordHash)) {
+      if (!store.verifyUserPasswordSecret(user, String(password || ''))) {
         res.status(401).json({ error: 'Contraseña incorrecta.' });
         return;
       }
     } else {
-      if (user.twoFactorEnabled || user.biometricEnabled || !user.isDemo) {
-        res.status(401).json({ error: 'Se requiere autenticación 2FA, biometría o contraseña.' });
-        return;
-      }
+      res.status(401).json({ error: 'Se requiere autenticación con contraseña, 2FA o biometría.' });
+      return;
     }
 
     user.vaultLocked = false;
@@ -1558,10 +1574,32 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     res.json({ workspace });
   });
 
+  app.post('/api/security/password', requireAuth, requireUnlocked, (req: AuthedRequest, res) => {
+    const user = req.auth!.user;
+    const { currentPassword, newPassword } = req.body as {
+      currentPassword?: string;
+      newPassword?: string;
+    };
+    if (!newPassword || newPassword.length < 8) {
+      res.status(400).json({ error: 'La nueva contraseña debe tener al menos 8 caracteres.' });
+      return;
+    }
+    const result = store.updateOwnerPassword(user, String(currentPassword || ''), newPassword);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error || 'No se pudo actualizar la contraseña.' });
+      return;
+    }
+    res.json({ ok: true, message: 'Contraseña de acceso actualizada correctamente.' });
+  });
+
   // AI Trading Recommendation (Server-side Gemini API)
   app.post('/api/ai/recommend', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.auth!.user;
-    const { symbol, timeframe } = req.body as { symbol?: string; timeframe?: Timeframe };
+    const { symbol, timeframe, marketScope } = req.body as {
+      symbol?: string;
+      timeframe?: Timeframe;
+      marketScope?: string;
+    };
     const targetSymbol = symbol || 'NVDA';
     const tf: Timeframe =
       timeframe && ['1m', '5m', '15m', '1H', '1D'].includes(timeframe) ? timeframe : '1H';
@@ -1584,10 +1622,22 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     const candles = market.getCandles(targetSymbol, tf, 90);
     const snap = computeTechnicalSnapshot(candles);
     const position = user.positions.find((p) => p.symbol === targetSymbol);
+    const allSignals = market.getSignals(tf);
+    const scopeText =
+      typeof marketScope === 'string' && marketScope.trim()
+        ? marketScope.trim().slice(0, 80)
+        : asset.exchange;
+    const scopeSignals = allSignals
+      .filter((s) => scopeText === 'Todas las bolsas' || s.exchange === asset.exchange || s.category === asset.category)
+      .slice(0, 6)
+      .map((s) => `${s.symbol} (${s.exchange}): $${s.price.toFixed(s.decimals)} [${s.action} ${s.confidence}%, var ${s.changePct.toFixed(2)}%]`)
+      .join(' | ');
 
-    const prompt = `Eres un estratega cuantitativo institucional de bolsa y mercados financieros. Analiza los siguientes datos reales en tiempo real y responde EXCLUSIVAMENTE en español con un plan claro para operar en un broker:
+    const prompt = `Eres un estratega cuantitativo institucional de bolsa y mercados financieros. Analiza los siguientes datos reales en tiempo real de la bolsa elegida por el usuario y responde EXCLUSIVAMENTE en español con un plan claro para operar en un broker:
 
-Activo: ${asset.symbol} (${asset.name}) | Mercado: ${asset.exchange}
+Bolsa / Mercado elegido: ${scopeText}
+Resumen de instrumentos en esa bolsa: ${scopeSignals || asset.symbol}
+Activo principal analizado: ${asset.symbol} (${asset.name}) | Bolsa: ${asset.exchange} | Categoría: ${asset.category}
 Precio actual: ${asset.price} ${asset.currency} | Variación 24h: ${asset.changePct}%
 Temporalidad analizada: ${tf}
 Indicadores técnicos calculados:
@@ -1603,7 +1653,7 @@ Perfil de riesgo del inversor: ${user.riskProfile}
 Efectivo disponible: $${user.cashBalance.toFixed(2)} USD
 Posición abierta actual en ${asset.symbol}: ${position ? `${position.quantity} unidades a promedio $${position.avgEntryPrice}` : 'Ninguna'}
 
-Genera una recomendación accionable indicando acción (COMPRAR, VENDER o ESPERAR), nivel de confianza (0-100), precio de entrada, stop-loss, take-profit, ratio riesgo/beneficio, porcentaje sugerido de capital y 3 a 4 pasos concretos de cómo ejecutar la orden en un broker (tipo de orden, colocación de stop-loss y gestión de riesgo).`;
+Genera una recomendación accionable analizando el contexto de la bolsa ${scopeText} y de ${asset.symbol}, indicando acción (COMPRAR, VENDER o ESPERAR), nivel de confianza (0-100), precio de entrada, stop-loss, take-profit, ratio riesgo/beneficio, porcentaje sugerido de capital y 3 a 4 pasos concretos de cómo ejecutar la orden en un broker (tipo de orden, colocación de stop-loss y gestión de riesgo).`;
 
     try {
       const response = await ai.models.generateContent({

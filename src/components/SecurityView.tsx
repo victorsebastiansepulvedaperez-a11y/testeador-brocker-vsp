@@ -5,6 +5,7 @@ import {
   KeyRound,
   Laptop,
   Lock,
+  LogOut,
   Plus,
   RefreshCw,
   ShieldCheck,
@@ -25,6 +26,7 @@ interface SecurityViewProps {
   devices: DeviceSession[];
   wsConnected: boolean;
   isServerless?: boolean;
+  envControlled?: boolean;
   onLockVault: () => Promise<void>;
   onSetup2FA: () => Promise<{ secret: string; otpauthUri: string; qrDataUrl: string }>;
   onEnable2FA: (code: string) => Promise<void>;
@@ -41,9 +43,8 @@ interface SecurityViewProps {
   }) => Promise<string | undefined>;
   onTestExchange: (id: string) => Promise<string>;
   onDeleteExchange: (id: string) => Promise<void>;
-  onRegisterAccount: (email: string, displayName: string, password: string) => Promise<void>;
-  onLoginAccount: (email: string, password: string, totpCode?: string) => Promise<{ requires2FA?: boolean }>;
-  onSwitchToDemo: () => Promise<void>;
+  onUpdatePassword: (currentPassword: string, newPassword: string) => Promise<string>;
+  onLogout: () => void;
 }
 
 const AVATAR_SRC = '/src/assets/images/avatar_trader_profile_1795646377144.jpg';
@@ -54,6 +55,7 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
   devices,
   wsConnected,
   isServerless = false,
+  envControlled = false,
   onLockVault,
   onSetup2FA,
   onEnable2FA,
@@ -63,9 +65,8 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
   onAddExchange,
   onTestExchange,
   onDeleteExchange,
-  onRegisterAccount,
-  onLoginAccount,
-  onSwitchToDemo,
+  onUpdatePassword,
+  onLogout,
 }) => {
   const [avatarError, setAvatarError] = useState(false);
 
@@ -95,13 +96,10 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
   const [exMsg, setExMsg] = useState<string | null>(null);
   const [exErr, setExErr] = useState<string | null>(null);
 
-  // Personal Account Auth state
-  const [authTab, setAuthTab] = useState<'register' | 'login'>('register');
-  const [email, setEmail] = useState('');
-  const [displayName, setDisplayName] = useState('');
-  const [password, setPassword] = useState('');
-  const [loginTotp, setLoginTotp] = useState('');
-  const [needsLogin2FA, setNeedsLogin2FA] = useState(false);
+  // Password update state
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
   const [authMsg, setAuthMsg] = useState<string | null>(null);
   const [authErr, setAuthErr] = useState<string | null>(null);
 
@@ -176,28 +174,26 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
     }
   };
 
-  const handleAccountSubmit = async (e: React.FormEvent) => {
+  const handlePasswordUpdateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthErr(null);
     setAuthMsg(null);
+    if (newPassword.length < 8) {
+      setAuthErr('La nueva contraseña debe tener al menos 8 caracteres.');
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      setAuthErr('Las nuevas contraseñas no coinciden.');
+      return;
+    }
     try {
-      if (authTab === 'register') {
-        await onRegisterAccount(email, displayName, password);
-        setAuthMsg('Cuenta personal segura creada y sincronizada.');
-        setPassword('');
-      } else {
-        const res = await onLoginAccount(email, password, needsLogin2FA ? loginTotp : undefined);
-        if (res.requires2FA) {
-          setNeedsLogin2FA(true);
-          return;
-        }
-        setAuthMsg('Sesión personal iniciada.');
-        setPassword('');
-        setLoginTotp('');
-        setNeedsLogin2FA(false);
-      }
+      const msg = await onUpdatePassword(currentPassword, newPassword);
+      setAuthMsg(msg);
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmNewPassword('');
     } catch (err: unknown) {
-      setAuthErr(err instanceof Error ? err.message : 'Error de autenticación.');
+      setAuthErr(err instanceof Error ? err.message : 'No se pudo actualizar la contraseña.');
     }
   };
 
@@ -235,15 +231,14 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {!user.isDemo && (
-            <button
-              type="button"
-              onClick={() => void onSwitchToDemo()}
-              className="rounded-lg border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
-            >
-              Volver a Demo
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={onLogout}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+          >
+            <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+            Cerrar Sesión
+          </button>
           <button
             type="button"
             onClick={() => void onLockVault()}
@@ -710,126 +705,97 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
           </div>
         </section>
 
-        {/* Personal Account Creation / Login */}
+        {/* Password Management & Session Control */}
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h3 className="text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
               <UserCheck className="w-4 h-4 text-emerald-500" aria-hidden="true" />
-              Cuenta Personal Privada
+              Acceso Privado y Contraseña
             </h3>
-            <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-1">
-              <button
-                type="button"
-                onClick={() => setAuthTab('register')}
-                className={`px-2.5 py-1 text-xs font-medium rounded-md ${
-                  authTab === 'register'
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                    : 'text-slate-500'
-                }`}
-              >
-                Crear Cuenta
-              </button>
-              <button
-                type="button"
-                onClick={() => setAuthTab('login')}
-                className={`px-2.5 py-1 text-xs font-medium rounded-md ${
-                  authTab === 'login'
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                    : 'text-slate-500'
-                }`}
-              >
-                Iniciar Sesión
-              </button>
-            </div>
+            <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+              {user.email}
+            </span>
           </div>
 
-          <form onSubmit={(e) => void handleAccountSubmit(e)} className="space-y-3">
-            {authTab === 'register' && (
+          {envControlled ? (
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 p-4 space-y-2 text-xs text-slate-600 dark:text-slate-300">
+              <p>
+                El inicio de sesión de esta terminal está protegido por las variables del servidor{' '}
+                <span className="font-mono text-emerald-600 dark:text-emerald-400">APP_LOGIN_EMAIL</span> y{' '}
+                <span className="font-mono text-emerald-600 dark:text-emerald-400">APP_LOGIN_PASSWORD</span>.
+              </p>
+              <p className="text-slate-500 dark:text-slate-400">
+                Para cambiar tu clave de acceso, edita <span className="font-mono">APP_LOGIN_PASSWORD</span> en Vercel o Secrets y vuelve a desplegar.
+              </p>
+            </div>
+          ) : (
+            <form onSubmit={(e) => void handlePasswordUpdateSubmit(e)} className="space-y-3">
               <div>
                 <label
-                  htmlFor="acc-name"
+                  htmlFor="cur-pass"
                   className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
                 >
-                  Nombre de portafolio / usuario
+                  Contraseña actual
                 </label>
                 <input
-                  id="acc-name"
-                  type="text"
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  placeholder="Ej. Cartera Estratégica"
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
-                />
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label
-                  htmlFor="acc-email"
-                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-                >
-                  Correo electrónico
-                </label>
-                <input
-                  id="acc-email"
-                  type="email"
-                  required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="inversionista@dominio.com"
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
-                />
-              </div>
-              <div>
-                <label
-                  htmlFor="acc-pass"
-                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-                >
-                  Contraseña (mín. 8 caracteres)
-                </label>
-                <input
-                  id="acc-pass"
+                  id="cur-pass"
                   type="password"
                   required
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
                   placeholder="••••••••"
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
                 />
               </div>
-            </div>
 
-            {needsLogin2FA && authTab === 'login' && (
-              <div>
-                <label
-                  htmlFor="acc-2fa"
-                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-                >
-                  Código 2FA (6 dígitos)
-                </label>
-                <input
-                  id="acc-2fa"
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={6}
-                  value={loginTotp}
-                  onChange={(e) => setLoginTotp(e.target.value)}
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono tabular-nums text-slate-900 dark:text-white"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="new-pass"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                  >
+                    Nueva contraseña (mín. 8 caracteres)
+                  </label>
+                  <input
+                    id="new-pass"
+                    type="password"
+                    required
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="••••••••"
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="conf-new-pass"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                  >
+                    Confirmar nueva contraseña
+                  </label>
+                  <input
+                    id="conf-new-pass"
+                    type="password"
+                    required
+                    value={confirmNewPassword}
+                    onChange={(e) => setConfirmNewPassword(e.target.value)}
+                    placeholder="••••••••"
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
+                  />
+                </div>
               </div>
-            )}
 
-            {authMsg && <p className="text-xs text-emerald-600 dark:text-emerald-400">{authMsg}</p>}
-            {authErr && <p className="text-xs text-rose-500">{authErr}</p>}
+              {authMsg && <p className="text-xs text-emerald-600 dark:text-emerald-400">{authMsg}</p>}
+              {authErr && <p className="text-xs text-rose-500">{authErr}</p>}
 
-            <button
-              type="submit"
-              className="w-full rounded-lg bg-slate-900 dark:bg-slate-700 hover:opacity-90 py-2.5 text-xs font-semibold text-white"
-            >
-              {authTab === 'register' ? 'Crear Bóveda Personal' : 'Acceder a Bóveda'}
-            </button>
-          </form>
+              <button
+                type="submit"
+                className="w-full rounded-lg bg-slate-900 dark:bg-emerald-600 hover:opacity-90 py-2.5 text-xs font-semibold text-white"
+              >
+                Actualizar Contraseña de Acceso
+              </button>
+            </form>
+          )}
         </section>
       </div>
     </div>

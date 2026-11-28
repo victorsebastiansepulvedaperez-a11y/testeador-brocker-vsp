@@ -8,6 +8,9 @@ import {
   BrainCircuit,
   Briefcase,
   CheckCircle2,
+  Eye,
+  EyeOff,
+  LineChart,
   Radar,
   RefreshCw,
   ShieldAlert,
@@ -15,6 +18,7 @@ import {
   Volume2,
   VolumeX,
   Wallet,
+  X,
 } from 'lucide-react';
 import type {
   AIRecommendation,
@@ -29,7 +33,7 @@ import type {
   TechnicalSnapshot,
   Timeframe,
 } from '../lib/types';
-import { CandlestickChart } from './CandlestickChart';
+import { ZoomableAssetChart } from './ZoomableAssetChart';
 import { formatCurrency, formatPct, formatPrice, formatTimeOnly } from '../utils/format';
 
 interface PortfolioSummary {
@@ -47,6 +51,7 @@ interface TradingTerminalViewProps {
   timeframe: Timeframe;
   onChangeTimeframe: (tf: Timeframe) => void;
   candles: Candle[];
+  chartsBySymbol: Record<string, Candle[]>;
   snapshot: TechnicalSnapshot;
   cashBalance: number;
   portfolioSummary: PortfolioSummary;
@@ -77,7 +82,11 @@ interface TradingTerminalViewProps {
     exchange?: string;
     exchangeId?: string;
   }) => Promise<void>;
-  onRequestAIRecommendation: (symbol: string, timeframe: Timeframe) => Promise<AIRecommendation>;
+  onRequestAIRecommendation: (
+    symbol: string,
+    timeframe: Timeframe,
+    marketScope?: string,
+  ) => Promise<AIRecommendation>;
   onOpenPortfolio: () => void;
   onOpenSecurity: () => void;
   onOpenManual: () => void;
@@ -95,6 +104,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
   timeframe,
   onChangeTimeframe,
   candles,
+  chartsBySymbol,
   snapshot,
   cashBalance,
   portfolioSummary,
@@ -125,11 +135,10 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
     [assets, selectedSymbol],
   );
 
-  const [showEMA, setShowEMA] = useState(true);
-  const [showBollinger, setShowBollinger] = useState(true);
-  const [showRSI, setShowRSI] = useState(true);
-  const [showMACD, setShowMACD] = useState(false);
-  const [showTargets, setShowTargets] = useState(true);
+  const [hiddenCharts, setHiddenCharts] = useState<Record<string, boolean>>({});
+  const [zoomModalSymbol, setZoomModalSymbol] = useState<string | null>(null);
+  const [aiExchangeScope, setAiExchangeScope] = useState<string>('ALL');
+  const [aiTargetSymbol, setAiTargetSymbol] = useState<string>(selectedSymbol || 'NVDA');
 
   const [side, setSide] = useState<OrderSide>('BUY');
   const [orderType, setOrderType] = useState<OrderType>('MARKET');
@@ -259,6 +268,47 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
     }
   }, [capitalExchange, exchanges, selectedExchangeId]);
 
+  const displayedSignals = useMemo(() => {
+    if (showAllRadar) return signals;
+    return signals.slice(0, 4);
+  }, [signals, showAllRadar]);
+
+  const exchangeOptions = useMemo(() => {
+    const unique = Array.from(new Set(assets.map((a) => a.exchange)));
+    return unique;
+  }, [assets]);
+
+  const aiFilteredAssets = useMemo(() => {
+    if (aiExchangeScope === 'ALL') return assets;
+    return assets.filter((a) => a.exchange === aiExchangeScope);
+  }, [assets, aiExchangeScope]);
+
+  const aiAsset = useMemo(
+    () =>
+      aiFilteredAssets.find((a) => a.symbol === aiTargetSymbol) ||
+      aiFilteredAssets[0] ||
+      asset,
+    [aiFilteredAssets, aiTargetSymbol, asset],
+  );
+
+  const allChartsHidden = useMemo(
+    () => assets.length > 0 && assets.every((a) => Boolean(hiddenCharts[a.symbol])),
+    [assets, hiddenCharts],
+  );
+
+  const zoomModalAsset = useMemo(
+    () => (zoomModalSymbol ? assets.find((a) => a.symbol === zoomModalSymbol) ?? null : null),
+    [assets, zoomModalSymbol],
+  );
+
+  useEffect(() => {
+    if (aiFilteredAssets.length > 0 && !aiFilteredAssets.some((a) => a.symbol === aiTargetSymbol)) {
+      setAiTargetSymbol(aiFilteredAssets[0].symbol);
+      setAiRec(null);
+      setAiError(null);
+    }
+  }, [aiFilteredAssets, aiTargetSymbol]);
+
   if (!asset) {
     return (
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-8 text-center text-sm text-slate-500">
@@ -351,10 +401,12 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
   };
 
   const handleAnalyzeAI = async () => {
+    const target = aiAsset || asset;
     setAiLoading(true);
     setAiError(null);
     try {
-      const rec = await onRequestAIRecommendation(asset.symbol, timeframe);
+      const scopeLabel = aiExchangeScope === 'ALL' ? 'Todas las bolsas' : aiExchangeScope;
+      const rec = await onRequestAIRecommendation(target.symbol, timeframe, scopeLabel);
       setAiRec(rec);
     } catch (err: unknown) {
       setAiError(err instanceof Error ? err.message : 'No se pudo generar la recomendación IA.');
@@ -364,23 +416,43 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
   };
 
   const applySuggestedLevels = () => {
+    const target = aiAsset || asset;
+    const targetSig = signalBySymbol.get(target.symbol);
     manualLevelsRef.current = false;
-    const entry = aiRec ? aiRec.entryPrice : snapshot.suggestedEntry;
-    const sl = aiRec ? aiRec.stopLoss : snapshot.suggestedStopLoss;
-    const tp = aiRec ? aiRec.takeProfit : snapshot.suggestedTakeProfit;
+    const entry = aiRec ? aiRec.entryPrice : targetSig?.suggestedEntry ?? snapshot.suggestedEntry;
+    const sl = aiRec ? aiRec.stopLoss : targetSig?.suggestedStopLoss ?? snapshot.suggestedStopLoss;
+    const tp = aiRec ? aiRec.takeProfit : targetSig?.suggestedTakeProfit ?? snapshot.suggestedTakeProfit;
     const nextSide: OrderSide =
-      aiRec?.action === 'VENDER' || (!aiRec && snapshot.action === 'VENDER') ? 'SELL' : 'BUY';
-    const levels = computeSafeLevels(entry || asset.price, asset.decimals, nextSide, sl, tp);
+      aiRec?.action === 'VENDER' || (!aiRec && (targetSig?.action ?? snapshot.action) === 'VENDER')
+        ? 'SELL'
+        : 'BUY';
+    if (target.symbol !== asset.symbol) {
+      onSelectSymbol(target.symbol);
+    }
+    const levels = computeSafeLevels(entry || target.price, target.decimals, nextSide, sl, tp);
     setSide(nextSide);
-    setLimitPrice(entry.toFixed(asset.decimals));
+    setLimitPrice(entry.toFixed(target.decimals));
     setStopLoss(levels.sl);
     setTakeProfit(levels.tp);
+    orderTicketRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   };
 
-  const displayedSignals = useMemo(() => {
-    if (showAllRadar) return signals;
-    return signals.slice(0, 4);
-  }, [signals, showAllRadar]);
+  const toggleAllCharts = () => {
+    if (allChartsHidden) {
+      setHiddenCharts({});
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const a of assets) next[a.symbol] = true;
+      setHiddenCharts(next);
+    }
+  };
+
+  const toggleSingleChart = (symbol: string) => {
+    setHiddenCharts((prev) => ({
+      ...prev,
+      [symbol]: !prev[symbol],
+    }));
+  };
 
   const capitalConnected = exchanges.some((e) => e.provider === 'Capital.com');
   const capitalAccount =
@@ -889,21 +961,19 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
         </div>
       </section>
 
-      {/* Live Watchlist + Quantitative Signal Quick-Trade Grid */}
+      {/* Live Watchlist + Individual Zoomable Charts + Quantitative Quick-Trade Grid */}
       <section
-        aria-label="Activos en vivo y compra rápida con señal cuantitativa"
+        aria-label="Activos y divisas en vivo con gráfico individual y compra directa"
         data-testid="watchlist-quick-trade-grid"
         className="space-y-3"
       >
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] px-4 py-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] px-4 py-3.5">
           <div>
             <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-              Señal Cuantitativa y Botones de Compra / Venta Directa
+              Señal Cuantitativa, Gráfico Individual y Compra / Venta Directa
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Cada tarjeta incluye su señal cuantitativa, Stop-Loss y Take-Profit listos. Presiona{' '}
-              <strong className="text-slate-700 dark:text-slate-200">Comprar</strong> o{' '}
-              <strong className="text-slate-700 dark:text-slate-200">Vender</strong> para operar en{' '}
+              Cada divisa o activo incluye su propio gráfico con zoom (puedes ocultarlo o ampliarlo), señal cuantitativa, Stop-Loss y Take-Profit listos para operar en{' '}
               <span className="font-semibold text-emerald-600 dark:text-emerald-400">
                 {activeExchange
                   ? `${activeExchange.label} (${activeExchange.mode === 'Paper' ? 'Demo' : 'Real'})`
@@ -912,29 +982,71 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
               .
             </p>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <span className="text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
-              Monto por botón:
-            </span>
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {/* Global Timeframe for Card Charts */}
             <div
               role="group"
-              aria-label="Monto rápido de operación"
+              aria-label="Temporalidad de gráficos"
               className="inline-flex items-center rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1"
             >
-              {[100, 250, 500, 1000].map((amt) => (
+              {TIMEFRAMES.map((tf) => (
                 <button
-                  key={amt}
+                  key={tf}
                   type="button"
-                  onClick={() => setQuickAmountUsd(amt)}
-                  className={`px-2.5 py-1 text-xs font-mono tabular-nums font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                    quickAmountUsd === amt
+                  onClick={() => onChangeTimeframe(tf)}
+                  className={`px-2 py-1 text-[11px] font-mono font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                    timeframe === tf
                       ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
-                  ${amt}
+                  {tf}
                 </button>
               ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={toggleAllCharts}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              {allChartsHidden ? (
+                <>
+                  <Eye className="w-3.5 h-3.5 text-emerald-500" aria-hidden="true" />
+                  Mostrar gráficos
+                </>
+              ) : (
+                <>
+                  <EyeOff className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                  Ocultar todos
+                </>
+              )}
+            </button>
+
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                Monto:
+              </span>
+              <div
+                role="group"
+                aria-label="Monto rápido de operación"
+                className="inline-flex items-center rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1"
+              >
+                {[100, 250, 500, 1000].map((amt) => (
+                  <button
+                    key={amt}
+                    type="button"
+                    onClick={() => setQuickAmountUsd(amt)}
+                    className={`px-2 py-1 text-[11px] font-mono tabular-nums font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                      quickAmountUsd === amt
+                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    ${amt}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         </div>
@@ -958,7 +1070,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
           </div>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           {assets.map((item) => {
             const active = item.symbol === asset.symbol;
             const up = item.changePct >= 0;
@@ -988,55 +1100,103 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
             const buyingThis = quickBusyKey === `${item.symbol}:BUY`;
             const sellingThis = quickBusyKey === `${item.symbol}:SELL`;
             const anyBusyThis = buyingThis || sellingThis;
+            const isChartHidden = Boolean(hiddenCharts[item.symbol]);
+            const cardCandles =
+              chartsBySymbol[item.symbol] && chartsBySymbol[item.symbol].length > 0
+                ? chartsBySymbol[item.symbol]
+                : item.symbol === asset.symbol
+                  ? candles
+                  : [];
 
             return (
               <div
                 key={item.symbol}
                 data-testid={`asset-quick-card-${item.symbol}`}
-                className={`flex flex-col justify-between rounded-lg border p-3 transition-colors ${
+                className={`flex flex-col justify-between gap-3 rounded-xl border p-4 transition-colors ${
                   active
-                    ? 'border-emerald-500 bg-emerald-50/70 dark:bg-emerald-950/30'
+                    ? 'border-emerald-500/80 bg-emerald-50/40 dark:bg-emerald-950/20'
                     : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] hover:border-slate-300 dark:hover:border-slate-700'
                 }`}
               >
-                <button
-                  type="button"
-                  onClick={() => onSelectSymbol(item.symbol)}
-                  className="text-left space-y-1.5 focus-visible:outline-none"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                      {item.symbol}
-                    </span>
-                    <span
-                      className={`inline-flex items-center gap-0.5 text-[11px] font-mono tabular-nums font-medium shrink-0 ${
-                        up ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
-                      }`}
+                {/* Top Card Header + Chart Toggle */}
+                <div className="space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onSelectSymbol(item.symbol)}
+                      className="text-left min-w-0 focus-visible:outline-none"
                     >
-                      {up ? <ArrowUpRight className="w-3 h-3" /> : <ArrowDownRight className="w-3 h-3" />}
-                      {formatPct(item.changePct)}
-                    </span>
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-bold text-slate-900 dark:text-white whitespace-nowrap">
+                          {item.symbol}
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-0.5 text-xs font-mono tabular-nums font-medium shrink-0 ${
+                            up ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          {up ? <ArrowUpRight className="w-3.5 h-3.5" /> : <ArrowDownRight className="w-3.5 h-3.5" />}
+                          {formatPct(item.changePct)}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                        {item.name} · {item.exchange}
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => toggleSingleChart(item.symbol)}
+                      aria-expanded={!isChartHidden}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                    >
+                      {isChartHidden ? (
+                        <>
+                          <LineChart className="w-3 h-3 text-emerald-500" aria-hidden="true" />
+                          Ver gráfico
+                        </>
+                      ) : (
+                        <>
+                          <EyeOff className="w-3 h-3" aria-hidden="true" />
+                          Ocultar
+                        </>
+                      )}
+                    </button>
                   </div>
 
+                  {/* Price & Quantitative Signal Summary */}
                   <div className="flex items-baseline justify-between gap-2">
-                    <span className="text-base font-mono tabular-nums font-bold text-slate-900 dark:text-white whitespace-nowrap">
+                    <span className="text-lg font-mono tabular-nums font-bold text-slate-900 dark:text-white whitespace-nowrap">
                       ${formatPrice(item.price, item.decimals)}
                     </span>
-                    <span className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                      {itemSignal ? `${itemSignal.confidence}%` : '—'}
-                    </span>
+                    <div className="text-right text-xs">
+                      <span className="text-slate-500 dark:text-slate-400 mr-1.5">Señal:</span>
+                      <span className={`font-bold tracking-wide whitespace-nowrap ${sigColor}`}>
+                        {sigLabel}
+                      </span>
+                      <span className="ml-1.5 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                        {itemSignal ? `${itemSignal.confidence}%` : '—'}
+                      </span>
+                    </div>
                   </div>
 
-                  <div className="flex items-center justify-between gap-1 text-[11px]">
-                    <span className="text-slate-500 dark:text-slate-400">Señal cuant.:</span>
-                    <span className={`font-bold tracking-wide whitespace-nowrap ${sigColor}`}>
-                      {sigLabel}
-                    </span>
-                  </div>
+                  {/* Collapsible & Zoomable Individual Asset/Currency Chart */}
+                  {!isChartHidden && (
+                    <ZoomableAssetChart
+                      symbol={item.symbol}
+                      candles={cardCandles}
+                      decimals={item.decimals}
+                      currentPrice={item.price}
+                      stopLoss={Number(previewLevels.sl)}
+                      takeProfit={Number(previewLevels.tp)}
+                      onExpand={() => setZoomModalSymbol(item.symbol)}
+                    />
+                  )}
 
-                  <div className="grid grid-cols-2 gap-1.5 pt-1.5 border-t border-slate-200/80 dark:border-slate-800 text-[10px] font-mono tabular-nums">
+                  {/* Stop-Loss / Take-Profit Row */}
+                  <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-200/80 dark:border-slate-800 text-[11px] font-mono tabular-nums">
                     <div>
-                      <span className="block font-sans text-slate-500 dark:text-slate-400">
+                      <span className="block font-sans text-[10px] text-slate-500 dark:text-slate-400">
                         Stop-Loss
                       </span>
                       <span className="font-semibold text-rose-600 dark:text-rose-400">
@@ -1044,7 +1204,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                       </span>
                     </div>
                     <div className="text-right">
-                      <span className="block font-sans text-slate-500 dark:text-slate-400">
+                      <span className="block font-sans text-[10px] text-slate-500 dark:text-slate-400">
                         Take-Profit
                       </span>
                       <span className="font-semibold text-emerald-600 dark:text-emerald-400">
@@ -1052,16 +1212,17 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                       </span>
                     </div>
                   </div>
-                </button>
+                </div>
 
-                <div className="mt-2.5 pt-2 border-t border-slate-200/80 dark:border-slate-800 flex items-center gap-1.5">
+                {/* Direct Buy / Sell Action Buttons */}
+                <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800 flex items-center gap-1.5">
                   {sigAction === 'COMPRAR' ? (
                     <>
                       <button
                         type="button"
                         disabled={anyBusyThis}
                         onClick={() => void handleQuickCardOrder(item, 'BUY', itemSignal)}
-                        className="flex-1 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-2.5 py-1.5 text-[11px] font-semibold text-white transition-colors whitespace-nowrap"
+                        className="flex-1 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-2.5 py-2 text-xs font-semibold text-white transition-colors whitespace-nowrap"
                       >
                         {buyingThis ? 'Comprando...' : 'Comprar SL/TP'}
                       </button>
@@ -1069,7 +1230,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                         type="button"
                         disabled={anyBusyThis}
                         onClick={() => void handleQuickCardOrder(item, 'SELL', itemSignal)}
-                        className="rounded-md border border-slate-200 dark:border-slate-700 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-60 px-2 py-1.5 text-[11px] font-medium text-rose-600 dark:text-rose-400 transition-colors whitespace-nowrap shrink-0"
+                        className="rounded-md border border-slate-200 dark:border-slate-700 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-60 px-3 py-2 text-xs font-medium text-rose-600 dark:text-rose-400 transition-colors whitespace-nowrap shrink-0"
                       >
                         {sellingThis ? '...' : 'Vender'}
                       </button>
@@ -1080,7 +1241,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                         type="button"
                         disabled={anyBusyThis}
                         onClick={() => void handleQuickCardOrder(item, 'SELL', itemSignal)}
-                        className="flex-1 rounded-md bg-rose-600 hover:bg-rose-700 disabled:opacity-60 px-2.5 py-1.5 text-[11px] font-semibold text-white transition-colors whitespace-nowrap"
+                        className="flex-1 rounded-md bg-rose-600 hover:bg-rose-700 disabled:opacity-60 px-2.5 py-2 text-xs font-semibold text-white transition-colors whitespace-nowrap"
                       >
                         {sellingThis ? 'Vendiendo...' : 'Vender SL/TP'}
                       </button>
@@ -1088,7 +1249,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                         type="button"
                         disabled={anyBusyThis}
                         onClick={() => void handleQuickCardOrder(item, 'BUY', itemSignal)}
-                        className="rounded-md border border-slate-200 dark:border-slate-700 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 disabled:opacity-60 px-2 py-1.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400 transition-colors whitespace-nowrap shrink-0"
+                        className="rounded-md border border-slate-200 dark:border-slate-700 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 disabled:opacity-60 px-3 py-2 text-xs font-medium text-emerald-600 dark:text-emerald-400 transition-colors whitespace-nowrap shrink-0"
                       >
                         {buyingThis ? '...' : 'Comprar'}
                       </button>
@@ -1099,7 +1260,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                         type="button"
                         disabled={anyBusyThis}
                         onClick={() => void handleQuickCardOrder(item, 'BUY', itemSignal)}
-                        className="flex-1 rounded-md border border-emerald-500/40 bg-emerald-50/70 dark:bg-emerald-950/30 hover:bg-emerald-600 hover:text-white disabled:opacity-60 px-2 py-1.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 transition-colors whitespace-nowrap"
+                        className="flex-1 rounded-md border border-emerald-500/40 bg-emerald-50/70 dark:bg-emerald-950/30 hover:bg-emerald-600 hover:text-white disabled:opacity-60 px-2.5 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 transition-colors whitespace-nowrap"
                       >
                         {buyingThis ? '...' : 'Comprar'}
                       </button>
@@ -1107,7 +1268,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                         type="button"
                         disabled={anyBusyThis}
                         onClick={() => void handleQuickCardOrder(item, 'SELL', itemSignal)}
-                        className="flex-1 rounded-md border border-rose-500/40 bg-rose-50/70 dark:bg-rose-950/30 hover:bg-rose-600 hover:text-white disabled:opacity-60 px-2 py-1.5 text-[11px] font-semibold text-rose-700 dark:text-rose-300 transition-colors whitespace-nowrap"
+                        className="flex-1 rounded-md border border-rose-500/40 bg-rose-50/70 dark:bg-rose-950/30 hover:bg-rose-600 hover:text-white disabled:opacity-60 px-2.5 py-2 text-xs font-semibold text-rose-700 dark:text-rose-300 transition-colors whitespace-nowrap"
                       >
                         {sellingThis ? '...' : 'Vender'}
                       </button>
@@ -1120,575 +1281,591 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
         </div>
       </section>
 
-      {/* Main Workspace Split: Chart & Indicators (left) + Broker Guide / Order Ticket (right) */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        <div className="xl:col-span-8 space-y-5">
-          {/* Asset Header & Chart Controls */}
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5">
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
-              <div>
-                <div className="flex flex-wrap items-baseline gap-2.5">
-                  <h2 className="text-xl font-bold text-slate-900 dark:text-white">
-                    {asset.symbol} · {asset.name}
-                  </h2>
-                  <span className="text-xs text-slate-500 dark:text-slate-400">
-                    {asset.exchange} · {asset.category} ·{' '}
-                    <strong
-                      className={
-                        asset.dataSource === 'Simulador'
-                          ? 'text-slate-600 dark:text-slate-300'
-                          : 'text-emerald-600 dark:text-emerald-400'
-                      }
-                    >
-                      {asset.dataSource}
-                    </strong>
-                  </span>
-                </div>
-                <div className="mt-1.5 flex flex-wrap items-baseline gap-4">
-                  <span
-                    data-testid="live-asset-price"
-                    className="text-2xl font-mono tabular-nums font-bold text-slate-900 dark:text-white"
-                  >
-                    ${formatPrice(asset.price, asset.decimals)}
-                  </span>
-                  <span
-                    className={`inline-flex items-center gap-1 text-sm font-mono tabular-nums font-semibold ${
-                      asset.changePct >= 0
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-rose-600 dark:text-rose-400'
-                    }`}
-                  >
-                    {asset.changePct >= 0 ? (
-                      <ArrowUpRight className="w-4 h-4" />
-                    ) : (
-                      <ArrowDownRight className="w-4 h-4" />
-                    )}
-                    {formatPct(asset.changePct)} (24h)
-                  </span>
-                  <span className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                    Máx {formatPrice(asset.high24h, asset.decimals)} · Mín{' '}
-                    {formatPrice(asset.low24h, asset.decimals)}
-                  </span>
-                </div>
-              </div>
-
-              {/* Timeframe & Indicator Toggles */}
-              <div className="flex flex-wrap items-center gap-2">
-                <div
-                  role="group"
-                  aria-label="Temporalidad"
-                  className="inline-flex items-center rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1"
-                >
-                  {TIMEFRAMES.map((tf) => (
-                    <button
-                      key={tf}
-                      type="button"
-                      onClick={() => onChangeTimeframe(tf)}
-                      className={`px-2.5 py-1 text-xs font-mono font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                        timeframe === tf
-                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                      }`}
-                    >
-                      {tf}
-                    </button>
-                  ))}
-                </div>
-              </div>
+      {/* Bottom Workspace Split: Bolsa-Selectable AI Analyzer (left) + Order Ticket (right) — Large Chart Removed */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Left: AI Exchange / Bolsa Analyzer */}
+        <div className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
+            <div>
+              <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <BrainCircuit className="w-4 h-4 text-emerald-500 shrink-0" aria-hidden="true" />
+                Analizador IA por Bolsa y Mercado
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Elige la bolsa y el activo que quieres que analice la IA para obtener estrategia, niveles y plan de ejecución.
+              </p>
             </div>
-
-            {/* Indicator Overlay Buttons */}
-            <div className="flex flex-wrap items-center gap-2 py-3">
-              {[
-                { label: 'EMA 20/50', active: showEMA, toggle: () => setShowEMA((v) => !v) },
-                { label: 'Bollinger', active: showBollinger, toggle: () => setShowBollinger((v) => !v) },
-                { label: 'RSI (14)', active: showRSI, toggle: () => setShowRSI((v) => !v) },
-                { label: 'MACD', active: showMACD, toggle: () => setShowMACD((v) => !v) },
-                { label: 'Niveles SL/TP', active: showTargets, toggle: () => setShowTargets((v) => !v) },
-              ].map((ind) => (
-                <button
-                  key={ind.label}
-                  type="button"
-                  aria-pressed={ind.active}
-                  onClick={ind.toggle}
-                  className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    ind.active
-                      ? 'border-emerald-500/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
-                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  {ind.label}
-                </button>
-              ))}
-            </div>
-
-            <CandlestickChart
-              candles={candles}
-              decimals={asset.decimals}
-              snapshot={snapshot}
-              showEMA={showEMA}
-              showBollinger={showBollinger}
-              showRSI={showRSI}
-              showMACD={showMACD}
-              showTargets={showTargets}
-            />
+            <select
+              aria-label="Perfil de riesgo"
+              value={riskProfile}
+              onChange={(e) =>
+                void onChangeRiskProfile(
+                  e.target.value as 'Conservador' | 'Moderado' | 'Agresivo',
+                )
+              }
+              className="rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200"
+            >
+              <option value="Conservador">Perfil: Conservador</option>
+              <option value="Moderado">Perfil: Moderado</option>
+              <option value="Agresivo">Perfil: Agresivo</option>
+            </select>
           </div>
 
-          {/* Technical Indicators Matrix */}
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5">
-            <div className="flex items-center justify-between gap-4 pb-3 border-b border-slate-200 dark:border-slate-800">
-              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                Lectura Técnica en Tiempo Real
-              </h3>
-              <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                Sesgo técnico: <strong className="text-slate-900 dark:text-white">{snapshot.trend}</strong> · Confianza{' '}
-                <strong className="font-mono tabular-nums">{snapshot.confidence}%</strong>
-              </span>
-            </div>
-
-            <div className="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-4">
-              <div>
-                <div className="text-xs text-slate-500 dark:text-slate-400">RSI (14)</div>
-                <div className="mt-1 text-lg font-mono tabular-nums font-semibold text-slate-900 dark:text-white">
-                  {snapshot.rsi14 !== null ? snapshot.rsi14.toFixed(1) : '—'}
-                </div>
-                <div className="text-xs text-slate-500 dark:text-slate-400">
-                  {snapshot.rsi14 !== null && snapshot.rsi14 < 35
-                    ? 'Sobreventa'
-                    : snapshot.rsi14 !== null && snapshot.rsi14 > 70
-                      ? 'Sobrecompra'
-                      : 'Zona neutral'}
-                </div>
-              </div>
-              <div>
-                <div className="text-xs text-slate-500 dark:text-slate-400">EMA 20 / EMA 50</div>
-                <div className="mt-1 text-lg font-mono tabular-nums font-semibold text-slate-900 dark:text-white">
-                  {snapshot.ema20 !== null ? formatPrice(snapshot.ema20, asset.decimals) : '—'}
-                </div>
-                <div className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                  EMA50: {snapshot.ema50 !== null ? formatPrice(snapshot.ema50, asset.decimals) : '—'}
-                </div>
-              </div>
-              <div>
-                <div className="text-xs text-slate-500 dark:text-slate-400">Histograma MACD</div>
-                <div
-                  className={`mt-1 text-lg font-mono tabular-nums font-semibold ${
-                    (snapshot.macdHistogram ?? 0) >= 0
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-rose-600 dark:text-rose-400'
-                  }`}
-                >
-                  {snapshot.macdHistogram !== null ? snapshot.macdHistogram.toFixed(4) : '—'}
-                </div>
-                <div className="text-xs text-slate-500 dark:text-slate-400">
-                  {(snapshot.macdHistogram ?? 0) >= 0 ? 'Impulso alcista' : 'Presión bajista'}
-                </div>
-              </div>
-              <div>
-                <div className="text-xs text-slate-500 dark:text-slate-400">Soporte / Resistencia</div>
-                <div className="mt-1 text-sm font-mono tabular-nums font-semibold text-slate-900 dark:text-white">
-                  S: {formatPrice(snapshot.support, asset.decimals)}
-                </div>
-                <div className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                  R: {formatPrice(snapshot.resistance, asset.decimals)}
-                </div>
-              </div>
-            </div>
-
-            <ul className="mt-4 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
-              {snapshot.reasons.map((r, i) => (
-                <li key={i} className="flex items-start gap-2">
-                  <TrendingUp className="w-3.5 h-3.5 mt-0.5 text-emerald-500 shrink-0" aria-hidden="true" />
-                  <span>{r}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        </div>
-
-        {/* Right Column: AI Trading Strategy + How to Bet in Broker + Order Ticket */}
-        <div className="xl:col-span-4 space-y-5">
-          {/* AI Trading Advisor & Broker Execution Plan */}
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5 space-y-4">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
-                <BrainCircuit className="w-4 h-4 text-emerald-500" aria-hidden="true" />
-                Guía de Operación e IA
-              </h3>
-              <select
-                aria-label="Perfil de riesgo"
-                value={riskProfile}
-                onChange={(e) =>
-                  void onChangeRiskProfile(
-                    e.target.value as 'Conservador' | 'Moderado' | 'Agresivo',
-                  )
-                }
-                className="rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1 text-xs font-medium text-slate-700 dark:text-slate-200"
+          {/* Exchange / Bolsa + Asset + Timeframe Selectors */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label
+                htmlFor="ai-bolsa-select"
+                className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
               >
-                <option value="Conservador">Conservador</option>
-                <option value="Moderado">Moderado</option>
-                <option value="Agresivo">Agresivo</option>
+                Bolsa / Mercado a analizar
+              </label>
+              <select
+                id="ai-bolsa-select"
+                value={aiExchangeScope}
+                onChange={(e) => {
+                  setAiExchangeScope(e.target.value);
+                  setAiRec(null);
+                  setAiError(null);
+                }}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
+              >
+                <option value="ALL">Todas las bolsas</option>
+                {exchangeOptions.map((exName) => (
+                  <option key={exName} value={exName}>
+                    {exName}
+                  </option>
+                ))}
               </select>
             </div>
 
-            {/* Quantitative Signal + AI Trigger */}
-            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs text-slate-500 dark:text-slate-400">
-                  {aiRec ? 'Recomendación IA' : 'Señal Cuantitativa'}
-                </span>
-                <span
-                  className={`text-sm font-bold tracking-wide ${
-                    (aiRec?.action ?? snapshot.action) === 'COMPRAR'
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : (aiRec?.action ?? snapshot.action) === 'VENDER'
-                        ? 'text-rose-600 dark:text-rose-400'
-                        : 'text-amber-600 dark:text-amber-400'
-                  }`}
-                >
-                  {aiRec?.action ?? snapshot.action} · {aiRec?.confidence ?? snapshot.confidence}%
-                </span>
-              </div>
-
-              <div className="grid grid-cols-3 gap-2 pt-1 text-xs font-mono tabular-nums">
-                <div>
-                  <span className="block text-[11px] text-slate-500 dark:text-slate-400 font-sans">Entrada</span>
-                  <strong className="text-slate-900 dark:text-white">
-                    {formatPrice(aiRec?.entryPrice ?? snapshot.suggestedEntry, asset.decimals)}
-                  </strong>
-                </div>
-                <div>
-                  <span className="block text-[11px] text-slate-500 dark:text-slate-400 font-sans">Stop-Loss</span>
-                  <strong className="text-rose-600 dark:text-rose-400">
-                    {formatPrice(aiRec?.stopLoss ?? snapshot.suggestedStopLoss, asset.decimals)}
-                  </strong>
-                </div>
-                <div>
-                  <span className="block text-[11px] text-slate-500 dark:text-slate-400 font-sans">Take-Profit</span>
-                  <strong className="text-emerald-600 dark:text-emerald-400">
-                    {formatPrice(aiRec?.takeProfit ?? snapshot.suggestedTakeProfit, asset.decimals)}
-                  </strong>
-                </div>
-              </div>
-
-              {aiRec ? (
-                <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
-                  <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
-                    {aiRec.thesis}
-                  </p>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Ratio R:B {aiRec.riskReward} · Asignación sugerida {aiRec.suggestedAllocationPct}% ·{' '}
-                    {formatTimeOnly(aiRec.generatedAt)}
-                  </div>
-                  <ol className="space-y-1 text-xs text-slate-700 dark:text-slate-300 list-decimal list-inside">
-                    {aiRec.brokerSteps.map((step, idx) => (
-                      <li key={idx}>{step}</li>
-                    ))}
-                  </ol>
-                </div>
-              ) : (
-                <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
-                  <p className="font-medium text-slate-800 dark:text-slate-200">
-                    Cómo operar en tu broker paso a paso:
-                  </p>
-                  <ol className="space-y-1 list-decimal list-inside">
-                    <li>Elige orden Límite cerca de ${formatPrice(snapshot.suggestedEntry, asset.decimals)}.</li>
-                    <li>Fija Stop-Loss automático en ${formatPrice(snapshot.suggestedStopLoss, asset.decimals)}.</li>
-                    <li>Programa Take-Profit en ${formatPrice(snapshot.suggestedTakeProfit, asset.decimals)} (R:B 1:{snapshot.riskRewardRatio}).</li>
-                  </ol>
-                </div>
-              )}
+            <div>
+              <label
+                htmlFor="ai-asset-select"
+                className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+              >
+                Activo / Divisa de la bolsa
+              </label>
+              <select
+                id="ai-asset-select"
+                value={aiAsset.symbol}
+                onChange={(e) => {
+                  setAiTargetSymbol(e.target.value);
+                  setAiRec(null);
+                  setAiError(null);
+                }}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
+              >
+                {aiFilteredAssets.map((a) => (
+                  <option key={a.symbol} value={a.symbol}>
+                    {a.symbol} · {a.name}
+                  </option>
+                ))}
+              </select>
             </div>
 
-            {aiError && (
-              <div
-                role="alert"
-                className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 p-3 text-xs text-amber-800 dark:text-amber-300"
+            <div>
+              <label
+                htmlFor="ai-tf-select"
+                className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
               >
-                <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-                <span>{aiError}</span>
-              </div>
-            )}
-
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void handleAnalyzeAI()}
-                disabled={aiLoading}
-                className="flex-1 inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-4 py-2.5 text-xs font-semibold text-white transition-colors whitespace-nowrap"
+                Temporalidad de lectura
+              </label>
+              <select
+                id="ai-tf-select"
+                value={timeframe}
+                onChange={(e) => onChangeTimeframe(e.target.value as Timeframe)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono text-slate-900 dark:text-white"
               >
-                <BrainCircuit className="w-4 h-4" aria-hidden="true" />
-                {aiLoading ? 'Analizando mercado...' : 'Analizar con IA'}
-              </button>
-              <button
-                type="button"
-                onClick={applySuggestedLevels}
-                className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
-              >
-                Cargar niveles
-              </button>
+                {TIMEFRAMES.map((tf) => (
+                  <option key={tf} value={tf}>
+                    {tf}
+                  </option>
+                ))}
+              </select>
             </div>
           </div>
 
-          {/* Order Execution Ticket */}
-          <form
-            ref={orderTicketRef}
-            onSubmit={(e) => void handleOrderSubmit(e)}
-            className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5 space-y-4"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                Boleta de Orden · {asset.symbol}
-              </h3>
-              <span className="text-xs font-mono tabular-nums text-emerald-600 dark:text-emerald-400 font-semibold">
-                Libre: {formatCurrency(cashBalance)}
-              </span>
+          {/* Chosen Bolsa Instruments Quick Overview */}
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              Instrumentos disponibles en {aiExchangeScope === 'ALL' ? 'todas las bolsas' : aiExchangeScope}:
             </div>
-
-            <div className="grid grid-cols-2 gap-1.5 rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setSide('BUY');
-                  manualLevelsRef.current = false;
-                  const levels = computeSafeLevels(execPrice, asset.decimals, 'BUY');
-                  setStopLoss(levels.sl);
-                  setTakeProfit(levels.tp);
-                }}
-                className={`rounded-md py-2 text-xs font-semibold transition-colors ${
-                  side === 'BUY'
-                    ? 'bg-emerald-600 text-white shadow-sm'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                Comprar (Largo)
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setSide('SELL');
-                  manualLevelsRef.current = false;
-                  const levels = computeSafeLevels(execPrice, asset.decimals, 'SELL');
-                  setStopLoss(levels.sl);
-                  setTakeProfit(levels.tp);
-                }}
-                className={`rounded-md py-2 text-xs font-semibold transition-colors ${
-                  side === 'SELL'
-                    ? 'bg-rose-600 text-white shadow-sm'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                Vender (Cerrar)
-              </button>
+            <div className="flex flex-wrap gap-1.5">
+              {aiFilteredAssets.map((item) => {
+                const sig = signalBySymbol.get(item.symbol);
+                const selectedForAi = item.symbol === aiAsset.symbol;
+                return (
+                  <button
+                    key={item.symbol}
+                    type="button"
+                    onClick={() => {
+                      setAiTargetSymbol(item.symbol);
+                      setAiRec(null);
+                      setAiError(null);
+                    }}
+                    className={`rounded-md border px-2.5 py-1 text-xs font-mono tabular-nums transition-colors ${
+                      selectedForAi
+                        ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 font-semibold'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {item.symbol} · ${formatPrice(item.price, item.decimals)}
+                    {sig ? ` (${sig.action === 'MANTENER' ? 'ESPERAR' : sig.action})` : ''}
+                  </button>
+                );
+              })}
             </div>
+          </div>
 
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label
-                  htmlFor="order-type"
-                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-                >
-                  Tipo de orden
-                </label>
-                <select
-                  id="order-type"
-                  value={orderType}
-                  onChange={(e) => setOrderType(e.target.value as OrderType)}
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
-                >
-                  <option value="MARKET">Mercado</option>
-                  <option value="LIMIT">Límite</option>
-                  <option value="STOP">Stop</option>
-                </select>
-              </div>
-              <div>
-                <label
-                  htmlFor="order-exchange"
-                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-                >
-                  Broker / Exchange
-                </label>
-                <select
-                  id="order-exchange"
-                  value={selectedExchangeId}
-                  onChange={(e) => setSelectedExchangeId(e.target.value)}
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
-                >
-                  <option value="SIMULATOR">Simulador Local (USD)</option>
-                  {exchanges.map((ex) => (
-                    <option key={ex.id} value={ex.id}>
-                      {ex.label} ({ex.provider === 'Binance' && ex.mode === 'Paper' ? 'Testnet' : ex.mode === 'Paper' ? 'Demo' : 'Real'})
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
+          {/* Quantitative Snapshot + AI Output */}
+          {(() => {
+            const targetSig = signalBySymbol.get(aiAsset.symbol);
+            const displayAction = aiRec?.action ?? (targetSig?.action === 'MANTENER' ? 'ESPERAR' : targetSig?.action ?? snapshot.action);
+            const displayConfidence = aiRec?.confidence ?? targetSig?.confidence ?? snapshot.confidence;
+            const displayEntry = aiRec?.entryPrice ?? targetSig?.suggestedEntry ?? aiAsset.price;
+            const displaySl = aiRec?.stopLoss ?? targetSig?.suggestedStopLoss ?? aiAsset.price * 0.975;
+            const displayTp = aiRec?.takeProfit ?? targetSig?.suggestedTakeProfit ?? aiAsset.price * 1.05;
+            const displayRR = aiRec?.riskReward ?? `1:${targetSig?.riskRewardRatio ?? snapshot.riskRewardRatio}`;
 
-            {isCapitalSelected && (
-              <div
-                className={`rounded-lg border px-3 py-2 text-xs ${
-                  activeExchange.mode === 'Live'
-                    ? 'border-rose-500/40 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300'
-                    : 'border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
-                }`}
-              >
-                {activeExchange.mode === 'Live'
-                  ? 'ADVERTENCIA: Esta orden abrirá una posición con dinero real en Capital.com Live.'
-                  : 'Modo Demo activo: la operación se enviará a Capital.com Demo con capital virtual.'}
-              </div>
-            )}
-
-            {isBinanceSelected && (
-              <div
-                className={`rounded-lg border px-3 py-2 text-xs ${
-                  !isBinancePairSupported
-                    ? 'border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
-                    : activeExchange.mode === 'Live'
-                      ? 'border-rose-500/40 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300'
-                      : 'border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
-                }`}
-              >
-                {!isBinancePairSupported
-                  ? `Binance Spot solo opera pares Cripto (BTC-USD, ETH-USD, SOL-USD, BNB-USD). Selecciona Simulador Local para ${asset.symbol}.`
-                  : activeExchange.mode === 'Live'
-                    ? 'ADVERTENCIA: Las órdenes se ejecutarán con fondos reales en Binance Live.'
-                    : 'Modo Demo activo: las órdenes se enviarán a Binance Spot Testnet con saldo virtual.'}
-              </div>
-            )}
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label
-                  htmlFor="order-qty"
-                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-                >
-                  Cantidad ({asset.symbol})
-                </label>
-                <input
-                  id="order-qty"
-                  type="number"
-                  step="any"
-                  min="0.0001"
-                  value={quantity}
-                  onChange={(e) => setQuantity(e.target.value)}
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm font-mono tabular-nums text-slate-900 dark:text-white"
-                />
-              </div>
-              <div>
-                <label
-                  htmlFor="order-limit-price"
-                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-                >
-                  {orderType === 'MARKET' ? 'Precio mercado' : 'Precio límite'}
-                </label>
-                <input
-                  id="order-limit-price"
-                  type="number"
-                  step="any"
-                  disabled={orderType === 'MARKET'}
-                  value={orderType === 'MARKET' ? asset.price.toFixed(asset.decimals) : limitPrice}
-                  onChange={(e) => setLimitPrice(e.target.value)}
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 disabled:opacity-60 px-3 py-2 text-sm font-mono tabular-nums text-slate-900 dark:text-white"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label
-                  htmlFor="order-sl"
-                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-                >
-                  Stop-Loss (cortar si baja)
-                </label>
-                <input
-                  id="order-sl"
-                  type="number"
-                  step="any"
-                  value={stopLoss}
-                  onChange={(e) => {
-                    manualLevelsRef.current = true;
-                    setStopLoss(e.target.value);
-                  }}
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono tabular-nums text-slate-900 dark:text-white"
-                />
-              </div>
-              <div>
-                <label
-                  htmlFor="order-tp"
-                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-                >
-                  Take-Profit (vender ganancia)
-                </label>
-                <input
-                  id="order-tp"
-                  type="number"
-                  step="any"
-                  value={takeProfit}
-                  onChange={(e) => {
-                    manualLevelsRef.current = true;
-                    setTakeProfit(e.target.value);
-                  }}
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono tabular-nums text-slate-900 dark:text-white"
-                />
-              </div>
-            </div>
-
-            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 px-3 py-2.5 space-y-1 text-xs font-mono tabular-nums">
-              <div className="flex justify-between text-slate-600 dark:text-slate-400">
-                <span>Subtotal estimado</span>
-                <span className="text-slate-900 dark:text-white font-medium">{formatCurrency(estTotal)}</span>
-              </div>
-              <div className="flex justify-between text-slate-600 dark:text-slate-400">
-                <span>Comisión broker (0.08%)</span>
-                <span>{formatCurrency(estFee)}</span>
-              </div>
-              {currentHolding && (
-                <div className="flex justify-between text-slate-600 dark:text-slate-400">
-                  <span>Tenencia actual</span>
-                  <span className="text-emerald-600 dark:text-emerald-400">
-                    {currentHolding.quantity} {asset.symbol}
+            return (
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs text-slate-600 dark:text-slate-300">
+                    <span className="font-semibold text-slate-900 dark:text-white">
+                      {aiAsset.symbol} ({aiAsset.exchange})
+                    </span>{' '}
+                    · {aiRec ? 'Dictamen IA Gemini' : 'Lectura Cuantitativa en Vivo'}
+                  </div>
+                  <span
+                    className={`text-sm font-bold tracking-wide ${
+                      displayAction === 'COMPRAR'
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : displayAction === 'VENDER'
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-amber-600 dark:text-amber-400'
+                    }`}
+                  >
+                    {displayAction} · {displayConfidence}% conf.
                   </span>
                 </div>
-              )}
-            </div>
 
-            {orderMessage && (
-              <div
-                role="status"
-                className={`flex items-center gap-2 rounded-lg px-3 py-2 text-xs ${
-                  orderMessage.type === 'ok'
-                    ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
-                    : 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-500/30'
-                }`}
-              >
-                {orderMessage.type === 'ok' ? (
-                  <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1 text-xs font-mono tabular-nums">
+                  <div>
+                    <span className="block text-[11px] text-slate-500 dark:text-slate-400 font-sans">Entrada</span>
+                    <strong className="text-slate-900 dark:text-white">
+                      ${formatPrice(displayEntry, aiAsset.decimals)}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] text-slate-500 dark:text-slate-400 font-sans">Stop-Loss</span>
+                    <strong className="text-rose-600 dark:text-rose-400">
+                      ${formatPrice(displaySl, aiAsset.decimals)}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] text-slate-500 dark:text-slate-400 font-sans">Take-Profit</span>
+                    <strong className="text-emerald-600 dark:text-emerald-400">
+                      ${formatPrice(displayTp, aiAsset.decimals)}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] text-slate-500 dark:text-slate-400 font-sans">Ratio R:B</span>
+                    <strong className="text-slate-900 dark:text-white">{displayRR}</strong>
+                  </div>
+                </div>
+
+                {aiRec ? (
+                  <div className="pt-2.5 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                    <p className="text-xs text-slate-700 dark:text-slate-200 leading-relaxed">
+                      {aiRec.thesis}
+                    </p>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Asignación sugerida: {aiRec.suggestedAllocationPct}% del capital · Generado a las{' '}
+                      {formatTimeOnly(aiRec.generatedAt)}
+                    </div>
+                    <ol className="space-y-1 text-xs text-slate-700 dark:text-slate-300 list-decimal list-inside">
+                      {aiRec.brokerSteps.map((step, idx) => (
+                        <li key={idx}>{step}</li>
+                      ))}
+                    </ol>
+                    <p className="text-[11px] text-amber-700 dark:text-amber-300 pt-1">
+                      {aiRec.riskWarning}
+                    </p>
+                  </div>
                 ) : (
-                  <ShieldAlert className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <div className="pt-2.5 border-t border-slate-200 dark:border-slate-800 space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
+                    {targetSig && targetSig.reasons.length > 0 && (
+                      <ul className="space-y-1">
+                        {targetSig.reasons.map((r, i) => (
+                          <li key={i} className="flex items-start gap-2">
+                            <TrendingUp className="w-3.5 h-3.5 mt-0.5 text-emerald-500 shrink-0" aria-hidden="true" />
+                            <span>{r}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
                 )}
-                <span>{orderMessage.text}</span>
               </div>
-            )}
+            );
+          })()}
 
+          {aiError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 p-3 text-xs text-amber-800 dark:text-amber-300"
+            >
+              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>{aiError}</span>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
             <button
-              type="submit"
-              disabled={orderBusy}
-              className={`w-full rounded-lg py-2.5 text-sm font-semibold text-white transition-colors disabled:opacity-60 ${
+              type="button"
+              onClick={() => void handleAnalyzeAI()}
+              disabled={aiLoading}
+              className="flex-1 inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-4 py-2.5 text-xs font-semibold text-white transition-colors whitespace-nowrap"
+            >
+              <BrainCircuit className="w-4 h-4" aria-hidden="true" />
+              {aiLoading
+                ? `Analizando ${aiExchangeScope === 'ALL' ? aiAsset.exchange : aiExchangeScope}...`
+                : `Analizar ${aiAsset.symbol} (${aiExchangeScope === 'ALL' ? aiAsset.exchange : aiExchangeScope}) con IA`}
+            </button>
+            <button
+              type="button"
+              onClick={applySuggestedLevels}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 px-3.5 py-2.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+            >
+              Cargar en Boleta
+            </button>
+          </div>
+        </div>
+
+        {/* Right: Order Execution Ticket (Clean, No Large Chart) */}
+        <form
+          ref={orderTicketRef}
+          onSubmit={(e) => void handleOrderSubmit(e)}
+          className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5 space-y-4"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+              Boleta de Orden · {asset.symbol}
+            </h3>
+            <span className="text-xs font-mono tabular-nums text-emerald-600 dark:text-emerald-400 font-semibold">
+              Libre: {formatCurrency(cashBalance)}
+            </span>
+          </div>
+
+          <div>
+            <label
+              htmlFor="ticket-symbol-select"
+              className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+            >
+              Instrumento a operar
+            </label>
+            <select
+              id="ticket-symbol-select"
+              value={asset.symbol}
+              onChange={(e) => onSelectSymbol(e.target.value)}
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
+            >
+              {assets.map((a) => (
+                <option key={a.symbol} value={a.symbol}>
+                  {a.symbol} · {a.name} (${formatPrice(a.price, a.decimals)})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5 rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1">
+            <button
+              type="button"
+              onClick={() => {
+                setSide('BUY');
+                manualLevelsRef.current = false;
+                const levels = computeSafeLevels(execPrice, asset.decimals, 'BUY');
+                setStopLoss(levels.sl);
+                setTakeProfit(levels.tp);
+              }}
+              className={`rounded-md py-2 text-xs font-semibold transition-colors ${
                 side === 'BUY'
-                  ? 'bg-emerald-600 hover:bg-emerald-700'
-                  : 'bg-rose-600 hover:bg-rose-700'
+                  ? 'bg-emerald-600 text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
-              {orderBusy
-                ? 'Enviando orden...'
-                : side === 'BUY'
-                  ? `Comprar ${asset.symbol}`
-                  : `Vender ${asset.symbol}`}
+              Comprar (Largo)
             </button>
-          </form>
-        </div>
+            <button
+              type="button"
+              onClick={() => {
+                setSide('SELL');
+                manualLevelsRef.current = false;
+                const levels = computeSafeLevels(execPrice, asset.decimals, 'SELL');
+                setStopLoss(levels.sl);
+                setTakeProfit(levels.tp);
+              }}
+              className={`rounded-md py-2 text-xs font-semibold transition-colors ${
+                side === 'SELL'
+                  ? 'bg-rose-600 text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Vender (Cerrar)
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label
+                htmlFor="order-type"
+                className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+              >
+                Tipo de orden
+              </label>
+              <select
+                id="order-type"
+                value={orderType}
+                onChange={(e) => setOrderType(e.target.value as OrderType)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
+              >
+                <option value="MARKET">Mercado</option>
+                <option value="LIMIT">Límite</option>
+                <option value="STOP">Stop</option>
+              </select>
+            </div>
+            <div>
+              <label
+                htmlFor="order-exchange"
+                className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+              >
+                Broker / Exchange
+              </label>
+              <select
+                id="order-exchange"
+                value={selectedExchangeId}
+                onChange={(e) => setSelectedExchangeId(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
+              >
+                <option value="SIMULATOR">Simulador Local (USD)</option>
+                {exchanges.map((ex) => (
+                  <option key={ex.id} value={ex.id}>
+                    {ex.label} ({ex.provider === 'Binance' && ex.mode === 'Paper' ? 'Testnet' : ex.mode === 'Paper' ? 'Demo' : 'Real'})
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {isCapitalSelected && (
+            <div
+              className={`rounded-lg border px-3 py-2 text-xs ${
+                activeExchange.mode === 'Live'
+                  ? 'border-rose-500/40 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300'
+                  : 'border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+              }`}
+            >
+              {activeExchange.mode === 'Live'
+                ? 'ADVERTENCIA: Esta orden abrirá una posición con dinero real en Capital.com Live.'
+                : 'Modo Demo activo: la operación se enviará a Capital.com Demo con capital virtual.'}
+            </div>
+          )}
+
+          {isBinanceSelected && (
+            <div
+              className={`rounded-lg border px-3 py-2 text-xs ${
+                !isBinancePairSupported
+                  ? 'border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
+                  : activeExchange.mode === 'Live'
+                    ? 'border-rose-500/40 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300'
+                    : 'border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+              }`}
+            >
+              {!isBinancePairSupported
+                ? `Binance Spot solo opera pares Cripto (BTC-USD, ETH-USD, SOL-USD, BNB-USD). Selecciona Simulador Local para ${asset.symbol}.`
+                : activeExchange.mode === 'Live'
+                  ? 'ADVERTENCIA: Las órdenes se ejecutarán con fondos reales en Binance Live.'
+                  : 'Modo Demo activo: las órdenes se enviarán a Binance Spot Testnet con saldo virtual.'}
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label
+                htmlFor="order-qty"
+                className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+              >
+                Cantidad ({asset.symbol})
+              </label>
+              <input
+                id="order-qty"
+                type="number"
+                step="any"
+                min="0.0001"
+                value={quantity}
+                onChange={(e) => setQuantity(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm font-mono tabular-nums text-slate-900 dark:text-white"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="order-limit-price"
+                className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+              >
+                {orderType === 'MARKET' ? 'Precio mercado' : 'Precio límite'}
+              </label>
+              <input
+                id="order-limit-price"
+                type="number"
+                step="any"
+                disabled={orderType === 'MARKET'}
+                value={orderType === 'MARKET' ? asset.price.toFixed(asset.decimals) : limitPrice}
+                onChange={(e) => setLimitPrice(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 disabled:opacity-60 px-3 py-2 text-sm font-mono tabular-nums text-slate-900 dark:text-white"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label
+                htmlFor="order-sl"
+                className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+              >
+                Stop-Loss (cortar si baja)
+              </label>
+              <input
+                id="order-sl"
+                type="number"
+                step="any"
+                value={stopLoss}
+                onChange={(e) => {
+                  manualLevelsRef.current = true;
+                  setStopLoss(e.target.value);
+                }}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono tabular-nums text-slate-900 dark:text-white"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="order-tp"
+                className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+              >
+                Take-Profit (vender ganancia)
+              </label>
+              <input
+                id="order-tp"
+                type="number"
+                step="any"
+                value={takeProfit}
+                onChange={(e) => {
+                  manualLevelsRef.current = true;
+                  setTakeProfit(e.target.value);
+                }}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono tabular-nums text-slate-900 dark:text-white"
+              />
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 px-3 py-2.5 space-y-1 text-xs font-mono tabular-nums">
+            <div className="flex justify-between text-slate-600 dark:text-slate-400">
+              <span>Subtotal estimado</span>
+              <span className="text-slate-900 dark:text-white font-medium">{formatCurrency(estTotal)}</span>
+            </div>
+            <div className="flex justify-between text-slate-600 dark:text-slate-400">
+              <span>Comisión broker (0.08%)</span>
+              <span>{formatCurrency(estFee)}</span>
+            </div>
+            {currentHolding && (
+              <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                <span>Tenencia actual</span>
+                <span className="text-emerald-600 dark:text-emerald-400">
+                  {currentHolding.quantity} {asset.symbol}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {orderMessage && (
+            <div
+              role="status"
+              className={`flex items-center gap-2 rounded-lg px-3 py-2 text-xs ${
+                orderMessage.type === 'ok'
+                  ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                  : 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-500/30'
+              }`}
+            >
+              {orderMessage.type === 'ok' ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+              ) : (
+                <ShieldAlert className="w-4 h-4 shrink-0" aria-hidden="true" />
+              )}
+              <span>{orderMessage.text}</span>
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={orderBusy}
+            className={`w-full rounded-lg py-2.5 text-sm font-semibold text-white transition-colors disabled:opacity-60 ${
+              side === 'BUY'
+                ? 'bg-emerald-600 hover:bg-emerald-700'
+                : 'bg-rose-600 hover:bg-rose-700'
+            }`}
+          >
+            {orderBusy
+              ? 'Enviando orden...'
+              : side === 'BUY'
+                ? `Comprar ${asset.symbol}`
+                : `Vender ${asset.symbol}`}
+          </button>
+        </form>
       </div>
+
+      {/* Expanded Chart Zoom Modal */}
+      {zoomModalAsset && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Gráfico ampliado de ${zoomModalAsset.symbol}`}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4"
+          onClick={() => setZoomModalSymbol(null)}
+        >
+          <div
+            className="w-full max-w-4xl rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h4 className="text-base font-bold text-slate-900 dark:text-white">
+                  {zoomModalAsset.symbol} · {zoomModalAsset.name}
+                </h4>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {zoomModalAsset.exchange} · ${formatPrice(zoomModalAsset.price, zoomModalAsset.decimals)} · Temporalidad {timeframe}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setZoomModalSymbol(null)}
+                aria-label="Cerrar gráfico ampliado"
+                className="rounded-lg border border-slate-200 dark:border-slate-700 p-2 text-slate-500 hover:text-slate-900 dark:hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <ZoomableAssetChart
+              symbol={zoomModalAsset.symbol}
+              candles={chartsBySymbol[zoomModalAsset.symbol] || []}
+              decimals={zoomModalAsset.decimals}
+              currentPrice={zoomModalAsset.price}
+              stopLoss={signalBySymbol.get(zoomModalAsset.symbol)?.suggestedStopLoss}
+              takeProfit={signalBySymbol.get(zoomModalAsset.symbol)?.suggestedTakeProfit}
+              expanded
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -1,32 +1,30 @@
 import React, { useState } from 'react';
-import { Fingerprint, KeyRound, Lock, ShieldCheck } from 'lucide-react';
+import { Fingerprint, KeyRound, Lock } from 'lucide-react';
 import type { UserSecurityProfile } from '../lib/types';
 
 interface VaultLockGateProps {
   user: UserSecurityProfile;
   onUnlock: (payload: {
-    method: 'totp' | 'biometric' | 'password' | 'quick';
+    method: 'totp' | 'biometric' | 'password';
     code?: string;
     password?: string;
     credentialId?: string;
   }) => Promise<void>;
-  onSwitchToDemo?: () => Promise<void>;
+  onLogout?: () => void;
 }
 
 export const VaultLockGate: React.FC<VaultLockGateProps> = ({
   user,
   onUnlock,
-  onSwitchToDemo,
+  onLogout,
 }) => {
   const [code, setCode] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const hasStrictAuth = user.twoFactorEnabled || user.biometricEnabled || !user.isDemo;
-
   const triggerUnlock = async (
-    method: 'totp' | 'biometric' | 'password' | 'quick',
+    method: 'totp' | 'biometric' | 'password',
     extra?: { code?: string; password?: string; credentialId?: string },
   ) => {
     setError(null);
@@ -110,7 +108,7 @@ export const VaultLockGate: React.FC<VaultLockGateProps> = ({
           </form>
         )}
 
-        {!user.isDemo && !user.twoFactorEnabled && (
+        {!user.twoFactorEnabled && (
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -141,30 +139,18 @@ export const VaultLockGate: React.FC<VaultLockGateProps> = ({
           </form>
         )}
 
-        {!hasStrictAuth && (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void triggerUnlock('quick')}
-            className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 py-2.5 text-sm font-semibold text-white"
-          >
-            <ShieldCheck className="w-4 h-4" aria-hidden="true" />
-            Desbloquear Sesión Demo
-          </button>
-        )}
-
         {error && <p className="text-xs text-rose-400">{error}</p>}
 
-        {!user.isDemo && onSwitchToDemo && (
+        {onLogout && (
           <div className="pt-3 border-t border-slate-800 flex items-center justify-between gap-2 text-xs">
-            <span className="text-slate-400">¿Olvidaste tu contraseña?</span>
+            <span className="text-slate-400">¿Cambiar o reiniciar sesión?</span>
             <button
               type="button"
               disabled={busy}
-              onClick={() => void onSwitchToDemo()}
+              onClick={onLogout}
               className="font-semibold text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
             >
-              Volver a Sesión Demo
+              Cerrar Sesión
             </button>
           </div>
         )}

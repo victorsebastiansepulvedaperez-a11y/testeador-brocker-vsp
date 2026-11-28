@@ -7,6 +7,7 @@ import {
   FlaskConical,
   History,
   Lock,
+  LogOut,
   Menu,
   Moon,
   Newspaper,
@@ -48,6 +49,7 @@ import { NewsView } from './components/NewsView';
 import { HistoryView } from './components/HistoryView';
 import { SecurityView } from './components/SecurityView';
 import { VaultLockGate } from './components/VaultLockGate';
+import { LoginGate } from './components/LoginGate';
 import { NotificationsDrawer } from './components/NotificationsDrawer';
 import { ManualModal } from './components/ManualModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
@@ -116,10 +118,14 @@ export default function App() {
   const [selectedSymbol, setSelectedSymbol] = useState<string>('NVDA');
   const [timeframe, setTimeframe] = useState<Timeframe>('1H');
   const [candles, setCandles] = useState<Candle[]>([]);
+  const [chartsBySymbol, setChartsBySymbol] = useState<Record<string, Candle[]>>({});
   const [snapshot, setSnapshot] = useState<TechnicalSnapshot>(EMPTY_SNAPSHOT);
   const [news, setNews] = useState<NewsItem[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
   const [isServerless, setIsServerless] = useState(false);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [needsSetup, setNeedsSetup] = useState(false);
+  const [envControlled, setEnvControlled] = useState(false);
   const [liveToast, setLiveToast] = useState<AppNotification | null>(null);
   const [soundAlerts, setSoundAlerts] = useState(true);
   const soundAlertsRef = useRef(true);
@@ -166,9 +172,6 @@ export default function App() {
     }
   }, [theme]);
 
-  const isDemoRef = useRef<boolean>(true);
-  isDemoRef.current = workspace?.user.isDemo ?? true;
-
   const apiFetch = useCallback(async <T,>(url: string, options: RequestInit = {}): Promise<T> => {
     const buildHeaders = (authToken: string | null) => {
       const headers = new Headers(options.headers || {});
@@ -181,30 +184,13 @@ export default function App() {
       return headers;
     };
 
-    let res = await fetch(url, { ...options, headers: buildHeaders(tokenRef.current) });
+    const res = await fetch(url, { ...options, headers: buildHeaders(tokenRef.current) });
 
-    if (res.status === 401 && !url.startsWith('/api/auth/') && isDemoRef.current) {
-      const meta = detectDeviceMeta();
-      const refreshRes = await fetch('/api/auth/demo', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          deviceId: deviceIdRef.current,
-          deviceName: meta.deviceName,
-          platform: meta.platform,
-        }),
-      });
-      if (refreshRes.ok) {
-        const refreshed = (await refreshRes.json()) as {
-          token: string;
-          deviceId: string;
-          workspace: WorkspaceState;
-        };
-        tokenRef.current = refreshed.token;
-        deviceIdRef.current = refreshed.deviceId;
-        setToken(refreshed.token);
-        res = await fetch(url, { ...options, headers: buildHeaders(refreshed.token) });
-      }
+    if (res.status === 401 && !url.startsWith('/api/auth/')) {
+      tokenRef.current = null;
+      setToken(null);
+      setWorkspace(null);
+      setCapitalSnapshot(null);
     }
 
     const json = (await res.json().catch(() => ({}))) as T & { error?: string };
@@ -244,74 +230,84 @@ export default function App() {
     }
   }, [apiFetch]);
 
-  // Initial Bootstrap
+  const loadAuthenticatedMarketData = useCallback(async () => {
+    const [assetsRes, signalsRes, chartsRes, newsRes] = await Promise.all([
+      apiFetch<{ assets: Asset[] }>('/api/market/assets'),
+      apiFetch<{ signals: AssetSignal[] }>(`/api/market/signals?timeframe=${timeframeRef.current}`),
+      apiFetch<{ charts: Record<string, Candle[]> }>(
+        `/api/market/charts?timeframe=${timeframeRef.current}&limit=120`,
+      ),
+      apiFetch<{ news: NewsItem[] }>('/api/news'),
+    ]);
+    setAssets(assetsRes.assets);
+    setSignals(signalsRes.signals);
+    setChartsBySymbol(chartsRes.charts || {});
+    setNews(newsRes.news);
+    const paramSymbol =
+      typeof window !== 'undefined'
+        ? new URLSearchParams(window.location.search).get('symbol')
+        : null;
+    const matchedParam = paramSymbol
+      ? assetsRes.assets.find((a) => a.symbol === paramSymbol)
+      : undefined;
+    const initialSymbol = matchedParam?.symbol || assetsRes.assets[0]?.symbol;
+    if (initialSymbol) {
+      setSelectedSymbol(initialSymbol);
+      void loadCandles(initialSymbol, timeframeRef.current);
+    }
+  }, [apiFetch, loadCandles]);
+
+  // Check authentication status on startup (requires login before loading terminal)
   useEffect(() => {
     let active = true;
-    const init = async () => {
+    const checkAuthStatus = async () => {
       try {
-        const meta = detectDeviceMeta();
-        const [assetsRes, signalsRes, newsRes, authRes] = await Promise.all([
-          apiFetch<{ assets: Asset[] }>('/api/market/assets'),
-          apiFetch<{ signals: AssetSignal[] }>('/api/market/signals?timeframe=1H'),
-          apiFetch<{ news: NewsItem[] }>('/api/news'),
-          apiFetch<{
-            token: string;
-            deviceId: string;
-            serverless?: boolean;
-            workspace: WorkspaceState;
-          }>('/api/auth/demo', {
-            method: 'POST',
-            body: JSON.stringify({
-              deviceId: deviceIdRef.current,
-              deviceName: meta.deviceName,
-              platform: meta.platform,
-            }),
-          }),
-        ]);
+        const status = await apiFetch<{
+          requiresLogin: boolean;
+          needsSetup: boolean;
+          envControlled?: boolean;
+          serverless?: boolean;
+        }>('/api/auth/status');
         if (!active) return;
-        tokenRef.current = authRes.token;
-        deviceIdRef.current = authRes.deviceId;
-        setIsServerless(Boolean(authRes.serverless));
-        setToken(authRes.token);
-        setWorkspace(authRes.workspace);
-        setAssets(assetsRes.assets);
-        setSignals(signalsRes.signals);
-        setNews(newsRes.news);
-        const paramSymbol =
-          typeof window !== 'undefined'
-            ? new URLSearchParams(window.location.search).get('symbol')
-            : null;
-        const matchedParam = paramSymbol
-          ? assetsRes.assets.find((a) => a.symbol === paramSymbol)
-          : undefined;
-        const initialSymbol = matchedParam?.symbol || assetsRes.assets[0]?.symbol;
-        if (initialSymbol) {
-          setSelectedSymbol(initialSymbol);
-          void loadCandles(initialSymbol, '1H');
-        }
+        setNeedsSetup(Boolean(status.needsSetup));
+        setEnvControlled(Boolean(status.envControlled));
+        setIsServerless(Boolean(status.serverless));
+        setAuthChecking(false);
       } catch (err: unknown) {
         if (!active) return;
+        setAuthChecking(false);
         setBootError(err instanceof Error ? err.message : 'No se pudo conectar con la terminal.');
       }
     };
-    void init();
+    void checkAuthStatus();
     return () => {
       active = false;
     };
-  }, [apiFetch, loadCandles]);
+  }, [apiFetch]);
 
-  // Reload candles & signals when symbol or timeframe changes
+  // Reload candles & signals when symbol or timeframe changes (only while authenticated)
   useEffect(() => {
-    if (selectedSymbol) {
+    if (token && selectedSymbol) {
       void loadCandles(selectedSymbol, timeframe);
     }
-  }, [selectedSymbol, timeframe, loadCandles]);
+  }, [token, selectedSymbol, timeframe, loadCandles]);
 
   useEffect(() => {
-    void apiFetch<{ signals: AssetSignal[] }>(`/api/market/signals?timeframe=${timeframe}`)
-      .then((res) => setSignals(res.signals))
+    if (!token) return;
+    void Promise.all([
+      apiFetch<{ signals: AssetSignal[] }>(`/api/market/signals?timeframe=${timeframe}`),
+      apiFetch<{ charts: Record<string, Candle[]> }>(
+        `/api/market/charts?timeframe=${timeframe}&limit=120`,
+      ),
+    ])
+      .then(([signalsRes, chartsRes]) => {
+        setSignals(signalsRes.signals);
+        if (chartsRes.charts) {
+          setChartsBySymbol(chartsRes.charts);
+        }
+      })
       .catch(() => {});
-  }, [timeframe, apiFetch]);
+  }, [token, timeframe, apiFetch]);
 
   const selectedSymbolRef = useRef(selectedSymbol);
   selectedSymbolRef.current = selectedSymbol;
@@ -329,6 +325,23 @@ export default function App() {
 
     const applyUpdatedAssets = (updatedAssets: Asset[]) => {
       setAssets(updatedAssets);
+      setChartsBySymbol((prev) => {
+        const next: Record<string, Candle[]> = { ...prev };
+        let changed = false;
+        for (const ua of updatedAssets) {
+          const series = prev[ua.symbol];
+          if (!series || series.length === 0) continue;
+          const updatedSeries = [...series];
+          const last = { ...updatedSeries[updatedSeries.length - 1] };
+          last.close = ua.price;
+          last.high = Math.max(last.high, ua.price);
+          last.low = Math.min(last.low, ua.price);
+          updatedSeries[updatedSeries.length - 1] = last;
+          next[ua.symbol] = updatedSeries;
+          changed = true;
+        }
+        return changed ? next : prev;
+      });
       const activeAsset = updatedAssets.find((a) => a.symbol === selectedSymbolRef.current);
       if (activeAsset) {
         setCandles((prev) => {
@@ -618,10 +631,10 @@ export default function App() {
     return res.result;
   };
 
-  const handleRequestAI = async (symbol: string, tf: Timeframe) => {
+  const handleRequestAI = async (symbol: string, tf: Timeframe, marketScope?: string) => {
     const res = await apiFetch<{ recommendation: AIRecommendation }>('/api/ai/recommend', {
       method: 'POST',
-      body: JSON.stringify({ symbol, timeframe: tf }),
+      body: JSON.stringify({ symbol, timeframe: tf, marketScope }),
     });
     return res.recommendation;
   };
@@ -786,7 +799,7 @@ export default function App() {
   };
 
   const handleUnlockVault = async (payload: {
-    method: 'totp' | 'biometric' | 'password' | 'quick';
+    method: 'totp' | 'biometric' | 'password';
     code?: string;
     password?: string;
     credentialId?: string;
@@ -798,25 +811,32 @@ export default function App() {
     setWorkspace(res.workspace);
   };
 
-  const handleRegisterAccount = async (email: string, displayName: string, password: string) => {
+  const handleSetupAccount = async (email: string, password: string) => {
     const meta = detectDeviceMeta();
-    const res = await apiFetch<{ token: string; deviceId: string; workspace: WorkspaceState }>(
-      '/api/auth/register',
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          email,
-          displayName,
-          password,
-          deviceName: meta.deviceName,
-          platform: meta.platform,
-        }),
-      },
-    );
+    const res = await apiFetch<{
+      token: string;
+      deviceId: string;
+      envControlled?: boolean;
+      serverless?: boolean;
+      workspace: WorkspaceState;
+    }>('/api/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify({
+        email,
+        password,
+        deviceId: deviceIdRef.current,
+        deviceName: meta.deviceName,
+        platform: meta.platform,
+      }),
+    });
     tokenRef.current = res.token;
     deviceIdRef.current = res.deviceId;
+    setNeedsSetup(false);
+    setEnvControlled(Boolean(res.envControlled));
+    setIsServerless(Boolean(res.serverless));
     setToken(res.token);
     setWorkspace(res.workspace);
+    await loadAuthenticatedMarketData();
   };
 
   const handleLoginAccount = async (email: string, password: string, totpCode?: string) => {
@@ -825,6 +845,8 @@ export default function App() {
       requires2FA?: boolean;
       token?: string;
       deviceId?: string;
+      envControlled?: boolean;
+      serverless?: boolean;
       workspace?: WorkspaceState;
     }>('/api/auth/login', {
       method: 'POST',
@@ -832,6 +854,7 @@ export default function App() {
         email,
         password,
         totpCode,
+        deviceId: deviceIdRef.current,
         deviceName: meta.deviceName,
         platform: meta.platform,
       }),
@@ -840,29 +863,47 @@ export default function App() {
     if (res.token && res.workspace) {
       tokenRef.current = res.token;
       if (res.deviceId) deviceIdRef.current = res.deviceId;
+      setEnvControlled(Boolean(res.envControlled));
+      setIsServerless(Boolean(res.serverless));
       setToken(res.token);
       setWorkspace(res.workspace);
+      await loadAuthenticatedMarketData();
     }
     return {};
   };
 
-  const handleSwitchToDemo = async () => {
-    const meta = detectDeviceMeta();
-    const res = await apiFetch<{ token: string; deviceId: string; workspace: WorkspaceState }>(
-      '/api/auth/demo',
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          deviceName: meta.deviceName,
-          platform: meta.platform,
-        }),
-      },
-    );
-    tokenRef.current = res.token;
-    deviceIdRef.current = res.deviceId;
-    setToken(res.token);
-    setWorkspace(res.workspace);
+  const handleUpdatePassword = async (currentPassword: string, newPassword: string) => {
+    const res = await apiFetch<{ ok: boolean; message: string }>('/api/security/password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword }),
+    });
+    return res.message;
   };
+
+  const handleLogout = useCallback(() => {
+    tokenRef.current = null;
+    setToken(null);
+    setWorkspace(null);
+    setCapitalSnapshot(null);
+    setCapitalSyncError(null);
+    setAssets([]);
+    setSignals([]);
+    setCandles([]);
+    setChartsBySymbol({});
+    setNews([]);
+    setNotificationsOpen(false);
+    setMobileMenuOpen(false);
+    setActiveTab('terminal');
+    void apiFetch<{ needsSetup: boolean; envControlled?: boolean; serverless?: boolean }>(
+      '/api/auth/status',
+    )
+      .then((status) => {
+        setNeedsSetup(Boolean(status.needsSetup));
+        setEnvControlled(Boolean(status.envControlled));
+        setIsServerless(Boolean(status.serverless));
+      })
+      .catch(() => {});
+  }, [apiFetch]);
 
   const activeNavMeta = NAV_ITEMS.find((n) => n.id === activeTab)!;
 
@@ -881,6 +922,24 @@ export default function App() {
           </button>
         </div>
       </div>
+    );
+  }
+
+  if (authChecking) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#0B0F17] p-6">
+        <div className="text-sm text-slate-400">Inicializando acceso seguro...</div>
+      </div>
+    );
+  }
+
+  if (!token || !workspace) {
+    return (
+      <LoginGate
+        needsSetup={needsSetup}
+        onLogin={handleLoginAccount}
+        onSetup={handleSetupAccount}
+      />
     );
   }
 
@@ -947,17 +1006,28 @@ export default function App() {
 
           <div className="flex items-center justify-between px-1 pt-1">
             <PWAInstallButton />
-            {workspace && (
+            <div className="flex items-center gap-1">
+              {workspace && (
+                <button
+                  type="button"
+                  onClick={() => void handleLockVault()}
+                  aria-label="Bloquear bóveda"
+                  title="Bloquear bóveda"
+                  className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white"
+                >
+                  <Lock className="w-4 h-4" />
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => void handleLockVault()}
-                aria-label="Bloquear bóveda"
-                title="Bloquear bóveda"
-                className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white"
+                onClick={handleLogout}
+                aria-label="Cerrar sesión"
+                title="Cerrar sesión"
+                className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-rose-500"
               >
-                <Lock className="w-4 h-4" />
+                <LogOut className="w-4 h-4" />
               </button>
-            )}
+            </div>
           </div>
         </div>
       </aside>
@@ -1011,6 +1081,14 @@ export default function App() {
               >
                 <span>{theme === 'dark' ? 'Modo Oscuro' : 'Modo Claro'}</span>
                 {theme === 'dark' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+              </button>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="w-full flex items-center justify-between rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2.5 text-xs font-medium text-rose-500"
+              >
+                <span>Cerrar Sesión</span>
+                <LogOut className="w-4 h-4" />
               </button>
               <PWAInstallButton />
             </div>
@@ -1170,6 +1248,7 @@ export default function App() {
                   timeframe={timeframe}
                   onChangeTimeframe={setTimeframe}
                   candles={candles}
+                  chartsBySymbol={chartsBySymbol}
                   snapshot={snapshot}
                   cashBalance={workspace.cashBalance}
                   portfolioSummary={portfolioSummary}
@@ -1257,6 +1336,7 @@ export default function App() {
                   devices={workspace.devices}
                   wsConnected={wsConnected}
                   isServerless={isServerless}
+                  envControlled={envControlled}
                   onLockVault={handleLockVault}
                   onSetup2FA={handleSetup2FA}
                   onEnable2FA={handleEnable2FA}
@@ -1266,9 +1346,8 @@ export default function App() {
                   onAddExchange={handleAddExchange}
                   onTestExchange={handleTestExchange}
                   onDeleteExchange={handleDeleteExchange}
-                  onRegisterAccount={handleRegisterAccount}
-                  onLoginAccount={handleLoginAccount}
-                  onSwitchToDemo={handleSwitchToDemo}
+                  onUpdatePassword={handleUpdatePassword}
+                  onLogout={handleLogout}
                 />
               )}
             </>
@@ -1348,7 +1427,7 @@ export default function App() {
         <VaultLockGate
           user={workspace.user}
           onUnlock={handleUnlockVault}
-          onSwitchToDemo={handleSwitchToDemo}
+          onLogout={handleLogout}
         />
       )}
 
