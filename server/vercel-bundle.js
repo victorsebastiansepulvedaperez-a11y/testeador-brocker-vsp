@@ -845,6 +845,11 @@ function verifyPassword(password, stored) {
   if (derived.length !== keyBuf.length) return false;
   return crypto.timingSafeEqual(derived, keyBuf);
 }
+function timingSafeEqualStrings(a, b) {
+  const hashA = crypto.createHash("sha256").update(a, "utf8").digest();
+  const hashB = crypto.createHash("sha256").update(b, "utf8").digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
 function encryptSecret(plaintext) {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv("aes-256-gcm", VAULT_KEY, iv);
@@ -973,7 +978,6 @@ var VaultStore = class {
   constructor() {
     this.data = { users: {} };
     this.load();
-    this.ensureDemoUser();
   }
   load() {
     try {
@@ -1000,6 +1004,9 @@ var VaultStore = class {
     }
   }
   syncEnvCapitalConnector(user) {
+    if (!user.isOwner && user.userId !== "demo-vault") {
+      return;
+    }
     const apiKey = process.env.CAPITAL_API_KEY?.trim();
     const identifier = process.env.CAPITAL_IDENTIFIER?.trim();
     const apiPassword = process.env.CAPITAL_API_PASSWORD?.trim();
@@ -1219,6 +1226,211 @@ var VaultStore = class {
     this.save();
     return demo;
   }
+  getEnvLoginConfig() {
+    const stripWrappingQuotes = (val) => {
+      const trimmed = val?.trim();
+      if (!trimmed) return null;
+      if (trimmed.length >= 2 && (trimmed.startsWith('"') && trimmed.endsWith('"') || trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+        const inner = trimmed.slice(1, -1).trim();
+        return inner || null;
+      }
+      return trimmed;
+    };
+    const email = stripWrappingQuotes(process.env.APP_LOGIN_EMAIL)?.toLowerCase() || null;
+    const password = stripWrappingQuotes(process.env.APP_LOGIN_PASSWORD);
+    return { email, password };
+  }
+  isEnvLoginActive() {
+    return Boolean(this.getEnvLoginConfig().password);
+  }
+  getOwnerUser() {
+    const owner = this.data.users["owner-vault"] || Object.values(this.data.users).find((u) => u.isOwner === true);
+    if (owner) {
+      this.syncEnvCapitalConnector(owner);
+    }
+    return owner;
+  }
+  isSetupRequired() {
+    if (this.isEnvLoginActive()) {
+      return false;
+    }
+    const owner = this.getOwnerUser();
+    return !Boolean(owner?.passwordHash);
+  }
+  buildStarterOwnerUser(email, displayName, passwordHash) {
+    const now = Date.now();
+    return {
+      userId: "owner-vault",
+      email: email.trim().toLowerCase(),
+      displayName: displayName.trim() || "Portafolio Principal",
+      passwordHash,
+      isDemo: false,
+      isOwner: true,
+      twoFactorEnabled: false,
+      totpSecret: null,
+      pendingTotpSecret: null,
+      biometricEnabled: false,
+      passkeys: [],
+      vaultLocked: false,
+      riskProfile: "Moderado",
+      theme: "dark",
+      autoSignalsEnabled: true,
+      cashBalance: 28450,
+      positions: [
+        {
+          symbol: "NVDA",
+          name: "NVIDIA Corp.",
+          category: "Acciones",
+          quantity: 45,
+          avgEntryPrice: 132.4,
+          stopLoss: 124,
+          takeProfit: 162,
+          exchangeSource: "Simulador Local",
+          updatedAt: now - 864e5 * 3
+        },
+        {
+          symbol: "BTC-USD",
+          name: "Bitcoin / USD",
+          category: "Cripto",
+          quantity: 0.18,
+          avgEntryPrice: 88200,
+          stopLoss: 84e3,
+          takeProfit: 102e3,
+          exchangeSource: "Simulador Local",
+          updatedAt: now - 864e5 * 2
+        }
+      ],
+      transactions: [
+        {
+          id: "TX-9041",
+          timestamp: now - 864e5 * 5,
+          symbol: "USD",
+          type: "DEP\xD3SITO",
+          orderType: "TRANSFER",
+          quantity: 1,
+          price: 55e3,
+          total: 55e3,
+          fee: 0,
+          exchange: "B\xF3veda Principal",
+          notes: "Fondeo inicial de cuenta privada"
+        }
+      ],
+      alerts: [
+        {
+          id: "ALT-101",
+          symbol: "NVDA",
+          indicator: "RSI",
+          operator: "BELOW",
+          threshold: 35,
+          active: true,
+          triggeredCount: 0,
+          createdAt: now - 864e5,
+          channel: "App + Push"
+        }
+      ],
+      notifications: [
+        {
+          id: "NOTIF-1",
+          title: "Acceso privado protegido activo",
+          message: "Tu terminal y conectores de broker est\xE1n resguardados bajo sesi\xF3n autenticada.",
+          severity: "success",
+          createdAt: now - 6e5,
+          read: false
+        }
+      ],
+      exchanges: [],
+      devices: []
+    };
+  }
+  claimOwnerAccount(email, password, displayName) {
+    if (!this.isSetupRequired()) {
+      throw new Error("La cuenta principal ya fue configurada.");
+    }
+    const existing = this.getOwnerUser();
+    const normalizedEmail = email.trim().toLowerCase();
+    const hashed = hashPassword(password);
+    if (existing) {
+      existing.email = normalizedEmail;
+      existing.passwordHash = hashed;
+      existing.isDemo = false;
+      existing.isOwner = true;
+      if (displayName?.trim()) existing.displayName = displayName.trim();
+      this.syncEnvCapitalConnector(existing);
+      this.save();
+      return existing;
+    }
+    const owner = this.buildStarterOwnerUser(
+      normalizedEmail,
+      displayName || "Portafolio Principal",
+      hashed
+    );
+    this.data.users[owner.userId] = owner;
+    this.syncEnvCapitalConnector(owner);
+    this.save();
+    return owner;
+  }
+  verifyLoginCredentials(email, password) {
+    const normalizedEmail = email.trim().toLowerCase();
+    const envCfg = this.getEnvLoginConfig();
+    if (envCfg.password) {
+      if (envCfg.email && !timingSafeEqualStrings(normalizedEmail, envCfg.email)) {
+        return null;
+      }
+      if (!timingSafeEqualStrings(password, envCfg.password)) {
+        return null;
+      }
+      let owner = this.getOwnerUser();
+      if (owner) {
+        let dirty = false;
+        if (!envCfg.email && owner.email.toLowerCase() !== normalizedEmail) {
+          return null;
+        }
+        if (owner.email !== normalizedEmail) {
+          owner.email = normalizedEmail;
+          dirty = true;
+        }
+        if (owner.isDemo || !owner.isOwner) {
+          owner.isDemo = false;
+          owner.isOwner = true;
+          dirty = true;
+        }
+        this.syncEnvCapitalConnector(owner);
+        if (dirty) this.save();
+        return owner;
+      }
+      owner = this.buildStarterOwnerUser(normalizedEmail, "Portafolio Principal", null);
+      this.data.users[owner.userId] = owner;
+      this.syncEnvCapitalConnector(owner);
+      this.save();
+      return owner;
+    }
+    const user = this.getUserByEmail(normalizedEmail);
+    if (!user || !user.passwordHash || !verifyPassword(password, user.passwordHash)) {
+      return null;
+    }
+    return user;
+  }
+  verifyUserPasswordSecret(user, password) {
+    const envCfg = this.getEnvLoginConfig();
+    if (envCfg.password && user.isOwner) {
+      return timingSafeEqualStrings(password, envCfg.password);
+    }
+    return Boolean(user.passwordHash && verifyPassword(password, user.passwordHash));
+  }
+  updateOwnerPassword(user, currentPassword, newPassword) {
+    if (this.isEnvLoginActive()) {
+      return {
+        ok: false,
+        error: "La contrase\xF1a est\xE1 controlada por la variable de entorno APP_LOGIN_PASSWORD del servidor. Actual\xEDzala en Vercel o Settings > Secrets."
+      };
+    }
+    if (!user.passwordHash || !verifyPassword(currentPassword, user.passwordHash)) {
+      return { ok: false, error: "La contrase\xF1a actual no coincide." };
+    }
+    user.passwordHash = hashPassword(newPassword);
+    this.save();
+    return { ok: true };
+  }
   getUserById(userId) {
     const user = this.data.users[userId];
     if (user) {
@@ -1284,7 +1496,6 @@ var VaultStore = class {
       devices: []
     };
     this.data.users[userId] = user;
-    this.syncEnvCapitalConnector(user);
     this.save();
     return user;
   }
@@ -2570,18 +2781,32 @@ function createApiApp(hooks = {}) {
       )
     });
   });
-  app.get("/api/market/assets", (_req, res) => {
+  app.get("/api/market/assets", requireAuth, (_req, res) => {
     maybeTickServerless();
     res.json({ assets: market.getAssets() });
   });
-  app.get("/api/market/signals", (req, res) => {
+  app.get("/api/market/signals", requireAuth, (req, res) => {
     maybeTickServerless();
     const tf = req.query.timeframe || "1H";
     const validTf = ["1m", "5m", "15m", "1H", "1D"];
     const timeframe = validTf.includes(tf) ? tf : "1H";
     res.json({ timeframe, signals: market.getSignals(timeframe) });
   });
-  app.get("/api/market/candles/:symbol", async (req, res) => {
+  app.get("/api/market/charts", requireAuth, (req, res) => {
+    maybeTickServerless();
+    const tf = req.query.timeframe || "1H";
+    const validTf = ["1m", "5m", "15m", "1H", "1D"];
+    const timeframe = validTf.includes(tf) ? tf : "1H";
+    const rawLimit = Number(req.query.limit) || 120;
+    const limit = Math.min(160, Math.max(24, rawLimit));
+    const assets = market.getAssets();
+    const charts = {};
+    for (const asset of assets) {
+      charts[asset.symbol] = market.getCandles(asset.symbol, timeframe, limit);
+    }
+    res.json({ timeframe, charts });
+  });
+  app.get("/api/market/candles/:symbol", requireAuth, async (req, res) => {
     const symbol = decodeURIComponent(req.params.symbol);
     const timeframe = req.query.timeframe || "1H";
     const validTf = ["1m", "5m", "15m", "1H", "1D"];
@@ -2595,39 +2820,33 @@ function createApiApp(hooks = {}) {
       return;
     }
     let loadedCapital = false;
-    const authHeader = req.headers.authorization;
-    if (authHeader?.startsWith("Bearer ")) {
-      const tokenPayload = verifySessionToken(authHeader.slice(7).trim());
-      if (tokenPayload) {
-        const user = store.getUserById(tokenPayload.userId);
-        const capEx = user?.exchanges.find((e) => e.provider === "Capital.com");
-        if (user && capEx) {
-          const creds = store.getDecryptedExchangeCredentials(user.userId, capEx.id);
-          if (creds?.identifier) {
-            try {
-              const capCandles = await fetchCapitalPrices(
-                {
-                  apiKey: creds.apiKey,
-                  identifier: creds.identifier,
-                  apiPassword: creds.apiSecret,
-                  mode: capEx.mode
-                },
-                symbol,
-                timeframe,
-                160
-              );
-              if (capCandles.length > 0) {
-                market.setExternalCandles(
-                  symbol,
-                  timeframe,
-                  capCandles,
-                  capEx.mode === "Live" ? "Capital.com Live" : "Capital.com Demo"
-                );
-                loadedCapital = true;
-              }
-            } catch {
-            }
+    const user = req.auth.user;
+    const capEx = user.exchanges.find((e) => e.provider === "Capital.com");
+    if (capEx) {
+      const creds = store.getDecryptedExchangeCredentials(user.userId, capEx.id);
+      if (creds?.identifier) {
+        try {
+          const capCandles = await fetchCapitalPrices(
+            {
+              apiKey: creds.apiKey,
+              identifier: creds.identifier,
+              apiPassword: creds.apiSecret,
+              mode: capEx.mode
+            },
+            symbol,
+            timeframe,
+            160
+          );
+          if (capCandles.length > 0) {
+            market.setExternalCandles(
+              symbol,
+              timeframe,
+              capCandles,
+              capEx.mode === "Live" ? "Capital.com Live" : "Capital.com Demo"
+            );
+            loadedCapital = true;
           }
+        } catch {
         }
       }
     }
@@ -2655,11 +2874,11 @@ function createApiApp(hooks = {}) {
     const snapshot = computeTechnicalSnapshot(candles);
     res.json({ asset: updatedAsset, timeframe, candles, snapshot });
   });
-  app.get("/api/news", (req, res) => {
+  app.get("/api/news", requireAuth, (req, res) => {
     const symbol = typeof req.query.symbol === "string" ? req.query.symbol : "ALL";
     res.json({ news: market.getNews(symbol) });
   });
-  app.post("/api/backtest", (req, res) => {
+  app.post("/api/backtest", requireAuth, (req, res) => {
     const body = req.body;
     const symbol = typeof body.symbol === "string" ? body.symbol : "NVDA";
     const timeframe = body.timeframe && ["1m", "5m", "15m", "1H", "1D"].includes(body.timeframe) ? body.timeframe : "1H";
@@ -2692,29 +2911,23 @@ function createApiApp(hooks = {}) {
     });
     res.json({ result });
   });
-  app.post("/api/auth/demo", (req, res) => {
-    const demo = store.ensureDemoUser();
-    const deviceId = typeof req.body?.deviceId === "string" && req.body.deviceId.trim() ? req.body.deviceId.trim().slice(0, 48) : `dev-${crypto4.randomUUID().slice(0, 8)}`;
-    const deviceName = typeof req.body?.deviceName === "string" && req.body.deviceName.trim() ? req.body.deviceName.trim().slice(0, 60) : "Navegador Web";
-    const platform = typeof req.body?.platform === "string" && req.body.platform.trim() ? req.body.platform.trim().slice(0, 40) : "Desktop";
-    store.upsertDevice(demo.userId, {
-      id: deviceId,
-      name: deviceName,
-      platform,
-      lastActiveAt: Date.now(),
-      online: true
-    });
-    const token = signSessionToken({ userId: demo.userId, deviceId });
+  app.get("/api/auth/status", (_req, res) => {
     res.json({
-      token,
-      deviceId,
-      serverless: Boolean(process.env.VERCEL),
-      workspace: store.toPublicWorkspace(demo)
+      requiresLogin: true,
+      needsSetup: store.isSetupRequired(),
+      envControlled: store.isEnvLoginActive(),
+      serverless: Boolean(process.env.VERCEL)
     });
   });
-  app.post("/api/auth/register", (req, res) => {
-    const { email, displayName, password, deviceName, platform } = req.body;
-    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+  app.post("/api/auth/setup", (req, res) => {
+    if (!store.isSetupRequired()) {
+      res.status(409).json({
+        error: "El acceso privado ya est\xE1 configurado. Inicia sesi\xF3n con tu usuario y clave."
+      });
+      return;
+    }
+    const { email, displayName, password, deviceId: reqDevId, deviceName, platform } = req.body;
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
       res.status(400).json({ error: "Ingresa un correo electr\xF3nico v\xE1lido." });
       return;
     }
@@ -2722,36 +2935,51 @@ function createApiApp(hooks = {}) {
       res.status(400).json({ error: "La contrase\xF1a debe tener al menos 8 caracteres." });
       return;
     }
-    if (store.getUserByEmail(email)) {
-      res.status(409).json({ error: "Ya existe una cuenta registrada con este correo." });
-      return;
-    }
-    const user = store.createUser(email, displayName || "", password);
-    const deviceId = `dev-${crypto4.randomUUID().slice(0, 8)}`;
-    store.upsertDevice(user.userId, {
+    const owner = store.claimOwnerAccount(email, password, displayName);
+    const deviceId = typeof reqDevId === "string" && reqDevId.trim() ? reqDevId.trim().slice(0, 48) : `dev-${crypto4.randomUUID().slice(0, 8)}`;
+    store.upsertDevice(owner.userId, {
       id: deviceId,
       name: deviceName?.slice(0, 60) || "Dispositivo Principal",
       platform: platform?.slice(0, 40) || "Web",
       lastActiveAt: Date.now(),
       online: true
     });
-    const token = signSessionToken({ userId: user.userId, deviceId });
+    const token = signSessionToken({ userId: owner.userId, deviceId });
     res.status(201).json({
       token,
       deviceId,
+      envControlled: store.isEnvLoginActive(),
       serverless: Boolean(process.env.VERCEL),
-      workspace: store.toPublicWorkspace(user)
+      workspace: store.toPublicWorkspace(owner)
+    });
+  });
+  app.post("/api/auth/demo", (_req, res) => {
+    res.status(403).json({
+      error: "El acceso demo autom\xE1tico est\xE1 deshabilitado. Inicia sesi\xF3n con tus credenciales."
+    });
+  });
+  app.post("/api/auth/register", (_req, res) => {
+    res.status(403).json({
+      error: "El registro p\xFAblico est\xE1 deshabilitado en este terminal privado."
     });
   });
   app.post("/api/auth/login", (req, res) => {
-    const { email, password, totpCode, deviceName, platform } = req.body;
+    if (store.isSetupRequired()) {
+      res.status(409).json({
+        error: "Primero configura tu usuario y clave inicial de acceso."
+      });
+      return;
+    }
+    const { email, password, totpCode, deviceId: reqDevId, deviceName, platform } = req.body;
     if (!email || !password) {
       res.status(400).json({ error: "Correo y contrase\xF1a requeridos." });
       return;
     }
-    const user = store.getUserByEmail(email);
-    if (!user || !user.passwordHash || !verifyPassword(password, user.passwordHash)) {
-      res.status(401).json({ error: "Credenciales inv\xE1lidas." });
+    const user = store.verifyLoginCredentials(email, password);
+    if (!user) {
+      res.status(401).json({
+        error: store.isEnvLoginActive() ? 'Usuario o clave incorrectos. Verifica que el correo (sin espacios ni ".cor") y la contrase\xF1a coincidan exactamente con APP_LOGIN_EMAIL y APP_LOGIN_PASSWORD en Vercel.' : "Usuario o clave incorrectos."
+      });
       return;
     }
     if (user.twoFactorEnabled && user.totpSecret) {
@@ -2764,7 +2992,7 @@ function createApiApp(hooks = {}) {
         return;
       }
     }
-    const deviceId = `dev-${crypto4.randomUUID().slice(0, 8)}`;
+    const deviceId = typeof reqDevId === "string" && reqDevId.trim() ? reqDevId.trim().slice(0, 48) : `dev-${crypto4.randomUUID().slice(0, 8)}`;
     store.upsertDevice(user.userId, {
       id: deviceId,
       name: deviceName?.slice(0, 60) || "Dispositivo Verificado",
@@ -2776,6 +3004,7 @@ function createApiApp(hooks = {}) {
     res.json({
       token,
       deviceId,
+      envControlled: store.isEnvLoginActive(),
       serverless: Boolean(process.env.VERCEL),
       workspace: store.toPublicWorkspace(user)
     });
@@ -3698,15 +3927,13 @@ function createApiApp(hooks = {}) {
       }
       found.lastUsedAt = Date.now();
     } else if (method === "password") {
-      if (!user.passwordHash || !verifyPassword(String(password || ""), user.passwordHash)) {
+      if (!store.verifyUserPasswordSecret(user, String(password || ""))) {
         res.status(401).json({ error: "Contrase\xF1a incorrecta." });
         return;
       }
     } else {
-      if (user.twoFactorEnabled || user.biometricEnabled || !user.isDemo) {
-        res.status(401).json({ error: "Se requiere autenticaci\xF3n 2FA, biometr\xEDa o contrase\xF1a." });
-        return;
-      }
+      res.status(401).json({ error: "Se requiere autenticaci\xF3n con contrase\xF1a, 2FA o biometr\xEDa." });
+      return;
     }
     user.vaultLocked = false;
     store.save();
@@ -3714,9 +3941,23 @@ function createApiApp(hooks = {}) {
     broadcastToUser(user.userId, "workspace:sync", workspace);
     res.json({ workspace });
   });
+  app.post("/api/security/password", requireAuth, requireUnlocked, (req, res) => {
+    const user = req.auth.user;
+    const { currentPassword, newPassword } = req.body;
+    if (!newPassword || newPassword.length < 8) {
+      res.status(400).json({ error: "La nueva contrase\xF1a debe tener al menos 8 caracteres." });
+      return;
+    }
+    const result = store.updateOwnerPassword(user, String(currentPassword || ""), newPassword);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error || "No se pudo actualizar la contrase\xF1a." });
+      return;
+    }
+    res.json({ ok: true, message: "Contrase\xF1a de acceso actualizada correctamente." });
+  });
   app.post("/api/ai/recommend", requireAuth, async (req, res) => {
     const user = req.auth.user;
-    const { symbol, timeframe } = req.body;
+    const { symbol, timeframe, marketScope } = req.body;
     const targetSymbol = symbol || "NVDA";
     const tf = timeframe && ["1m", "5m", "15m", "1H", "1D"].includes(timeframe) ? timeframe : "1H";
     const asset = market.getAsset(targetSymbol);
@@ -3734,9 +3975,14 @@ function createApiApp(hooks = {}) {
     const candles = market.getCandles(targetSymbol, tf, 90);
     const snap = computeTechnicalSnapshot(candles);
     const position = user.positions.find((p) => p.symbol === targetSymbol);
-    const prompt = `Eres un estratega cuantitativo institucional de bolsa y mercados financieros. Analiza los siguientes datos reales en tiempo real y responde EXCLUSIVAMENTE en espa\xF1ol con un plan claro para operar en un broker:
+    const allSignals = market.getSignals(tf);
+    const scopeText = typeof marketScope === "string" && marketScope.trim() ? marketScope.trim().slice(0, 80) : asset.exchange;
+    const scopeSignals = allSignals.filter((s) => scopeText === "Todas las bolsas" || s.exchange === asset.exchange || s.category === asset.category).slice(0, 6).map((s) => `${s.symbol} (${s.exchange}): $${s.price.toFixed(s.decimals)} [${s.action} ${s.confidence}%, var ${s.changePct.toFixed(2)}%]`).join(" | ");
+    const prompt = `Eres un estratega cuantitativo institucional de bolsa y mercados financieros. Analiza los siguientes datos reales en tiempo real de la bolsa elegida por el usuario y responde EXCLUSIVAMENTE en espa\xF1ol con un plan claro para operar en un broker:
 
-Activo: ${asset.symbol} (${asset.name}) | Mercado: ${asset.exchange}
+Bolsa / Mercado elegido: ${scopeText}
+Resumen de instrumentos en esa bolsa: ${scopeSignals || asset.symbol}
+Activo principal analizado: ${asset.symbol} (${asset.name}) | Bolsa: ${asset.exchange} | Categor\xEDa: ${asset.category}
 Precio actual: ${asset.price} ${asset.currency} | Variaci\xF3n 24h: ${asset.changePct}%
 Temporalidad analizada: ${tf}
 Indicadores t\xE9cnicos calculados:
@@ -3752,7 +3998,7 @@ Perfil de riesgo del inversor: ${user.riskProfile}
 Efectivo disponible: $${user.cashBalance.toFixed(2)} USD
 Posici\xF3n abierta actual en ${asset.symbol}: ${position ? `${position.quantity} unidades a promedio $${position.avgEntryPrice}` : "Ninguna"}
 
-Genera una recomendaci\xF3n accionable indicando acci\xF3n (COMPRAR, VENDER o ESPERAR), nivel de confianza (0-100), precio de entrada, stop-loss, take-profit, ratio riesgo/beneficio, porcentaje sugerido de capital y 3 a 4 pasos concretos de c\xF3mo ejecutar la orden en un broker (tipo de orden, colocaci\xF3n de stop-loss y gesti\xF3n de riesgo).`;
+Genera una recomendaci\xF3n accionable analizando el contexto de la bolsa ${scopeText} y de ${asset.symbol}, indicando acci\xF3n (COMPRAR, VENDER o ESPERAR), nivel de confianza (0-100), precio de entrada, stop-loss, take-profit, ratio riesgo/beneficio, porcentaje sugerido de capital y 3 a 4 pasos concretos de c\xF3mo ejecutar la orden en un broker (tipo de orden, colocaci\xF3n de stop-loss y gesti\xF3n de riesgo).`;
     try {
       const response = await ai.models.generateContent({
         model: "gemini-4-hydrogen",

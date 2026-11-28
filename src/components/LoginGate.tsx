@@ -103,17 +103,32 @@ export const LoginGate: React.FC<LoginGateProps> = ({
             >
               Usuario (correo electrónico)
             </label>
-            <input
-              id="login-email"
-              type="email"
-              autoComplete="username"
-              required
-              autoFocus
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="usuario@correo.com"
-              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2.5 text-[13px] text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500 [&:-webkit-autofill]:shadow-[inset_0_0_0_1000px_#0f172a] [&:-webkit-autofill]:[-webkit-text-fill-color:#ffffff]"
-            />
+            <div className="relative">
+              <input
+                id="login-email"
+                type="email"
+                autoComplete="email"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                required
+                autoFocus
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="usuario@correo.com"
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 pl-3 pr-9 py-2.5 text-xs sm:text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500 [&:-webkit-autofill]:shadow-[inset_0_0_0_1000px_#0f172a] [&:-webkit-autofill]:[-webkit-text-fill-color:#ffffff]"
+              />
+              {email && (
+                <button
+                  type="button"
+                  aria-label="Limpiar correo"
+                  onClick={() => setEmail('')}
+                  className="absolute inset-y-0 right-0 px-2.5 flex items-center text-slate-400 hover:text-slate-200 text-xs"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
           </div>
 
           <div>

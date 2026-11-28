@@ -437,7 +437,11 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
 
     const user = store.verifyLoginCredentials(email, password);
     if (!user) {
-      res.status(401).json({ error: 'Usuario o clave incorrectos.' });
+      res.status(401).json({
+        error: store.isEnvLoginActive()
+          ? 'Usuario o clave incorrectos. Verifica que el correo (sin espacios ni ".cor") y la contraseña coincidan exactamente con APP_LOGIN_EMAIL y APP_LOGIN_PASSWORD en Vercel.'
+          : 'Usuario o clave incorrectos.',
+      });
       return;
     }
 

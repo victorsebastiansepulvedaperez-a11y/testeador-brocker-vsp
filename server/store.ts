@@ -338,8 +338,21 @@ export class VaultStore {
   }
 
   public getEnvLoginConfig(): { email: string | null; password: string | null } {
-    const email = process.env.APP_LOGIN_EMAIL?.trim().toLowerCase() || null;
-    const password = process.env.APP_LOGIN_PASSWORD?.trim() || null;
+    const stripWrappingQuotes = (val?: string): string | null => {
+      const trimmed = val?.trim();
+      if (!trimmed) return null;
+      if (
+        trimmed.length >= 2 &&
+        ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+          (trimmed.startsWith("'") && trimmed.endsWith("'")))
+      ) {
+        const inner = trimmed.slice(1, -1).trim();
+        return inner || null;
+      }
+      return trimmed;
+    };
+    const email = stripWrappingQuotes(process.env.APP_LOGIN_EMAIL)?.toLowerCase() || null;
+    const password = stripWrappingQuotes(process.env.APP_LOGIN_PASSWORD);
     return { email, password };
   }
 
