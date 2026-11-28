@@ -370,6 +370,29 @@ export class VaultStore {
     return owner;
   }
 
+  public ensureEnvOwnerUser(emailHint?: string): StoredUser | undefined {
+    const envCfg = this.getEnvLoginConfig();
+    if (!envCfg.password) {
+      return undefined;
+    }
+
+    const existing = this.getOwnerUser();
+    if (existing) {
+      return existing;
+    }
+
+    const email = (envCfg.email || emailHint || '').trim().toLowerCase();
+    if (!email) {
+      return undefined;
+    }
+
+    const owner = this.buildStarterOwnerUser(email, 'Portafolio Principal', null);
+    this.data.users[owner.userId] = owner;
+    this.syncEnvCapitalConnector(owner);
+    this.save();
+    return owner;
+  }
+
   public isSetupRequired(): boolean {
     if (this.isEnvLoginActive()) {
       return false;

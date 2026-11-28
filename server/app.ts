@@ -162,7 +162,10 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       res.status(401).json({ error: 'Token de sesión inválido o expirado.' });
       return;
     }
-    const user = store.getUserById(payload.userId);
+    let user = store.getUserById(payload.userId);
+    if (!user && payload.userId === 'owner-vault' && store.isEnvLoginActive()) {
+      user = store.ensureEnvOwnerUser(payload.email);
+    }
     if (!user) {
       res.status(401).json({ error: 'Usuario no encontrado.' });
       return;
@@ -391,7 +394,7 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       online: true,
     });
 
-    const token = signSessionToken({ userId: owner.userId, deviceId });
+    const token = signSessionToken({ userId: owner.userId, deviceId, email: owner.email });
     res.status(201).json({
       token,
       deviceId,
@@ -468,7 +471,7 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       online: true,
     });
 
-    const token = signSessionToken({ userId: user.userId, deviceId });
+    const token = signSessionToken({ userId: user.userId, deviceId, email: user.email });
     res.json({
       token,
       deviceId,

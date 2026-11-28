@@ -10,9 +10,29 @@ function resolveWritableDataDir(): string {
   return path.resolve(process.cwd(), '.data');
 }
 
+function deriveDeterministicServerlessSecret(purpose: string): string | null {
+  const materials = [
+    process.env.APP_LOGIN_PASSWORD?.trim(),
+    process.env.APP_LOGIN_EMAIL?.trim(),
+    process.env.CAPITAL_API_PASSWORD?.trim(),
+    process.env.CAPITAL_API_KEY?.trim(),
+    process.env.GEMINI_API_KEY?.trim(),
+    process.env.VERCEL_PROJECT_ID?.trim(),
+  ].filter((v): v is string => Boolean(v));
+  if (materials.length === 0) return null;
+  return crypto
+    .createHmac('sha256', materials.join('|'))
+    .update(`vertice-bursatil:${purpose}:v1`)
+    .digest('hex');
+}
+
 function loadOrCreateMasterSecret(envVarName: string, filename: string): string {
   const fromEnv = process.env[envVarName]?.trim();
   if (fromEnv) return fromEnv;
+  if (process.env.VERCEL) {
+    const derived = deriveDeterministicServerlessSecret(envVarName);
+    if (derived) return derived;
+  }
   try {
     const dir = resolveWritableDataDir();
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -25,7 +45,7 @@ function loadOrCreateMasterSecret(envVarName: string, filename: string): string 
     fs.writeFileSync(filePath, generated, { encoding: 'utf8', mode: 0o600 });
     return generated;
   } catch {
-    return crypto.randomBytes(32).toString('hex');
+    return deriveDeterministicServerlessSecret(envVarName) || crypto.randomBytes(32).toString('hex');
   }
 }
 
@@ -169,6 +189,7 @@ export function buildTotpUri(secret: string, accountLabel: string, issuer = 'Ver
 export interface SessionPayload {
   userId: string;
   deviceId: string;
+  email?: string;
   exp: number;
 }
 

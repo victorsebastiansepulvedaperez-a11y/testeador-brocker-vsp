@@ -90,10 +90,11 @@ test('TOTP RFC 6238 generation and verification succeed within step window', () 
   assert.equal(verifyTotpCode(secret, '000000', now + 300_000), false);
 });
 
-test('signSessionToken and verifySessionToken reject tampered tokens', () => {
-  const token = signSessionToken({ userId: 'usr-1', deviceId: 'dev-1' });
+test('signSessionToken and verifySessionToken preserve email and reject tampered tokens', () => {
+  const token = signSessionToken({ userId: 'usr-1', deviceId: 'dev-1', email: 'operador@ejemplo.com' });
   const payload = verifySessionToken(token);
   assert.equal(payload?.userId, 'usr-1');
+  assert.equal(payload?.email, 'operador@ejemplo.com');
   assert.equal(verifySessionToken(`${token}tamper`), null);
 });
 
@@ -142,4 +143,29 @@ test('VaultStore env login override bypasses setup and restricts env Capital con
     assert.equal(fetchedNonOwner?.exchanges.some((ex) => ex.id === 'EX-ENV-CAPITAL'), false);
   });
 });
+
+test('VaultStore.ensureEnvOwnerUser hydrates owner-vault on cold serverless instance only when APP_LOGIN_PASSWORD is set', () => {
+  withIsolatedStoreEnv(() => {
+    const unconfiguredStore = new VaultStore();
+    assert.equal(unconfiguredStore.ensureEnvOwnerUser('operador@ejemplo.com'), undefined);
+
+    process.env.APP_LOGIN_EMAIL = 'Operador@Ejemplo.com';
+    process.env.APP_LOGIN_PASSWORD = 'EnvSecretPassword!99';
+    process.env.CAPITAL_API_KEY = 'cap_test_key_123456';
+    process.env.CAPITAL_IDENTIFIER = 'cap-user@ejemplo.com';
+    process.env.CAPITAL_API_PASSWORD = 'cap_secret_password';
+
+    const coldStore = new VaultStore();
+    assert.equal(coldStore.getUserById('owner-vault'), undefined);
+
+    const hydrated = coldStore.ensureEnvOwnerUser('operador@ejemplo.com');
+    assert.ok(hydrated);
+    assert.equal(hydrated.userId, 'owner-vault');
+    assert.equal(hydrated.email, 'operador@ejemplo.com');
+    assert.equal(hydrated.isOwner, true);
+    assert.equal(hydrated.exchanges.some((ex) => ex.id === 'EX-ENV-CAPITAL'), true);
+    assert.equal(coldStore.getUserById('owner-vault')?.userId, 'owner-vault');
+  });
+});
+
 
