@@ -999,6 +999,52 @@ var VaultStore = class {
     } catch {
     }
   }
+  syncEnvCapitalConnector(user) {
+    const apiKey = process.env.CAPITAL_API_KEY?.trim();
+    const identifier = process.env.CAPITAL_IDENTIFIER?.trim();
+    const apiPassword = process.env.CAPITAL_API_PASSWORD?.trim();
+    if (!apiKey || !identifier || !apiPassword) {
+      const before = user.exchanges.length;
+      user.exchanges = user.exchanges.filter((ex) => ex.id !== "EX-ENV-CAPITAL");
+      if (user.exchanges.length !== before) {
+        this.save();
+      }
+      return;
+    }
+    if (user.envCapitalDismissed) {
+      return;
+    }
+    const rawMode = process.env.CAPITAL_MODE?.trim().toLowerCase() || "";
+    const mode = rawMode === "live" || rawMode === "real" ? "Live" : "Paper";
+    const label = mode === "Live" ? "Capital.com Real (Env)" : "Capital.com Demo (Env)";
+    const maskedKey = maskApiKey(apiKey);
+    const existingIdx = user.exchanges.findIndex((ex) => ex.id === "EX-ENV-CAPITAL");
+    const connector = {
+      id: "EX-ENV-CAPITAL",
+      provider: "Capital.com",
+      label,
+      mode,
+      maskedKey,
+      encryptedApiKey: encryptSecret(apiKey),
+      encryptedApiSecret: encryptSecret(apiPassword),
+      encryptedIdentifier: encryptSecret(identifier),
+      status: "Verificado",
+      lastSyncAt: Date.now(),
+      autoSync: true
+    };
+    if (existingIdx >= 0) {
+      const prev = user.exchanges[existingIdx];
+      const prevSecret = decryptSecret(prev.encryptedApiSecret);
+      const prevId = prev.encryptedIdentifier ? decryptSecret(prev.encryptedIdentifier) : null;
+      if (prev.maskedKey !== maskedKey || prev.mode !== mode || prevSecret !== apiPassword || prevId !== identifier) {
+        user.exchanges[existingIdx] = connector;
+        this.save();
+      }
+      return;
+    }
+    user.exchanges.unshift(connector);
+    this.save();
+  }
   ensureDemoUser() {
     const existing = this.data.users["demo-vault"];
     if (existing) {
@@ -1009,6 +1055,7 @@ var VaultStore = class {
         existing.exchanges = existing.exchanges.filter((ex) => ex.id !== "EX-1");
         this.save();
       }
+      this.syncEnvCapitalConnector(existing);
       return existing;
     }
     const now = Date.now();
@@ -1168,15 +1215,24 @@ var VaultStore = class {
       devices: []
     };
     this.data.users[demo.userId] = demo;
+    this.syncEnvCapitalConnector(demo);
     this.save();
     return demo;
   }
   getUserById(userId) {
-    return this.data.users[userId];
+    const user = this.data.users[userId];
+    if (user) {
+      this.syncEnvCapitalConnector(user);
+    }
+    return user;
   }
   getUserByEmail(email) {
     const normalized = email.trim().toLowerCase();
-    return Object.values(this.data.users).find((u) => u.email.toLowerCase() === normalized);
+    const user = Object.values(this.data.users).find((u) => u.email.toLowerCase() === normalized);
+    if (user) {
+      this.syncEnvCapitalConnector(user);
+    }
+    return user;
   }
   createUser(email, displayName, password) {
     const userId = `usr-${crypto2.randomUUID().slice(0, 8)}`;
@@ -1228,6 +1284,7 @@ var VaultStore = class {
       devices: []
     };
     this.data.users[userId] = user;
+    this.syncEnvCapitalConnector(user);
     this.save();
     return user;
   }
@@ -2504,7 +2561,14 @@ function createApiApp(hooks = {}) {
     next();
   }
   app.get("/api/health", (_req, res) => {
-    res.json({ status: "ok", time: Date.now(), serverless: Boolean(process.env.VERCEL) });
+    res.json({
+      status: "ok",
+      time: Date.now(),
+      serverless: Boolean(process.env.VERCEL),
+      capitalEnvConfigured: Boolean(
+        process.env.CAPITAL_API_KEY?.trim() && process.env.CAPITAL_IDENTIFIER?.trim() && process.env.CAPITAL_API_PASSWORD?.trim()
+      )
+    });
   });
   app.get("/api/market/assets", (_req, res) => {
     maybeTickServerless();
@@ -3513,6 +3577,9 @@ function createApiApp(hooks = {}) {
   );
   app.delete("/api/exchanges/:id", requireAuth, requireUnlocked, (req, res) => {
     const user = req.auth.user;
+    if (req.params.id === "EX-ENV-CAPITAL") {
+      user.envCapitalDismissed = true;
+    }
     user.exchanges = user.exchanges.filter((e) => e.id !== req.params.id);
     store.save();
     const workspace = store.toPublicWorkspace(user);
