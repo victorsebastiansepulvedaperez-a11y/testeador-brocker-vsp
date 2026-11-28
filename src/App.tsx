@@ -937,6 +937,8 @@ export default function App() {
     return (
       <LoginGate
         needsSetup={needsSetup}
+        envControlled={envControlled}
+        isServerless={isServerless}
         onLogin={handleLoginAccount}
         onSetup={handleSetupAccount}
       />

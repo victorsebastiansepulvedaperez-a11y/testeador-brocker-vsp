@@ -3,12 +3,16 @@ import { Eye, EyeOff, KeyRound, Lock, ShieldCheck } from 'lucide-react';
 
 interface LoginGateProps {
   needsSetup: boolean;
+  envControlled?: boolean;
+  isServerless?: boolean;
   onLogin: (email: string, password: string, totpCode?: string) => Promise<{ requires2FA?: boolean }>;
   onSetup: (email: string, password: string) => Promise<void>;
 }
 
 export const LoginGate: React.FC<LoginGateProps> = ({
   needsSetup,
+  envControlled = false,
+  isServerless = false,
   onLogin,
   onSetup,
 }) => {
@@ -108,7 +112,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="usuario@correo.com"
-              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
+              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2.5 text-[13px] text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500 [&:-webkit-autofill]:shadow-[inset_0_0_0_1000px_#0f172a] [&:-webkit-autofill]:[-webkit-text-fill-color:#ffffff]"
             />
           </div>
 
@@ -128,7 +132,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
-                className="w-full rounded-lg border border-slate-700 bg-slate-900 pl-3.5 pr-10 py-2.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 pl-3 pr-10 py-2.5 text-[13px] text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500 [&:-webkit-autofill]:shadow-[inset_0_0_0_1000px_#0f172a] [&:-webkit-autofill]:[-webkit-text-fill-color:#ffffff]"
               />
               <button
                 type="button"
@@ -157,7 +161,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
                 placeholder="••••••••"
-                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2.5 text-[13px] text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500 [&:-webkit-autofill]:shadow-[inset_0_0_0_1000px_#0f172a] [&:-webkit-autofill]:[-webkit-text-fill-color:#ffffff]"
               />
             </div>
           )}
@@ -191,9 +195,15 @@ export const LoginGate: React.FC<LoginGateProps> = ({
           )}
 
           {error && (
-            <p role="alert" className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg px-3 py-2">
-              {error}
-            </p>
+            <div role="alert" className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-lg px-3 py-2 space-y-1">
+              <p className="font-medium text-rose-400">{error}</p>
+              {isServerless && !envControlled && !needsSetup && (
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  Las variables <span className="font-mono text-white">APP_LOGIN_EMAIL</span> y{' '}
+                  <span className="font-mono text-white">APP_LOGIN_PASSWORD</span> aún no están activas en Vercel (se está usando una clave temporal en memoria). Agrégalas en Vercel → Settings → Environment Variables (Production) y vuelve a desplegar (Redeploy).
+                </p>
+              )}
+            </div>
           )}
 
           <button
