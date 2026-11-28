@@ -1,5 +1,4 @@
-import type { IncomingMessage, ServerResponse } from 'node:http';
-
-declare function handler(req: IncomingMessage, res: ServerResponse): unknown;
+declare function handler(req: unknown, res: unknown): unknown;
 
 export default handler;
+
