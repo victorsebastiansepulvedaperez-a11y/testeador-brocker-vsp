@@ -181,7 +181,16 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
 
   // Health
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', time: Date.now(), serverless: Boolean(process.env.VERCEL) });
+    res.json({
+      status: 'ok',
+      time: Date.now(),
+      serverless: Boolean(process.env.VERCEL),
+      capitalEnvConfigured: Boolean(
+        process.env.CAPITAL_API_KEY?.trim() &&
+          process.env.CAPITAL_IDENTIFIER?.trim() &&
+          process.env.CAPITAL_API_PASSWORD?.trim(),
+      ),
+    });
   });
 
   // Public Market Routes

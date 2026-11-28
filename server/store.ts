@@ -108,8 +108,9 @@ export class VaultStore {
       return;
     }
 
+    const rawMode = process.env.CAPITAL_MODE?.trim().toLowerCase() || '';
     const mode: 'Live' | 'Paper' =
-      process.env.CAPITAL_MODE?.trim().toLowerCase() === 'live' ? 'Live' : 'Paper';
+      rawMode === 'live' || rawMode === 'real' ? 'Live' : 'Paper';
     const label = mode === 'Live' ? 'Capital.com Real (Env)' : 'Capital.com Demo (Env)';
     const maskedKey = maskApiKey(apiKey);
     const existingIdx = user.exchanges.findIndex((ex) => ex.id === 'EX-ENV-CAPITAL');
@@ -130,7 +131,14 @@ export class VaultStore {
 
     if (existingIdx >= 0) {
       const prev = user.exchanges[existingIdx];
-      if (prev.maskedKey !== maskedKey || prev.mode !== mode) {
+      const prevSecret = decryptSecret(prev.encryptedApiSecret);
+      const prevId = prev.encryptedIdentifier ? decryptSecret(prev.encryptedIdentifier) : null;
+      if (
+        prev.maskedKey !== maskedKey ||
+        prev.mode !== mode ||
+        prevSecret !== apiPassword ||
+        prevId !== identifier
+      ) {
         user.exchanges[existingIdx] = connector;
         this.save();
       }
