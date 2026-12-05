@@ -52,6 +52,7 @@ export interface StoredUser {
   riskProfile: UserSecurityProfile['riskProfile'];
   theme: 'dark' | 'light';
   autoSignalsEnabled?: boolean;
+  aiAnalysisEnabled?: boolean;
   favoriteSymbols?: string[];
   refreshIntervalSec?: 2 | 5;
   tradingRules?: TradingRulesConfig;
@@ -78,6 +79,7 @@ const STORE_PATH = path.join(DATA_DIR, 'vault-store.json');
 
 export class VaultStore {
   private data: StoreFile = { users: {} };
+  private lastDiskMtimeMs = 0;
 
   constructor() {
     this.load();
@@ -90,6 +92,10 @@ export class VaultStore {
     );
     if (filteredExchanges.length !== (user.exchanges || []).length) {
       user.exchanges = filteredExchanges;
+      dirty = true;
+    }
+    if (typeof user.aiAnalysisEnabled !== 'boolean') {
+      user.aiAnalysisEnabled = true;
       dirty = true;
     }
     if (!Array.isArray(user.favoriteSymbols)) {
@@ -115,13 +121,27 @@ export class VaultStore {
     return dirty;
   }
 
+  private syncFromDiskIfNewer() {
+    try {
+      if (!fs.existsSync(STORE_PATH)) return;
+      const stat = fs.statSync(STORE_PATH);
+      if (stat.mtimeMs > this.lastDiskMtimeMs) {
+        this.load();
+      }
+    } catch {
+      // Ignore stat errors
+    }
+  }
+
   private load() {
     try {
       if (fs.existsSync(STORE_PATH)) {
+        const stat = fs.statSync(STORE_PATH);
         const raw = fs.readFileSync(STORE_PATH, 'utf8');
         const parsed = JSON.parse(raw) as StoreFile;
         if (parsed && typeof parsed.users === 'object') {
           this.data = parsed;
+          this.lastDiskMtimeMs = stat.mtimeMs;
           let dirty = false;
           for (const user of Object.values(this.data.users)) {
             if (this.normalizeUserIntegrity(user)) {
@@ -146,6 +166,11 @@ export class VaultStore {
       const tmp = `${STORE_PATH}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8');
       fs.renameSync(tmp, STORE_PATH);
+      try {
+        this.lastDiskMtimeMs = fs.statSync(STORE_PATH).mtimeMs;
+      } catch {
+        this.lastDiskMtimeMs = Date.now();
+      }
     } catch {
       // Ignore write failures in read-only edge scenarios
     }
@@ -236,6 +261,7 @@ export class VaultStore {
       riskProfile: 'Moderado',
       theme: 'dark',
       autoSignalsEnabled: true,
+      aiAnalysisEnabled: true,
       favoriteSymbols: [...DEFAULT_FAVORITE_SYMBOLS],
       refreshIntervalSec: 2,
       tradingRules: { ...DEFAULT_TRADING_RULES },
@@ -361,6 +387,7 @@ export class VaultStore {
   }
 
   public getOwnerUser(): StoredUser | undefined {
+    this.syncFromDiskIfNewer();
     const owner =
       this.data.users['owner-vault'] ||
       Object.values(this.data.users).find((u) => u.isOwner === true);
@@ -426,6 +453,7 @@ export class VaultStore {
       riskProfile: 'Moderado',
       theme: 'dark',
       autoSignalsEnabled: true,
+      aiAnalysisEnabled: true,
       favoriteSymbols: [...DEFAULT_FAVORITE_SYMBOLS],
       refreshIntervalSec: 2,
       tradingRules: { ...DEFAULT_TRADING_RULES },
@@ -603,6 +631,7 @@ export class VaultStore {
   }
 
   public getUserById(userId: string): StoredUser | undefined {
+    this.syncFromDiskIfNewer();
     const user = this.data.users[userId];
     if (user) {
       if (this.normalizeUserIntegrity(user)) {
@@ -614,6 +643,7 @@ export class VaultStore {
   }
 
   public getUserByEmail(email: string): StoredUser | undefined {
+    this.syncFromDiskIfNewer();
     const normalized = email.trim().toLowerCase();
     const user = Object.values(this.data.users).find((u) => u.email.toLowerCase() === normalized);
     if (user) {
@@ -643,6 +673,7 @@ export class VaultStore {
       riskProfile: 'Moderado',
       theme: 'dark',
       autoSignalsEnabled: true,
+      aiAnalysisEnabled: true,
       favoriteSymbols: [...DEFAULT_FAVORITE_SYMBOLS],
       refreshIntervalSec: 2,
       tradingRules: { ...DEFAULT_TRADING_RULES },
@@ -786,6 +817,7 @@ export class VaultStore {
         riskProfile: user.riskProfile,
         theme: user.theme,
         autoSignalsEnabled: user.autoSignalsEnabled ?? true,
+        aiAnalysisEnabled: user.aiAnalysisEnabled ?? true,
         favoriteSymbols: Array.isArray(user.favoriteSymbols)
           ? user.favoriteSymbols
           : [...DEFAULT_FAVORITE_SYMBOLS],

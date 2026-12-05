@@ -222,13 +222,17 @@ async function startServer() {
     if (storeDirty) store.save();
   }, 2000);
 
-  // Periodic live Capital.com price sync (every 5s)
+  // Periodic live Capital.com + non-Binance fallback price sync (every 2s / 6s throttled)
   setInterval(() => {
+    let triggeredCapital = false;
     for (const user of store.getAllUsers()) {
-      const cap = user.exchanges.find((e) => e.provider === 'Capital.com' && e.status === 'Verificado');
+      const cap =
+        user.exchanges.find((e) => e.provider === 'Capital.com' && e.status === 'Verificado') ||
+        user.exchanges.find((e) => e.provider === 'Capital.com');
       if (cap) {
         const creds = store.getDecryptedExchangeCredentials(user.userId, cap.id);
         if (creds?.identifier) {
+          triggeredCapital = true;
           void syncCapitalQuotesSafe({
             apiKey: creds.apiKey,
             identifier: creds.identifier,
@@ -239,7 +243,15 @@ async function startServer() {
         }
       }
     }
-  }, 5000);
+    if (!triggeredCapital) {
+      void market.syncLivePublicFallbackQuotes().then((updated) => {
+        if (updated) {
+          broadcastMarketTicks(market.getAssets());
+          broadcastMarketSignals(market.getSignals('1H'));
+        }
+      });
+    }
+  }, 2000);
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Vértice Bursátil running on http://0.0.0.0:${PORT}`);

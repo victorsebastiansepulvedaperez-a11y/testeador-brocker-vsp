@@ -10,7 +10,9 @@ import {
   parseCapitalMarketsQuotes,
   parseCapitalPositions,
   parseCapitalPrices,
+  parseCapitalSingleMarketQuote,
 } from './capital';
+import { evaluateTradingSchedule, sanitizeTradingRules } from '../src/lib/riskEngine';
 
 test('getCapitalBaseUrl routes Paper to demo-api-capital and Live to api-capital', () => {
   assert.equal(getCapitalBaseUrl('Paper'), 'https://demo-api-capital.backend-capital.com');
@@ -191,3 +193,32 @@ test('VaultStore auto-provisions Capital.com connector from env vars and masks p
     new VaultStore().ensureDemoUser();
   }
 });
+
+test('parseCapitalSingleMarketQuote parses /api/v1/markets/{epic} snapshot response for BTCUSD', () => {
+  const quote = parseCapitalSingleMarketQuote('BTCUSD', {
+    instrument: { epic: 'BTCUSD', name: 'Bitcoin/USD' },
+    snapshot: {
+      bid: 88100.5,
+      offer: 88150.5,
+      high: 89200,
+      low: 87100,
+      percentageChange: 1.28,
+      marketStatus: 'TRADEABLE',
+    },
+  });
+  assert.ok(quote);
+  assert.equal(quote?.symbol, 'BTC-USD');
+  assert.equal(quote?.bid, 88100.5);
+  assert.equal(quote?.offer, 88150.5);
+  assert.equal(quote?.mid, 88125.5);
+  assert.equal(quote?.changePct, 1.28);
+});
+
+test('evaluateTradingSchedule allows trades at any hour when scheduleEnabled is false', () => {
+  const disabled = sanitizeTradingRules({ scheduleEnabled: false });
+  const nightTimestamp = Date.UTC(2026, 11, 5, 2, 30, 0);
+  const res = evaluateTradingSchedule(disabled, nightTimestamp);
+  assert.equal(res.canOpenNewTrades, true);
+  assert.equal(res.scheduleEnabled, false);
+});
+

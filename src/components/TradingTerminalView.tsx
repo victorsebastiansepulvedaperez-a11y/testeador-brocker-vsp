@@ -9,8 +9,11 @@ import {
   Briefcase,
   CheckCircle2,
   Clock,
+  Cpu,
+  ExternalLink,
   Eye,
   EyeOff,
+  Globe,
   LineChart,
   Radar,
   RefreshCw,
@@ -31,6 +34,7 @@ import type {
   AssetSignal,
   Candle,
   CapitalLiveSnapshot,
+  CardAIVerdict,
   ExchangeConnection,
   OrderSide,
   OrderType,
@@ -39,6 +43,7 @@ import type {
   Timeframe,
   TradingRulesConfig,
 } from '../lib/types';
+import { computeTechnicalSnapshot } from '../lib/indicators';
 import { evaluateTradingSchedule } from '../lib/riskEngine';
 import { ZoomableAssetChart } from './ZoomableAssetChart';
 import { formatCurrency, formatPct, formatPrice, formatTimeOnly } from '../utils/format';
@@ -78,18 +83,26 @@ interface TradingTerminalViewProps {
   exchanges: ExchangeConnection[];
   riskProfile: 'Conservador' | 'Moderado' | 'Agresivo';
   autoSignalsEnabled: boolean;
+  aiAnalysisEnabled: boolean;
   favoriteSymbols: string[];
   refreshIntervalSec: 2 | 5;
   tradingRules: TradingRulesConfig;
   guardStatuses: Record<string, GuardStatusView>;
   closeAllBusy: boolean;
   soundAlerts: boolean;
+  cardAiVerdicts: Record<string, CardAIVerdict>;
+  aiScanBusy: boolean;
   onToggleAutoSignals: (enabled: boolean) => Promise<void>;
+  onToggleAiAnalysis: (enabled: boolean) => Promise<void>;
   onToggleSoundAlerts: () => void;
   onToggleFavorite: (symbol: string) => Promise<void>;
   onChangeRefreshInterval: (sec: 2 | 5) => Promise<void>;
   onUpdateTradingRules: (partial: Partial<TradingRulesConfig>) => Promise<void>;
   onCloseAllPositions: () => Promise<{ message: string }>;
+  onScanFavoritesWithAI: (
+    symbols: string[],
+    timeframe: Timeframe,
+  ) => Promise<Record<string, CardAIVerdict>>;
   pushPermission?: 'default' | 'granted' | 'denied' | 'unsupported';
   swState?: 'checking' | 'ready' | 'unsupported' | 'error';
   pushBusy?: boolean;
@@ -138,18 +151,23 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
   exchanges,
   riskProfile,
   autoSignalsEnabled,
+  aiAnalysisEnabled,
   favoriteSymbols,
   refreshIntervalSec,
   tradingRules,
   guardStatuses,
   closeAllBusy,
   soundAlerts,
+  cardAiVerdicts,
+  aiScanBusy,
   onToggleAutoSignals,
+  onToggleAiAnalysis,
   onToggleSoundAlerts,
   onToggleFavorite,
   onChangeRefreshInterval,
   onUpdateTradingRules,
   onCloseAllPositions,
+  onScanFavoritesWithAI,
   pushPermission,
   swState,
   pushBusy,
@@ -191,6 +209,8 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const [aiRec, setAiRec] = useState<AIRecommendation | null>(null);
+  const [aiToggleBusy, setAiToggleBusy] = useState(false);
+  const [aiScanError, setAiScanError] = useState<string | null>(null);
   const [showAllRadar, setShowAllRadar] = useState(false);
   const [autoToggleBusy, setAutoToggleBusy] = useState(false);
   const [quickAmountUsd, setQuickAmountUsd] = useState<number>(250);
@@ -364,6 +384,13 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
     () => (zoomModalSymbol ? assets.find((a) => a.symbol === zoomModalSymbol) ?? null : null),
     [assets, zoomModalSymbol],
   );
+
+  const aiAssetTechnicalSnapshot = useMemo(() => {
+    const sym = aiAsset?.symbol || selectedSymbol;
+    const series =
+      chartsBySymbol[sym] && chartsBySymbol[sym].length > 0 ? chartsBySymbol[sym] : candles;
+    return computeTechnicalSnapshot(series);
+  }, [aiAsset?.symbol, selectedSymbol, chartsBySymbol, candles]);
 
   useEffect(() => {
     if (aiFilteredAssets.length > 0 && !aiFilteredAssets.some((a) => a.symbol === aiTargetSymbol)) {
@@ -655,8 +682,36 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
     setRulesBusy(true);
     try {
       await onUpdateTradingRules(patch);
+      if (patch.scheduleEnabled === false) {
+        setQuickFeedback((prev) => (prev?.type === 'err' ? null : prev));
+        setOrderMessage((prev) => (prev?.type === 'err' ? null : prev));
+      }
     } finally {
       setRulesBusy(false);
+    }
+  };
+
+  const handleSetAnalysisMode = async (enabled: boolean) => {
+    if (enabled === aiAnalysisEnabled || aiToggleBusy) return;
+    setAiToggleBusy(true);
+    setAiScanError(null);
+    try {
+      await onToggleAiAnalysis(enabled);
+    } finally {
+      setAiToggleBusy(false);
+    }
+  };
+
+  const handleScanWatchlistWithAI = async () => {
+    setAiScanError(null);
+    const list = filteredWatchlistAssets.slice(0, 6).map((a) => a.symbol);
+    if (list.length === 0) return;
+    try {
+      await onScanFavoritesWithAI(list, timeframe);
+    } catch (err: unknown) {
+      setAiScanError(
+        err instanceof Error ? err.message : 'No se pudo consultar IA y noticias mundiales.',
+      );
     }
   };
 
@@ -1405,7 +1460,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                 Actualización cada {refreshIntervalSec}s
               </span>
             </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
+              <p className="text-xs text-slate-500 dark:text-slate-400">
               Marca con la estrella (<span className="text-amber-500">★</span>) tus divisas o activos preferidos para ver solo los que necesitas en{' '}
               <span className="font-semibold text-emerald-600 dark:text-emerald-400">
                 {activeExchange
@@ -1416,6 +1471,56 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {/* Segmented Mode Selector: IA + Internet Mundial vs Sistemas Típicos */}
+            <div
+              role="group"
+              aria-label="Modo de análisis de compra y venta"
+              data-testid="analysis-mode-toggle"
+              className="inline-flex items-center rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1"
+            >
+              <button
+                type="button"
+                data-testid="mode-ai-web-btn"
+                disabled={aiToggleBusy}
+                onClick={() => void handleSetAnalysisMode(true)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap ${
+                  aiAnalysisEnabled
+                    ? 'bg-emerald-600 text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <Globe className="w-3 h-3" aria-hidden="true" />
+                IA + Noticias Mundiales
+              </button>
+              <button
+                type="button"
+                data-testid="mode-classic-tech-btn"
+                disabled={aiToggleBusy}
+                onClick={() => void handleSetAnalysisMode(false)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap ${
+                  !aiAnalysisEnabled
+                    ? 'bg-white dark:bg-slate-900 text-sky-600 dark:text-sky-400 shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <Cpu className="w-3 h-3" aria-hidden="true" />
+                Sistemas Típicos (Técnico)
+              </button>
+            </div>
+
+            {aiAnalysisEnabled && (
+              <button
+                type="button"
+                data-testid="scan-favorites-ai-btn"
+                disabled={aiScanBusy || filteredWatchlistAssets.length === 0}
+                onClick={() => void handleScanWatchlistWithAI()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/50 bg-emerald-50 dark:bg-emerald-950/30 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 disabled:opacity-50 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 transition-colors whitespace-nowrap"
+              >
+                <BrainCircuit className={`w-3.5 h-3.5 ${aiScanBusy ? 'animate-pulse' : ''}`} aria-hidden="true" />
+                {aiScanBusy ? 'Consultando Internet...' : 'Evaluar con IA + Internet'}
+              </button>
+            )}
+
             {/* Favorites / Divisas / Todas segmented filter */}
             <div
               role="group"
@@ -1529,22 +1634,54 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
           </div>
         </div>
 
+        {aiScanError && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-50 dark:bg-amber-950/35 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-300"
+          >
+            <div className="flex items-center gap-2">
+              <ShieldAlert className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>{aiScanError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAiScanError(null)}
+              aria-label="Cerrar error de IA"
+              className="opacity-70 hover:opacity-100"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {quickFeedback && (
           <div
             role="status"
             data-testid="quick-trade-feedback"
-            className={`flex items-center gap-2 rounded-lg border px-3.5 py-2.5 text-xs ${
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5 text-xs ${
               quickFeedback.type === 'ok'
                 ? 'border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/35 text-emerald-800 dark:text-emerald-300'
                 : 'border-rose-500/40 bg-rose-50 dark:bg-rose-950/35 text-rose-800 dark:text-rose-300'
             }`}
           >
-            {quickFeedback.type === 'ok' ? (
-              <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-            ) : (
-              <ShieldAlert className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <div className="flex items-center gap-2">
+              {quickFeedback.type === 'ok' ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+              ) : (
+                <ShieldAlert className="w-4 h-4 shrink-0" aria-hidden="true" />
+              )}
+              <span>{quickFeedback.text}</span>
+            </div>
+            {quickFeedback.type === 'err' && !scheduleEval.canOpenNewTrades && (
+              <button
+                type="button"
+                disabled={rulesBusy}
+                onClick={() => void handleRulePatch({ scheduleEnabled: false })}
+                className="rounded-md bg-amber-600 hover:bg-amber-700 px-2.5 py-1 text-[11px] font-semibold text-white whitespace-nowrap"
+              >
+                Desactivar horario ahora
+              </button>
             )}
-            <span>{quickFeedback.text}</span>
           </div>
         )}
 
@@ -1569,7 +1706,9 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
             const up = item.changePct >= 0;
             const isFav = favoriteSet.has(item.symbol);
             const itemSignal = signalBySymbol.get(item.symbol);
-            const sigAction = itemSignal?.action ?? 'MANTENER';
+            const aiVerdict = aiAnalysisEnabled ? cardAiVerdicts[item.symbol] : undefined;
+            const sigAction = aiVerdict?.action ?? (itemSignal?.action ?? 'MANTENER');
+            const sigConfidence = aiVerdict?.confidence ?? itemSignal?.confidence;
             const sigLabel =
               sigAction === 'COMPRAR'
                 ? 'COMPRAR'
@@ -1588,9 +1727,18 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
               item.price,
               item.decimals,
               previewSide,
-              itemSignal?.suggestedStopLoss,
-              itemSignal?.suggestedTakeProfit,
+              aiVerdict?.stopLoss ?? itemSignal?.suggestedStopLoss,
+              aiVerdict?.takeProfit ?? itemSignal?.suggestedTakeProfit,
             );
+            const effectiveSignalForOrder: AssetSignal | undefined = itemSignal
+              ? {
+                  ...itemSignal,
+                  action: aiVerdict ? (aiVerdict.action === 'ESPERAR' ? 'MANTENER' : aiVerdict.action) : itemSignal.action,
+                  suggestedStopLoss: Number(previewLevels.sl),
+                  suggestedTakeProfit: Number(previewLevels.tp),
+                }
+              : undefined;
+
             const buyingThis = quickBusyKey === `${item.symbol}:BUY`;
             const sellingThis = quickBusyKey === `${item.symbol}:SELL`;
             const anyBusyThis = buyingThis || sellingThis;
@@ -1634,7 +1782,18 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                         </span>
                       </div>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                        {item.name} · {item.exchange}
+                        {item.name} ·{' '}
+                        <span
+                          className={
+                            item.dataSource.startsWith('Capital.com')
+                              ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                              : item.dataSource === 'Mercado en Vivo'
+                                ? 'text-sky-600 dark:text-sky-400 font-semibold'
+                                : 'text-amber-600 dark:text-amber-400'
+                          }
+                        >
+                          {item.dataSource}
+                        </span>
                       </div>
                     </button>
 
@@ -1675,21 +1834,39 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                     </div>
                   </div>
 
-                  {/* Price & Quantitative Signal Summary */}
+                  {/* Price & Quantitative / AI Signal Summary */}
                   <div className="flex items-baseline justify-between gap-2">
-                    <span className="text-lg font-mono tabular-nums font-bold text-slate-900 dark:text-white whitespace-nowrap">
-                      ${formatPrice(item.price, item.decimals)}
-                    </span>
+                    <div>
+                      <span className="text-lg font-mono tabular-nums font-bold text-slate-900 dark:text-white whitespace-nowrap">
+                        ${formatPrice(item.price, item.decimals)}
+                      </span>
+                      {item.bid && item.offer && (
+                        <div className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                          Bid ${formatPrice(item.bid, item.decimals)} · Ask ${formatPrice(item.offer, item.decimals)}
+                        </div>
+                      )}
+                    </div>
                     <div className="text-right text-xs">
-                      <span className="text-slate-500 dark:text-slate-400 mr-1.5">Señal:</span>
+                      <span className="text-slate-500 dark:text-slate-400 mr-1.5">
+                        {aiVerdict ? 'IA:' : !aiAnalysisEnabled ? 'Técnico:' : 'Señal:'}
+                      </span>
                       <span className={`font-bold tracking-wide whitespace-nowrap ${sigColor}`}>
                         {sigLabel}
                       </span>
                       <span className="ml-1.5 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                        {itemSignal ? `${itemSignal.confidence}%` : '—'}
+                        {sigConfidence ? `${sigConfidence}%` : '—'}
                       </span>
                     </div>
                   </div>
+
+                  {/* Grounding Reason (AI+World News or Classic System) */}
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug line-clamp-2">
+                    {aiVerdict
+                      ? `IA + Noticias: ${aiVerdict.macroReason}`
+                      : !aiAnalysisEnabled
+                        ? `Sistema clásico: ${itemSignal?.reasons[0] ?? `Tendencia ${itemSignal?.trend ?? 'Neutral'} · RSI ${itemSignal?.rsi14?.toFixed(0) ?? '—'}`}`
+                        : itemSignal?.reasons[0] ?? 'Pulsa "Evaluar con IA + Internet" arriba para analizar noticias mundiales.'}
+                  </p>
 
                   {/* Collapsible & Zoomable Individual Asset/Currency Chart */}
                   {!isChartHidden && (
@@ -1732,7 +1909,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                       <button
                         type="button"
                         disabled={anyBusyThis}
-                        onClick={() => void handleQuickCardOrder(item, 'BUY', itemSignal)}
+                        onClick={() => void handleQuickCardOrder(item, 'BUY', effectiveSignalForOrder)}
                         className="flex-1 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-2.5 py-2 text-xs font-semibold text-white transition-colors whitespace-nowrap"
                       >
                         {buyingThis ? 'Comprando...' : 'Comprar SL/TP'}
@@ -1740,7 +1917,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                       <button
                         type="button"
                         disabled={anyBusyThis}
-                        onClick={() => void handleQuickCardOrder(item, 'SELL', itemSignal)}
+                        onClick={() => void handleQuickCardOrder(item, 'SELL', effectiveSignalForOrder)}
                         className="rounded-md border border-slate-200 dark:border-slate-700 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-60 px-3 py-2 text-xs font-medium text-rose-600 dark:text-rose-400 transition-colors whitespace-nowrap shrink-0"
                       >
                         {sellingThis ? '...' : 'Vender'}
@@ -1751,7 +1928,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                       <button
                         type="button"
                         disabled={anyBusyThis}
-                        onClick={() => void handleQuickCardOrder(item, 'SELL', itemSignal)}
+                        onClick={() => void handleQuickCardOrder(item, 'SELL', effectiveSignalForOrder)}
                         className="flex-1 rounded-md bg-rose-600 hover:bg-rose-700 disabled:opacity-60 px-2.5 py-2 text-xs font-semibold text-white transition-colors whitespace-nowrap"
                       >
                         {sellingThis ? 'Vendiendo...' : 'Vender SL/TP'}
@@ -1759,7 +1936,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                       <button
                         type="button"
                         disabled={anyBusyThis}
-                        onClick={() => void handleQuickCardOrder(item, 'BUY', itemSignal)}
+                        onClick={() => void handleQuickCardOrder(item, 'BUY', effectiveSignalForOrder)}
                         className="rounded-md border border-slate-200 dark:border-slate-700 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 disabled:opacity-60 px-3 py-2 text-xs font-medium text-emerald-600 dark:text-emerald-400 transition-colors whitespace-nowrap shrink-0"
                       >
                         {buyingThis ? '...' : 'Comprar'}
@@ -1770,7 +1947,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                       <button
                         type="button"
                         disabled={anyBusyThis}
-                        onClick={() => void handleQuickCardOrder(item, 'BUY', itemSignal)}
+                        onClick={() => void handleQuickCardOrder(item, 'BUY', effectiveSignalForOrder)}
                         className="flex-1 rounded-md border border-emerald-500/40 bg-emerald-50/70 dark:bg-emerald-950/30 hover:bg-emerald-600 hover:text-white disabled:opacity-60 px-2.5 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 transition-colors whitespace-nowrap"
                       >
                         {buyingThis ? '...' : 'Comprar'}
@@ -1778,7 +1955,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                       <button
                         type="button"
                         disabled={anyBusyThis}
-                        onClick={() => void handleQuickCardOrder(item, 'SELL', itemSignal)}
+                        onClick={() => void handleQuickCardOrder(item, 'SELL', effectiveSignalForOrder)}
                         className="flex-1 rounded-md border border-rose-500/40 bg-rose-50/70 dark:bg-rose-950/30 hover:bg-rose-600 hover:text-white disabled:opacity-60 px-2.5 py-2 text-xs font-semibold text-rose-700 dark:text-rose-300 transition-colors whitespace-nowrap"
                       >
                         {sellingThis ? '...' : 'Vender'}
@@ -1795,32 +1972,72 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
 
       {/* Bottom Workspace Split: Bolsa-Selectable AI Analyzer (left) + Order Ticket (right) — Large Chart Removed */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left: AI Exchange / Bolsa Analyzer */}
+        {/* Left: Bolsa Analyzer (AI + Internet World News OR Classic Technical Systems) */}
         <div className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
             <div>
               <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <BrainCircuit className="w-4 h-4 text-emerald-500 shrink-0" aria-hidden="true" />
-                Analizador IA por Bolsa y Mercado
+                {aiAnalysisEnabled ? (
+                  <Globe className="w-4 h-4 text-emerald-500 shrink-0" aria-hidden="true" />
+                ) : (
+                  <Cpu className="w-4 h-4 text-sky-500 shrink-0" aria-hidden="true" />
+                )}
+                {aiAnalysisEnabled
+                  ? 'Analizador IA + Noticias Mundiales (Internet)'
+                  : 'Analizador por Sistemas Típicos (Técnico Clásico)'}
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Elige la bolsa y el activo que quieres que analice la IA para obtener estrategia, niveles y plan de ejecución.
+                {aiAnalysisEnabled
+                  ? 'Combina noticias mundiales reales en Internet (Fed, geopolítica, macro) con precios en vivo para validar Compra o Venta.'
+                  : 'IA desactivada: usa exclusivamente indicadores matemáticos típicos (EMA 20/50, RSI 14, MACD, Bollinger y ATR).'}
               </p>
             </div>
-            <select
-              aria-label="Perfil de riesgo"
-              value={riskProfile}
-              onChange={(e) =>
-                void onChangeRiskProfile(
-                  e.target.value as 'Conservador' | 'Moderado' | 'Agresivo',
-                )
-              }
-              className="rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200"
-            >
-              <option value="Conservador">Perfil: Conservador</option>
-              <option value="Moderado">Perfil: Moderado</option>
-              <option value="Agresivo">Perfil: Agresivo</option>
-            </select>
+            <div className="flex flex-wrap items-center gap-2">
+              <div
+                role="group"
+                aria-label="Selector IA o Sistemas Típicos"
+                className="inline-flex items-center rounded-md bg-slate-100 dark:bg-slate-800/80 p-0.5"
+              >
+                <button
+                  type="button"
+                  disabled={aiToggleBusy}
+                  onClick={() => void handleSetAnalysisMode(true)}
+                  className={`px-2 py-1 text-[11px] font-semibold rounded transition-colors ${
+                    aiAnalysisEnabled
+                      ? 'bg-emerald-600 text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  IA + Web
+                </button>
+                <button
+                  type="button"
+                  disabled={aiToggleBusy}
+                  onClick={() => void handleSetAnalysisMode(false)}
+                  className={`px-2 py-1 text-[11px] font-semibold rounded transition-colors ${
+                    !aiAnalysisEnabled
+                      ? 'bg-white dark:bg-slate-900 text-sky-600 dark:text-sky-400 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  Técnico Clásico
+                </button>
+              </div>
+              <select
+                aria-label="Perfil de riesgo"
+                value={riskProfile}
+                onChange={(e) =>
+                  void onChangeRiskProfile(
+                    e.target.value as 'Conservador' | 'Moderado' | 'Agresivo',
+                  )
+                }
+                className="rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200"
+              >
+                <option value="Conservador">Perfil: Conservador</option>
+                <option value="Moderado">Perfil: Moderado</option>
+                <option value="Agresivo">Perfil: Agresivo</option>
+              </select>
+            </div>
           </div>
 
           {/* Exchange / Bolsa + Asset + Timeframe Selectors */}
@@ -1930,24 +2147,49 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
             </div>
           </div>
 
-          {/* Quantitative Snapshot + AI Output */}
+          {/* Quantitative Snapshot + AI Output OR Classic Technical Breakdown */}
           {(() => {
             const targetSig = signalBySymbol.get(aiAsset.symbol);
-            const displayAction = aiRec?.action ?? (targetSig?.action === 'MANTENER' ? 'ESPERAR' : targetSig?.action ?? snapshot.action);
-            const displayConfidence = aiRec?.confidence ?? targetSig?.confidence ?? snapshot.confidence;
-            const displayEntry = aiRec?.entryPrice ?? targetSig?.suggestedEntry ?? aiAsset.price;
-            const displaySl = aiRec?.stopLoss ?? targetSig?.suggestedStopLoss ?? aiAsset.price * 0.975;
-            const displayTp = aiRec?.takeProfit ?? targetSig?.suggestedTakeProfit ?? aiAsset.price * 1.05;
-            const displayRR = aiRec?.riskReward ?? `1:${targetSig?.riskRewardRatio ?? snapshot.riskRewardRatio}`;
+            const activeAiRec = aiAnalysisEnabled ? aiRec : null;
+            const displayAction =
+              activeAiRec?.action ??
+              (targetSig?.action === 'MANTENER'
+                ? 'ESPERAR'
+                : targetSig?.action ??
+                  (aiAssetTechnicalSnapshot.action === 'MANTENER'
+                    ? 'ESPERAR'
+                    : aiAssetTechnicalSnapshot.action));
+            const displayConfidence =
+              activeAiRec?.confidence ?? targetSig?.confidence ?? aiAssetTechnicalSnapshot.confidence;
+            const displayEntry =
+              activeAiRec?.entryPrice ??
+              targetSig?.suggestedEntry ??
+              aiAsset.price;
+            const displaySl =
+              activeAiRec?.stopLoss ??
+              targetSig?.suggestedStopLoss ??
+              aiAssetTechnicalSnapshot.suggestedStopLoss;
+            const displayTp =
+              activeAiRec?.takeProfit ??
+              targetSig?.suggestedTakeProfit ??
+              aiAssetTechnicalSnapshot.suggestedTakeProfit;
+            const displayRR =
+              activeAiRec?.riskReward ??
+              `1:${targetSig?.riskRewardRatio ?? aiAssetTechnicalSnapshot.riskRewardRatio}`;
 
             return (
               <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-xs text-slate-600 dark:text-slate-300">
                     <span className="font-semibold text-slate-900 dark:text-white">
-                      {aiAsset.symbol} ({aiAsset.exchange})
+                      {aiAsset.symbol} ({aiAsset.dataSource})
                     </span>{' '}
-                    · {aiRec ? 'Dictamen IA Gemini' : 'Lectura Cuantitativa en Vivo'}
+                    ·{' '}
+                    {activeAiRec
+                      ? 'Dictamen IA + Noticias Mundiales'
+                      : aiAnalysisEnabled
+                        ? 'Base Técnica (pulsa Analizar con IA para noticias reales)'
+                        : 'Sistemas Típicos (EMA · RSI · MACD · Bollinger)'}
                   </div>
                   <span
                     className={`text-sm font-bold tracking-wide ${
@@ -1987,29 +2229,81 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                   </div>
                 </div>
 
-                {aiRec ? (
-                  <div className="pt-2.5 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                {activeAiRec ? (
+                  <div className="pt-2.5 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+                    {activeAiRec.macroContext && (
+                      <div className="rounded-md border border-emerald-500/30 bg-emerald-50/70 dark:bg-emerald-950/30 p-2.5 text-xs text-slate-800 dark:text-slate-200">
+                        <span className="block text-[10px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-300 mb-1">
+                          Contexto Mundial y Económico en Internet
+                        </span>
+                        {activeAiRec.macroContext}
+                      </div>
+                    )}
                     <p className="text-xs text-slate-700 dark:text-slate-200 leading-relaxed">
-                      {aiRec.thesis}
+                      {activeAiRec.thesis}
                     </p>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Asignación sugerida: {aiRec.suggestedAllocationPct}% del capital · Generado a las{' '}
-                      {formatTimeOnly(aiRec.generatedAt)}
+                      Asignación sugerida: {activeAiRec.suggestedAllocationPct}% del capital · Generado a las{' '}
+                      {formatTimeOnly(activeAiRec.generatedAt)}
                     </div>
                     <ol className="space-y-1 text-xs text-slate-700 dark:text-slate-300 list-decimal list-inside">
-                      {aiRec.brokerSteps.map((step, idx) => (
+                      {activeAiRec.brokerSteps.map((step, idx) => (
                         <li key={idx}>{step}</li>
                       ))}
                     </ol>
+                    {activeAiRec.sources && activeAiRec.sources.length > 0 && (
+                      <div className="pt-1.5 border-t border-slate-200/80 dark:border-slate-800 space-y-1">
+                        <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                          Fuentes consultadas en vivo:
+                        </span>
+                        <div className="flex flex-wrap gap-2">
+                          {activeAiRec.sources.map((src, i) => (
+                            <a
+                              key={i}
+                              href={src.uri}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-0.5 text-[11px] text-emerald-700 dark:text-emerald-300 hover:underline"
+                            >
+                              <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
+                              <span className="max-w-[180px] truncate">{src.title}</span>
+                            </a>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                     <p className="text-[11px] text-amber-700 dark:text-amber-300 pt-1">
-                      {aiRec.riskWarning}
+                      {activeAiRec.riskWarning}
                     </p>
                   </div>
                 ) : (
-                  <div className="pt-2.5 border-t border-slate-200 dark:border-slate-800 space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
-                    {targetSig && targetSig.reasons.length > 0 && (
+                  <div className="pt-2.5 border-t border-slate-200 dark:border-slate-800 space-y-2.5 text-xs text-slate-600 dark:text-slate-300">
+                    {/* Classic Technical Indicators Grid */}
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 font-mono tabular-nums text-[11px]">
+                      <div className="rounded border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 px-2.5 py-1.5">
+                        <span className="block font-sans text-[10px] text-slate-500">EMA 20 / EMA 50</span>
+                        <strong className="text-slate-900 dark:text-white">
+                          {aiAssetTechnicalSnapshot.ema20?.toFixed(aiAsset.decimals) ?? '—'} /{' '}
+                          {aiAssetTechnicalSnapshot.ema50?.toFixed(aiAsset.decimals) ?? '—'}
+                        </strong>
+                      </div>
+                      <div className="rounded border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 px-2.5 py-1.5">
+                        <span className="block font-sans text-[10px] text-slate-500">RSI (14)</span>
+                        <strong className="text-slate-900 dark:text-white">
+                          {aiAssetTechnicalSnapshot.rsi14?.toFixed(1) ?? '—'} ({aiAssetTechnicalSnapshot.trend})
+                        </strong>
+                      </div>
+                      <div className="rounded border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 px-2.5 py-1.5">
+                        <span className="block font-sans text-[10px] text-slate-500">MACD Histograma</span>
+                        <strong className="text-slate-900 dark:text-white">
+                          {aiAssetTechnicalSnapshot.macdHistogram?.toFixed(4) ?? '—'}
+                        </strong>
+                      </div>
+                    </div>
+
+                    {aiAssetTechnicalSnapshot.reasons.length > 0 && (
                       <ul className="space-y-1">
-                        {targetSig.reasons.map((r, i) => (
+                        {aiAssetTechnicalSnapshot.reasons.map((r, i) => (
                           <li key={i} className="flex items-start gap-2">
                             <TrendingUp className="w-3.5 h-3.5 mt-0.5 text-emerald-500 shrink-0" aria-hidden="true" />
                             <span>{r}</span>
@@ -2023,7 +2317,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
             );
           })()}
 
-          {aiError && (
+          {aiError && aiAnalysisEnabled && (
             <div
               role="alert"
               className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 p-3 text-xs text-amber-800 dark:text-amber-300"
@@ -2034,17 +2328,23 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
           )}
 
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void handleAnalyzeAI()}
-              disabled={aiLoading}
-              className="flex-1 inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-4 py-2.5 text-xs font-semibold text-white transition-colors whitespace-nowrap"
-            >
-              <BrainCircuit className="w-4 h-4" aria-hidden="true" />
-              {aiLoading
-                ? `Analizando ${aiExchangeScope === 'ALL' ? aiAsset.exchange : aiExchangeScope}...`
-                : `Analizar ${aiAsset.symbol} (${aiExchangeScope === 'ALL' ? aiAsset.exchange : aiExchangeScope}) con IA`}
-            </button>
+            {aiAnalysisEnabled ? (
+              <button
+                type="button"
+                onClick={() => void handleAnalyzeAI()}
+                disabled={aiLoading}
+                className="flex-1 inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-4 py-2.5 text-xs font-semibold text-white transition-colors whitespace-nowrap"
+              >
+                <BrainCircuit className="w-4 h-4" aria-hidden="true" />
+                {aiLoading
+                  ? `Buscando noticias mundiales y analizando ${aiAsset.symbol}...`
+                  : `Analizar ${aiAsset.symbol} con IA + Noticias Mundiales`}
+              </button>
+            ) : (
+              <div className="flex-1 rounded-lg border border-sky-500/30 bg-sky-50/70 dark:bg-sky-950/25 px-3 py-2 text-xs text-sky-800 dark:text-sky-300">
+                Modo Sistemas Típicos activo: niveles calculados sin IA mediante EMA, RSI, MACD y Bollinger.
+              </div>
+            )}
             <button
               type="button"
               onClick={applySuggestedLevels}
@@ -2171,8 +2471,19 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
           </div>
 
           {!scheduleEval.canOpenNewTrades && (
-            <div className="rounded-lg border border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
-              Fuera de horario ({tradingRules.startTime}–{tradingRules.endTime}). Desactiva el horario en la barra superior si deseas operar en modo prueba.
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+              <span>
+                Fuera de horario ({tradingRules.startTime}–{tradingRules.endTime}). Desactiva el horario si deseas operar en modo prueba.
+              </span>
+              <button
+                type="button"
+                data-testid="quick-disable-schedule-btn"
+                disabled={rulesBusy}
+                onClick={() => void handleRulePatch({ scheduleEnabled: false })}
+                className="rounded-md bg-amber-600 hover:bg-amber-700 px-2.5 py-1 text-[11px] font-semibold text-white whitespace-nowrap shrink-0"
+              >
+                Desactivar horario ahora
+              </button>
             </div>
           )}
 

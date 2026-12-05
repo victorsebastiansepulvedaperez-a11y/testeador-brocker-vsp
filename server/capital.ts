@@ -149,6 +149,40 @@ export function parseCapitalMarketsQuotes(raw: unknown): CapitalMarketQuote[] {
   return out;
 }
 
+export function parseCapitalSingleMarketQuote(epic: string, raw: unknown): CapitalMarketQuote | null {
+  const data = raw as {
+    instrument?: { epic?: string };
+    snapshot?: {
+      bid?: number;
+      offer?: number;
+      high?: number;
+      low?: number;
+      percentageChange?: number;
+      marketStatus?: string;
+    };
+  };
+  const resolvedEpic = String(data?.instrument?.epic || epic || '');
+  const symbol = REVERSE_EPIC_MAP[resolvedEpic];
+  const bid = Number(data?.snapshot?.bid);
+  const offer = Number(data?.snapshot?.offer);
+  if (!symbol || !Number.isFinite(bid) || !Number.isFinite(offer) || bid <= 0 || offer <= 0) {
+    return null;
+  }
+  return {
+    symbol,
+    epic: resolvedEpic,
+    bid,
+    offer,
+    mid: (bid + offer) / 2,
+    high: Number.isFinite(Number(data.snapshot?.high)) ? Number(data.snapshot?.high) : undefined,
+    low: Number.isFinite(Number(data.snapshot?.low)) ? Number(data.snapshot?.low) : undefined,
+    changePct: Number.isFinite(Number(data.snapshot?.percentageChange))
+      ? Number(data.snapshot?.percentageChange)
+      : undefined,
+    marketStatus: data.snapshot?.marketStatus,
+  };
+}
+
 export function normalizeCapitalOrderLevels(params: {
   side: OrderSide;
   referencePrice: number;
@@ -532,9 +566,37 @@ export interface CapitalOrderResult {
 }
 
 export async function fetchCapitalMarketsQuotes(creds: CapitalCredentials): Promise<CapitalMarketQuote[]> {
-  const epics = Object.values(EPIC_MAP).join(',');
-  const raw = await capitalRequest<unknown>(creds, `/api/v1/markets?epics=${encodeURIComponent(epics)}`);
-  return parseCapitalMarketsQuotes(raw);
+  const allEpics = Object.values(EPIC_MAP);
+  const byEpic = new Map<string, CapitalMarketQuote>();
+
+  try {
+    const raw = await capitalRequest<unknown>(
+      creds,
+      `/api/v1/markets?epics=${encodeURIComponent(allEpics.join(','))}`,
+    );
+    for (const q of parseCapitalMarketsQuotes(raw)) {
+      byEpic.set(q.epic, q);
+    }
+  } catch {
+    // Fallback to individual epic queries below if batch rejects any epic
+  }
+
+  const missingEpics = allEpics.filter((epic) => !byEpic.has(epic));
+  if (missingEpics.length > 0) {
+    const settled = await Promise.allSettled(
+      missingEpics.map(async (epic) => {
+        const raw = await capitalRequest<unknown>(creds, `/api/v1/markets/${encodeURIComponent(epic)}`);
+        return parseCapitalSingleMarketQuote(epic, raw);
+      }),
+    );
+    for (const res of settled) {
+      if (res.status === 'fulfilled' && res.value) {
+        byEpic.set(res.value.epic, res.value);
+      }
+    }
+  }
+
+  return Array.from(byEpic.values());
 }
 
 interface CapitalSingleMarketInfo {

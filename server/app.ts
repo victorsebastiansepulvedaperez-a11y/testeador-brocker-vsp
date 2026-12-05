@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import crypto from 'node:crypto';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 import QRCode from 'qrcode';
 
 import { MarketEngine } from './marketEngine';
@@ -47,7 +47,9 @@ import type {
   BacktestConfig,
   Candle,
   CapitalPosition,
+  CardAIVerdict,
   ExchangeConnection,
+  GroundingSourceLink,
   MarketAlert,
   OrderSide,
   OrderType,
@@ -140,29 +142,97 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
   }
 
   let lastCapitalQuoteSyncAt = 0;
-  async function syncCapitalQuotesSafe(creds: CapitalCredentials, force = false): Promise<void> {
-    if (!force && Date.now() - lastCapitalQuoteSyncAt < 1_800) return;
-    lastCapitalQuoteSyncAt = Date.now();
-    try {
-      const quotes = await fetchCapitalMarketsQuotes(creds);
-      if (quotes.length === 0) return;
-      const updated = market.applyExternalMarketQuotes(
-        quotes.map((q) => ({
-          symbol: q.symbol,
-          price: q.mid,
-          high: q.high,
-          low: q.low,
-          changePct: q.changePct,
-        })),
-        creds.mode === 'Live' ? 'Capital.com Live' : 'Capital.com Demo',
-      );
-      if (updated) {
-        hooks.broadcastMarketTicks?.(market.getAssets());
-        hooks.broadcastMarketSignals?.(market.getSignals('1H'));
-      }
-    } catch {
-      // Non-blocking quote sync
+  let lastCapitalCoveredSymbols = new Set<string>();
+  let inFlightCapitalSync: Promise<Set<string>> | null = null;
+
+  async function syncCapitalQuotesWithCoverage(
+    creds: CapitalCredentials,
+    force = false,
+  ): Promise<Set<string>> {
+    if (inFlightCapitalSync) {
+      return inFlightCapitalSync;
     }
+    if (!force && Date.now() - lastCapitalQuoteSyncAt < 1_800 && lastCapitalCoveredSymbols.size > 0) {
+      return new Set(lastCapitalCoveredSymbols);
+    }
+
+    const runner = (async (): Promise<Set<string>> => {
+      lastCapitalQuoteSyncAt = Date.now();
+      try {
+        const quotes = await fetchCapitalMarketsQuotes(creds);
+        if (quotes.length === 0) {
+          return new Set(lastCapitalCoveredSymbols);
+        }
+        const covered = new Set(quotes.map((q) => q.symbol));
+        lastCapitalCoveredSymbols = covered;
+        const updated = market.applyExternalMarketQuotes(
+          quotes.map((q) => ({
+            symbol: q.symbol,
+            price: q.mid,
+            bid: q.bid,
+            offer: q.offer,
+            high: q.high,
+            low: q.low,
+            changePct: q.changePct,
+          })),
+          creds.mode === 'Live' ? 'Capital.com Live' : 'Capital.com Demo',
+        );
+        if (updated) {
+          hooks.broadcastMarketTicks?.(market.getAssets());
+          hooks.broadcastMarketSignals?.(market.getSignals('1H'));
+        }
+        return covered;
+      } catch {
+        return new Set(lastCapitalCoveredSymbols);
+      }
+    })().finally(() => {
+      inFlightCapitalSync = null;
+    });
+
+    inFlightCapitalSync = runner;
+    return runner;
+  }
+
+  async function syncCapitalQuotesSafe(creds: CapitalCredentials, force = false): Promise<void> {
+    await syncCapitalQuotesWithCoverage(creds, force);
+  }
+
+  async function syncMarketForUser(user: StoredUser, force = false): Promise<void> {
+    const capEx =
+      user.exchanges.find((e) => e.provider === 'Capital.com' && e.status === 'Verificado') ||
+      user.exchanges.find((e) => e.provider === 'Capital.com');
+
+    let covered = new Set<string>();
+    if (capEx) {
+      const creds = store.getDecryptedExchangeCredentials(user.userId, capEx.id);
+      if (creds?.identifier) {
+        covered = await syncCapitalQuotesWithCoverage(
+          {
+            apiKey: creds.apiKey,
+            identifier: creds.identifier,
+            apiPassword: creds.apiSecret,
+            mode: capEx.mode,
+          },
+          force,
+        );
+      }
+    }
+
+    const fallbackUpdated = await market.syncLivePublicFallbackQuotes(covered);
+    if (fallbackUpdated) {
+      hooks.broadcastMarketTicks?.(market.getAssets());
+    }
+  }
+
+  function mergeRequestTradingRules(user: StoredUser, incoming: unknown): boolean {
+    if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+      return false;
+    }
+    user.tradingRules = sanitizeTradingRules({
+      ...sanitizeTradingRules(user.tradingRules),
+      ...(incoming as Record<string, unknown>),
+    });
+    return true;
   }
 
   function dispatchNativePushToUser(user: StoredUser, payload: PushSignalPayload): void {
@@ -467,12 +537,14 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
   });
 
   // Authenticated Market Routes
-  app.get('/api/market/assets', requireAuth, (_req, res) => {
+  app.get('/api/market/assets', requireAuth, async (req: AuthedRequest, res) => {
+    await syncMarketForUser(req.auth!.user);
     maybeTickServerless();
     res.json({ assets: market.getAssets() });
   });
 
-  app.get('/api/market/signals', requireAuth, (req, res) => {
+  app.get('/api/market/signals', requireAuth, async (req: AuthedRequest, res) => {
+    await syncMarketForUser(req.auth!.user);
     maybeTickServerless();
     const tf = (req.query.timeframe as Timeframe) || '1H';
     const validTf: Timeframe[] = ['1m', '5m', '15m', '1H', '1D'];
@@ -480,7 +552,8 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     res.json({ timeframe, signals: market.getSignals(timeframe) });
   });
 
-  app.get('/api/market/charts', requireAuth, (req, res) => {
+  app.get('/api/market/charts', requireAuth, async (req: AuthedRequest, res) => {
+    await syncMarketForUser(req.auth!.user);
     maybeTickServerless();
     const tf = (req.query.timeframe as Timeframe) || '1H';
     const validTf: Timeframe[] = ['1m', '5m', '15m', '1H', '1D'];
@@ -510,7 +583,10 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     }
 
     const user = req.auth!.user;
-    const capEx = user.exchanges.find((e) => e.provider === 'Capital.com');
+    let capitalCandlesLoaded = false;
+    const capEx =
+      user.exchanges.find((e) => e.provider === 'Capital.com' && e.status === 'Verificado') ||
+      user.exchanges.find((e) => e.provider === 'Capital.com');
     if (capEx) {
       const creds = store.getDecryptedExchangeCredentials(user.userId, capEx.id);
       if (creds?.identifier) {
@@ -533,11 +609,16 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
               capCandles,
               capEx.mode === 'Live' ? 'Capital.com Live' : 'Capital.com Demo',
             );
+            capitalCandlesLoaded = true;
           }
         } catch {
           // Fall back cleanly if Capital.com price endpoint rejects an asset or times out
         }
       }
+    }
+
+    if (!capitalCandlesLoaded) {
+      await syncMarketForUser(user);
     }
 
     const updatedAsset = market.getAsset(symbol) ?? asset;
@@ -738,6 +819,7 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       theme,
       riskProfile,
       autoSignalsEnabled,
+      aiAnalysisEnabled,
       favoriteSymbols,
       refreshIntervalSec,
       tradingRules,
@@ -745,6 +827,7 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       theme?: 'dark' | 'light';
       riskProfile?: 'Conservador' | 'Moderado' | 'Agresivo';
       autoSignalsEnabled?: boolean;
+      aiAnalysisEnabled?: boolean;
       favoriteSymbols?: unknown;
       refreshIntervalSec?: unknown;
       tradingRules?: Record<string, unknown>;
@@ -758,6 +841,9 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     }
     if (typeof autoSignalsEnabled === 'boolean') {
       user.autoSignalsEnabled = autoSignalsEnabled;
+    }
+    if (typeof aiAnalysisEnabled === 'boolean') {
+      user.aiAnalysisEnabled = aiAnalysisEnabled;
     }
     if (Array.isArray(favoriteSymbols)) {
       const validSymbols = new Set(market.getAssets().map((a) => a.symbol));
@@ -846,6 +932,7 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       takeProfit,
       exchange,
       exchangeId,
+      tradingRules,
     } = req.body as {
       symbol?: string;
       side?: OrderSide;
@@ -856,7 +943,12 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       takeProfit?: number;
       exchange?: string;
       exchangeId?: string;
+      tradingRules?: unknown;
     };
+
+    if (mergeRequestTradingRules(user, tradingRules)) {
+      store.save();
+    }
 
     if (!symbol || (side !== 'BUY' && side !== 'SELL')) {
       res.status(400).json({ error: 'Parámetros de orden incompletos.' });
@@ -1390,6 +1482,9 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
   // Live Risk Guard evaluation endpoint (enforces $1 TP/SL & 2nd Stop-Loss inside TP)
   app.post('/api/risk/evaluate', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.auth!.user;
+    if (mergeRequestTradingRules(user, req.body?.tradingRules)) {
+      store.save();
+    }
     if (user.vaultLocked) {
       res.json({
         workspace: store.toPublicWorkspace(user),
@@ -1550,14 +1645,27 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     }
 
     try {
+      const rawHeaderRules = req.headers['x-trading-rules'];
+      if (typeof rawHeaderRules === 'string' && rawHeaderRules.trim()) {
+        try {
+          if (mergeRequestTradingRules(user, JSON.parse(rawHeaderRules))) {
+            store.save();
+          }
+        } catch {
+          // ignore malformed header JSON
+        }
+      }
+
       const credsPayload: CapitalCredentials = {
         apiKey: creds.apiKey,
         identifier: creds.identifier,
         apiPassword: creds.apiSecret,
         mode: target.mode,
       };
-      let snap = await fetchCapitalAccountSnapshot(credsPayload);
-      void syncCapitalQuotesSafe(credsPayload);
+      let [snap] = await Promise.all([
+        fetchCapitalAccountSnapshot(credsPayload),
+        syncCapitalQuotesWithCoverage(credsPayload),
+      ]);
 
       let autoClosedEvents: AutoClosedEvent[] = [];
       let guardStatuses: Record<string, GuardStatusEntry> = {};
@@ -1818,7 +1926,49 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     res.json({ ok: true, message: 'Contraseña de acceso actualizada correctamente.' });
   });
 
-  // AI Trading Recommendation (Server-side Gemini API)
+  function extractGroundingSources(response: unknown): GroundingSourceLink[] {
+    const resp = response as {
+      candidates?: Array<{
+        groundingMetadata?: {
+          groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
+        };
+      }>;
+    };
+    const chunks = resp?.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+    const seen = new Set<string>();
+    const links: GroundingSourceLink[] = [];
+    for (const chunk of chunks) {
+      const uri = chunk?.web?.uri?.trim();
+      if (!uri || seen.has(uri)) continue;
+      seen.add(uri);
+      links.push({
+        title: chunk?.web?.title?.trim() || 'Fuente de noticias',
+        uri,
+      });
+      if (links.length >= 6) break;
+    }
+    return links;
+  }
+
+  function extractJsonObject(rawText: string): Record<string, unknown> | null {
+    const cleaned = rawText
+      .replace(/```json\s*/gi, '')
+      .replace(/```/g, '')
+      .trim();
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start < 0 || end <= start) return null;
+    try {
+      const parsed = JSON.parse(cleaned.slice(start, end + 1)) as unknown;
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // AI Trading Recommendation grounded on live Google Search world news (Server-side Gemini API)
   app.post('/api/ai/recommend', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.auth!.user;
     const { symbol, timeframe, marketScope } = req.body as {
@@ -1830,6 +1980,8 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     const tf: Timeframe =
       timeframe && ['1m', '5m', '15m', '1H', '1D'].includes(timeframe) ? timeframe : '1H';
 
+    await syncMarketForUser(user);
+
     const asset = market.getAsset(targetSymbol);
     if (!asset) {
       res.status(404).json({ error: 'Activo no encontrado.' });
@@ -1840,7 +1992,7 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     if (!ai) {
       res.status(503).json({
         error:
-          'Clave GEMINI_API_KEY no configurada en el servidor. Configúrala en las variables de entorno del proyecto (Vercel o Settings > Secrets) para activar las recomendaciones con IA.',
+          'Clave GEMINI_API_KEY no configurada en el servidor. Configúrala en las variables de entorno del proyecto (Vercel o Settings > Secrets) para activar el análisis IA con noticias mundiales.',
       });
       return;
     }
@@ -1859,27 +2011,38 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       .map((s) => `${s.symbol} (${s.exchange}): $${s.price.toFixed(s.decimals)} [${s.action} ${s.confidence}%, var ${s.changePct.toFixed(2)}%]`)
       .join(' | ');
 
-    const prompt = `Eres un estratega cuantitativo institucional de bolsa y mercados financieros. Analiza los siguientes datos reales en tiempo real de la bolsa elegida por el usuario y responde EXCLUSIVAMENTE en español con un plan claro para operar en un broker:
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const prompt = `Fecha actual: ${todayStr}.
+Eres un estratega cuantitativo y macroeconómico institucional. Usa Google Search para consultar noticias mundiales de última hora en Internet (tasas de interés, Fed/BCE/BoJ, conflictos geopolíticos, aranceles, datos de inflación/empleo y noticias directas del activo) que estén afectando HOY al mercado "${scopeText}" y especialmente a ${asset.symbol} (${asset.name}).
 
-Bolsa / Mercado elegido: ${scopeText}
-Resumen de instrumentos en esa bolsa: ${scopeSignals || asset.symbol}
-Activo principal analizado: ${asset.symbol} (${asset.name}) | Bolsa: ${asset.exchange} | Categoría: ${asset.category}
-Precio actual: ${asset.price} ${asset.currency} | Variación 24h: ${asset.changePct}%
-Temporalidad analizada: ${tf}
-Indicadores técnicos calculados:
-- EMA 20: ${snap.ema20?.toFixed(asset.decimals) ?? 'N/D'}
-- EMA 50: ${snap.ema50?.toFixed(asset.decimals) ?? 'N/D'}
-- RSI (14): ${snap.rsi14?.toFixed(2) ?? 'N/D'}
-- MACD Histograma: ${snap.macdHistogram?.toFixed(4) ?? 'N/D'}
-- Bandas Bollinger: Superior ${snap.bollingerUpper?.toFixed(asset.decimals) ?? 'N/D'}, Inferior ${snap.bollingerLower?.toFixed(asset.decimals) ?? 'N/D'}
-- Soporte reciente: ${snap.support.toFixed(asset.decimals)} | Resistencia reciente: ${snap.resistance.toFixed(asset.decimals)}
-- ATR(14): ${snap.atr14?.toFixed(asset.decimals) ?? 'N/D'}
+IMPORTANTE: Evalúa de forma verídica y objetiva si conviene COMPRAR, VENDER o ESPERAR combinando las noticias mundiales reales encontradas en Internet con los datos en vivo del broker (${asset.dataSource}):
+- Bolsa / Mercado: ${scopeText}
+- Otros activos en este mercado: ${scopeSignals || asset.symbol}
+- Activo principal: ${asset.symbol} (${asset.name}) | Fuente precio: ${asset.dataSource}
+- Precio en vivo actual: ${asset.price} ${asset.currency}${asset.bid ? ` (Bid ${asset.bid} / Ask ${asset.offer ?? asset.price})` : ''} | Variación 24h: ${asset.changePct}%
+- Temporalidad: ${tf}
+- Indicadores técnicos en vivo:
+  * EMA 20: ${snap.ema20?.toFixed(asset.decimals) ?? 'N/D'} | EMA 50: ${snap.ema50?.toFixed(asset.decimals) ?? 'N/D'}
+  * RSI (14): ${snap.rsi14?.toFixed(2) ?? 'N/D'} | MACD Hist: ${snap.macdHistogram?.toFixed(4) ?? 'N/D'}
+  * Bollinger: Sup ${snap.bollingerUpper?.toFixed(asset.decimals) ?? 'N/D'} / Inf ${snap.bollingerLower?.toFixed(asset.decimals) ?? 'N/D'}
+  * Soporte: ${snap.support.toFixed(asset.decimals)} | Resistencia: ${snap.resistance.toFixed(asset.decimals)} | ATR(14): ${snap.atr14?.toFixed(asset.decimals) ?? 'N/D'}
+- Perfil de riesgo: ${user.riskProfile} | Efectivo libre: $${user.cashBalance.toFixed(2)} USD
+- Posición actual: ${position ? `${position.quantity} uds a $${position.avgEntryPrice}` : 'Ninguna'}
 
-Perfil de riesgo del inversor: ${user.riskProfile}
-Efectivo disponible: $${user.cashBalance.toFixed(2)} USD
-Posición abierta actual en ${asset.symbol}: ${position ? `${position.quantity} unidades a promedio $${position.avgEntryPrice}` : 'Ninguna'}
-
-Genera una recomendación accionable analizando el contexto de la bolsa ${scopeText} y de ${asset.symbol}, indicando acción (COMPRAR, VENDER o ESPERAR), nivel de confianza (0-100), precio de entrada, stop-loss, take-profit, ratio riesgo/beneficio, porcentaje sugerido de capital y 3 a 4 pasos concretos de cómo ejecutar la orden en un broker (tipo de orden, colocación de stop-loss y gestión de riesgo).`;
+Responde EXCLUSIVAMENTE en español con un único objeto JSON válido (sin texto adicional fuera del JSON) con esta estructura exacta:
+{
+  "action": "COMPRAR" | "VENDER" | "ESPERAR",
+  "confidence": número entre 10 y 99,
+  "entryPrice": número cercano al precio en vivo (${asset.price}),
+  "stopLoss": número realista de protección,
+  "takeProfit": número objetivo realista,
+  "riskReward": "1:X.X",
+  "suggestedAllocationPct": número entre 1 y 25,
+  "macroContext": "Resumen breve de 2 frases con los problemas mundiales, decisiones económicas o noticias reales encontradas hoy en Internet que impactan este activo.",
+  "thesis": "Explicación honesta y fundamentada combinando macro mundial + análisis técnico.",
+  "brokerSteps": ["Paso 1...", "Paso 2...", "Paso 3..."],
+  "riskWarning": "Advertencia objetiva de riesgo."
+}`;
 
     try {
       const response = await ai.models.generateContent({
@@ -1887,66 +2050,51 @@ Genera una recomendación accionable analizando el contexto de la bolsa ${scopeT
         contents: prompt,
         config: {
           systemInstruction:
-            'Responde únicamente JSON válido en español profesional financiero. No prometas retornos garantizados.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              action: { type: Type.STRING, description: 'COMPRAR, VENDER o ESPERAR' },
-              confidence: { type: Type.NUMBER, description: 'Porcentaje de confianza entre 0 y 100' },
-              entryPrice: { type: Type.NUMBER },
-              stopLoss: { type: Type.NUMBER },
-              takeProfit: { type: Type.NUMBER },
-              riskReward: { type: Type.STRING, description: 'Ej. 1:2.3' },
-              suggestedAllocationPct: { type: Type.NUMBER },
-              thesis: { type: Type.STRING },
-              brokerSteps: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-              },
-              riskWarning: { type: Type.STRING },
-            },
-            required: [
-              'action',
-              'confidence',
-              'entryPrice',
-              'stopLoss',
-              'takeProfit',
-              'riskReward',
-              'suggestedAllocationPct',
-              'thesis',
-              'brokerSteps',
-              'riskWarning',
-            ],
-          },
+            'Eres un analista financiero verídico. Consulta Google Search para noticias actuales de economía y geopolítica mundial antes de responder. Responde solo un objeto JSON válido en español. No inventes eventos ni prometas ganancias seguras.',
+          tools: [{ googleSearch: {} }],
         },
       });
 
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as Omit<
-        AIRecommendation,
-        'symbol' | 'generatedAt'
-      >;
+      const sources = extractGroundingSources(response);
+      const parsed = extractJsonObject(response.text ?? '');
+      if (!parsed) {
+        throw new Error('La respuesta de IA no incluyó un bloque JSON válido.');
+      }
+
+      const rawAction = String(parsed.action || '').toUpperCase();
+      const action: AIRecommendation['action'] =
+        rawAction === 'COMPRAR' || rawAction === 'VENDER' ? rawAction : 'ESPERAR';
+
       const recommendation: AIRecommendation = {
         symbol: asset.symbol,
-        action:
-          parsed.action === 'COMPRAR' || parsed.action === 'VENDER' ? parsed.action : 'ESPERAR',
+        action,
         confidence: Math.min(99, Math.max(10, Number(parsed.confidence) || 65)),
-        entryPrice: Number(parsed.entryPrice) || snap.suggestedEntry,
-        stopLoss: Number(parsed.stopLoss) || snap.suggestedStopLoss,
-        takeProfit: Number(parsed.takeProfit) || snap.suggestedTakeProfit,
-        riskReward: parsed.riskReward || '1:2.2',
+        entryPrice: Number(parsed.entryPrice) > 0 ? Number(parsed.entryPrice) : snap.suggestedEntry,
+        stopLoss: Number(parsed.stopLoss) > 0 ? Number(parsed.stopLoss) : snap.suggestedStopLoss,
+        takeProfit: Number(parsed.takeProfit) > 0 ? Number(parsed.takeProfit) : snap.suggestedTakeProfit,
+        riskReward: typeof parsed.riskReward === 'string' && parsed.riskReward ? parsed.riskReward : '1:2.2',
         suggestedAllocationPct: Math.min(35, Math.max(1, Number(parsed.suggestedAllocationPct) || 5)),
-        thesis: parsed.thesis || snap.reasons.join(' '),
+        macroContext:
+          typeof parsed.macroContext === 'string' && parsed.macroContext.trim()
+            ? parsed.macroContext.trim()
+            : undefined,
+        thesis:
+          typeof parsed.thesis === 'string' && parsed.thesis.trim()
+            ? parsed.thesis.trim()
+            : snap.reasons.join(' '),
         brokerSteps:
           Array.isArray(parsed.brokerSteps) && parsed.brokerSteps.length > 0
-            ? parsed.brokerSteps
+            ? parsed.brokerSteps.map((s) => String(s))
             : [
-                'Selecciona orden Límite en tu broker para evitar deslizamiento.',
-                'Configura el Stop-Loss inmediatamente al enviar la orden.',
+                'Verifica el spread Bid/Ask actual antes de confirmar en Capital.com.',
+                'Configura el Stop-Loss y Take-Profit sugeridos en la boleta.',
               ],
         riskWarning:
-          parsed.riskWarning ||
-          'El trading bursátil conlleva riesgo de pérdida. Valida tu tamaño de posición antes de operar.',
+          typeof parsed.riskWarning === 'string' && parsed.riskWarning.trim()
+            ? parsed.riskWarning.trim()
+            : 'El mercado financiero conlleva riesgo real de pérdida por noticias macro imprevistas.',
+        sources,
+        modeUsed: 'AI_WEB',
         generatedAt: Date.now(),
       };
       res.json({ recommendation });
@@ -1959,6 +2107,136 @@ Genera una recomendación accionable analizando el contexto de la bolsa ${scopeT
           : 502;
       res.status(status).json({
         error: `Error del asesor IA: ${msg}`,
+      });
+    }
+  });
+
+  // Batch AI + Internet World News evaluation for Watchlist / Favorite Cards
+  app.post('/api/ai/scan-favorites', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.auth!.user;
+    const { symbols, timeframe } = req.body as {
+      symbols?: unknown;
+      timeframe?: Timeframe;
+    };
+    const tf: Timeframe =
+      timeframe && ['1m', '5m', '15m', '1H', '1D'].includes(timeframe) ? timeframe : '1H';
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error:
+          'Clave GEMINI_API_KEY no configurada en el servidor. Configúrala para evaluar tus divisas y activos con IA y noticias mundiales.',
+      });
+      return;
+    }
+
+    await syncMarketForUser(user);
+
+    const requested = Array.isArray(symbols)
+      ? symbols.filter((s): s is string => typeof s === 'string').map((s) => s.trim())
+      : user.favoriteSymbols && user.favoriteSymbols.length > 0
+        ? user.favoriteSymbols
+        : ['BTC-USD', 'EUR/USD', 'GBP/USD', 'USD/JPY', 'XAU/USD', 'NVDA'];
+
+    const targetAssets = requested
+      .map((sym) => market.getAsset(sym))
+      .filter((a): a is NonNullable<typeof a> => Boolean(a))
+      .slice(0, 6);
+
+    if (targetAssets.length === 0) {
+      res.status(400).json({ error: 'No se encontraron símbolos válidos para evaluar.' });
+      return;
+    }
+
+    const snapshotsSummary = targetAssets
+      .map((a) => {
+        const candles = market.getCandles(a.symbol, tf, 90);
+        const snap = computeTechnicalSnapshot(candles);
+        return `- ${a.symbol} (${a.name}, ${a.dataSource}): Precio $${a.price.toFixed(a.decimals)}, Var24h ${a.changePct}%, RSI ${snap.rsi14?.toFixed(1) ?? 'N/D'}, Tendencia ${snap.trend}, SL ref $${snap.suggestedStopLoss.toFixed(a.decimals)}, TP ref $${snap.suggestedTakeProfit.toFixed(a.decimals)}`;
+      })
+      .join('\n');
+
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const prompt = `Fecha actual: ${todayStr}.
+Usa Google Search para revisar las noticias económicas y geopolíticas mundiales reales de HOY en Internet (bancos centrales, dólar, conflictos, inflación, regulación cripto, bolsas globales) y evalúa honestamente si conviene COMPRAR, VENDER o ESPERAR en estos activos en temporalidad ${tf}:
+
+${snapshotsSummary}
+
+Responde EXCLUSIVAMENTE con un objeto JSON válido con la clave "verdicts", donde cada clave es el símbolo exacto del activo:
+{
+  "verdicts": {
+    "SIMBOLO": {
+      "action": "COMPRAR" | "VENDER" | "ESPERAR",
+      "confidence": número 10..99,
+      "macroReason": "1 frase concreta citando la noticia mundial o factor técnico real que justifica la señal.",
+      "stopLoss": número,
+      "takeProfit": número
+    }
+  }
+}`;
+
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          systemInstruction:
+            'Analiza de forma verídica usando Google Search para eventos mundiales actuales e indicadores en vivo. Devuelve únicamente JSON válido en español.',
+          tools: [{ googleSearch: {} }],
+        },
+      });
+
+      const sources = extractGroundingSources(response);
+      const parsed = extractJsonObject(response.text ?? '');
+      const rawVerdicts =
+        parsed && parsed.verdicts && typeof parsed.verdicts === 'object'
+          ? (parsed.verdicts as Record<string, Record<string, unknown>>)
+          : {};
+
+      const now = Date.now();
+      const verdicts: Record<string, CardAIVerdict> = {};
+      for (const a of targetAssets) {
+        const entry = rawVerdicts[a.symbol];
+        if (!entry) continue;
+        const rawAct = String(entry.action || '').toUpperCase();
+        const action: CardAIVerdict['action'] =
+          rawAct === 'COMPRAR' || rawAct === 'VENDER' ? rawAct : 'ESPERAR';
+        const slNum = Number(entry.stopLoss);
+        const tpNum = Number(entry.takeProfit);
+        const validSl =
+          Number.isFinite(slNum) && slNum > a.price * 0.45 && slNum < a.price * 1.8
+            ? Number(slNum.toFixed(a.decimals))
+            : undefined;
+        const validTp =
+          Number.isFinite(tpNum) && tpNum > a.price * 0.45 && tpNum < a.price * 1.8
+            ? Number(tpNum.toFixed(a.decimals))
+            : undefined;
+
+        verdicts[a.symbol] = {
+          symbol: a.symbol,
+          action,
+          confidence: Math.min(99, Math.max(10, Number(entry.confidence) || 65)),
+          macroReason:
+            typeof entry.macroReason === 'string' && entry.macroReason.trim()
+              ? entry.macroReason.trim()
+              : 'Evaluado con noticias globales e indicadores en vivo.',
+          stopLoss: validSl,
+          takeProfit: validTp,
+          sources,
+          updatedAt: now,
+        };
+      }
+
+      res.json({ verdicts, sources, generatedAt: now });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Error al evaluar favoritos con IA.';
+      const status = msg.includes('403') || msg.includes('PERMISSION_DENIED')
+        ? 403
+        : msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')
+          ? 429
+          : 502;
+      res.status(status).json({
+        error: `Error evaluando mercado con IA: ${msg}`,
       });
     }
   });

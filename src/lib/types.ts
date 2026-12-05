@@ -10,8 +10,11 @@ export interface Asset {
   dataSource:
     | 'Capital.com Demo'
     | 'Capital.com Live'
+    | 'Mercado en Vivo'
     | 'Simulador';
   price: number;
+  bid?: number;
+  offer?: number;
   open24h: number;
   high24h: number;
   low24h: number;
@@ -311,9 +314,15 @@ export interface UserSecurityProfile {
   riskProfile: 'Conservador' | 'Moderado' | 'Agresivo';
   theme: 'dark' | 'light';
   autoSignalsEnabled?: boolean;
+  aiAnalysisEnabled?: boolean;
   favoriteSymbols?: string[];
   refreshIntervalSec?: 2 | 5;
   tradingRules?: TradingRulesConfig;
+}
+
+export interface GroundingSourceLink {
+  title: string;
+  uri: string;
 }
 
 export interface AIRecommendation {
@@ -325,10 +334,24 @@ export interface AIRecommendation {
   takeProfit: number;
   riskReward: string;
   suggestedAllocationPct: number;
+  macroContext?: string;
   thesis: string;
   brokerSteps: string[];
   riskWarning: string;
+  sources?: GroundingSourceLink[];
+  modeUsed?: 'AI_WEB' | 'CLASSIC';
   generatedAt: number;
+}
+
+export interface CardAIVerdict {
+  symbol: string;
+  action: 'COMPRAR' | 'VENDER' | 'ESPERAR';
+  confidence: number;
+  macroReason: string;
+  stopLoss?: number;
+  takeProfit?: number;
+  sources?: GroundingSourceLink[];
+  updatedAt: number;
 }
 
 export interface WorkspaceState {

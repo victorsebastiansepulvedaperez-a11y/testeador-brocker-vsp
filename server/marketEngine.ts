@@ -316,7 +316,123 @@ export class MarketEngine {
     ];
   }
 
-  private _unusedSyncPlaceholder?: never;
+  private lastPublicFallbackAt = 0;
+  private inFlightPublicFallback: Promise<boolean> | null = null;
+
+  public async syncLivePublicFallbackQuotes(skipSymbols = new Set<string>()): Promise<boolean> {
+    if (this.inFlightPublicFallback) {
+      return this.inFlightPublicFallback;
+    }
+    if (Date.now() - this.lastPublicFallbackAt < 6_000) {
+      return false;
+    }
+
+    const runner = (async () => {
+      this.lastPublicFallbackAt = Date.now();
+      const quotes: Array<{
+        symbol: string;
+        price: number;
+        high?: number;
+        low?: number;
+        changePct?: number;
+      }> = [];
+
+      const fetchWithTimeout = async (url: string, ms = 3200) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), ms);
+        try {
+          const res = await fetch(url, {
+            signal: controller.signal,
+            headers: { 'User-Agent': 'Mozilla/5.0' },
+          });
+          if (!res.ok) return null;
+          return (await res.json()) as unknown;
+        } catch {
+          return null;
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+
+      // 1. Live Crypto spot via Coinbase public endpoint (never Binance)
+      const cryptoSymbols = ['BTC-USD', 'ETH-USD', 'SOL-USD'].filter((s) => !skipSymbols.has(s));
+      const cryptoResults = await Promise.allSettled(
+        cryptoSymbols.map(async (sym) => {
+          const data = (await fetchWithTimeout(
+            `https://api.coinbase.com/v2/prices/${encodeURIComponent(sym)}/spot`,
+          )) as { data?: { amount?: string } } | null;
+          const price = Number(data?.data?.amount);
+          if (Number.isFinite(price) && price > 0) {
+            return { symbol: sym, price };
+          }
+          return null;
+        }),
+      );
+      for (const r of cryptoResults) {
+        if (r.status === 'fulfilled' && r.value) quotes.push(r.value);
+      }
+
+      // 2. Live FX / Gold / Stocks / BNB fallback via Yahoo Finance chart meta
+      const yahooPairs: Array<[string, string]> = [
+        ['EUR/USD', 'EURUSD=X'],
+        ['GBP/USD', 'GBPUSD=X'],
+        ['USD/JPY', 'USDJPY=X'],
+        ['XAU/USD', 'GC=F'],
+        ['BNB-USD', 'BNB-USD'],
+        ['NVDA', 'NVDA'],
+        ['AAPL', 'AAPL'],
+        ['MSFT', 'MSFT'],
+        ['SPY', 'SPY'],
+      ];
+      const missingYahoo = yahooPairs.filter(([sym]) => !skipSymbols.has(sym));
+      const yahooResults = await Promise.allSettled(
+        missingYahoo.map(async ([sym, ticker]) => {
+          const data = (await fetchWithTimeout(
+            `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=5m&range=1d`,
+          )) as {
+            chart?: {
+              result?: Array<{
+                meta?: {
+                  regularMarketPrice?: number;
+                  chartPreviousClose?: number;
+                  regularMarketDayHigh?: number;
+                  regularMarketDayLow?: number;
+                };
+              }>;
+            };
+          } | null;
+          const meta = data?.chart?.result?.[0]?.meta;
+          const price = Number(meta?.regularMarketPrice);
+          const prev = Number(meta?.chartPreviousClose);
+          if (!Number.isFinite(price) || price <= 0) return null;
+          const changePct =
+            Number.isFinite(prev) && prev > 0 ? ((price - prev) / prev) * 100 : undefined;
+          return {
+            symbol: sym,
+            price,
+            high: Number.isFinite(Number(meta?.regularMarketDayHigh))
+              ? Number(meta?.regularMarketDayHigh)
+              : undefined,
+            low: Number.isFinite(Number(meta?.regularMarketDayLow))
+              ? Number(meta?.regularMarketDayLow)
+              : undefined,
+            changePct,
+          };
+        }),
+      );
+      for (const r of yahooResults) {
+        if (r.status === 'fulfilled' && r.value) quotes.push(r.value);
+      }
+
+      if (quotes.length === 0) return false;
+      return this.applyExternalMarketQuotes(quotes, 'Mercado en Vivo');
+    })().finally(() => {
+      this.inFlightPublicFallback = null;
+    });
+
+    this.inFlightPublicFallback = runner;
+    return runner;
+  }
 
   public setExternalCandles(
     symbol: string,
@@ -369,7 +485,15 @@ export class MarketEngine {
   }
 
   public applyExternalMarketQuotes(
-    quotes: Array<{ symbol: string; price: number; high?: number; low?: number; changePct?: number }>,
+    quotes: Array<{
+      symbol: string;
+      price: number;
+      bid?: number;
+      offer?: number;
+      high?: number;
+      low?: number;
+      changePct?: number;
+    }>,
     dataSource: Asset['dataSource'],
   ): boolean {
     let updatedAny = false;
@@ -378,13 +502,17 @@ export class MarketEngine {
       const asset = this.assets.get(q.symbol);
       if (!asset) continue;
 
+      const prevSource = asset.dataSource;
       const nextPrice = Number(q.price.toFixed(asset.decimals));
       asset.price = nextPrice;
+      if (q.bid && q.bid > 0) asset.bid = Number(q.bid.toFixed(asset.decimals));
+      if (q.offer && q.offer > 0) asset.offer = Number(q.offer.toFixed(asset.decimals));
       asset.dataSource = dataSource;
       if (q.high && q.high > 0) asset.high24h = Number(q.high.toFixed(asset.decimals));
       if (q.low && q.low > 0) asset.low24h = Number(q.low.toFixed(asset.decimals));
       if (typeof q.changePct === 'number' && Number.isFinite(q.changePct)) {
         asset.changePct = Number(q.changePct.toFixed(2));
+        asset.open24h = Number((nextPrice / (1 + asset.changePct / 100)).toFixed(asset.decimals));
       }
 
       const tfMap = this.candles.get(q.symbol);
@@ -392,7 +520,7 @@ export class MarketEngine {
         const tail = list[list.length - 1];
         if (!tail) return;
         const diffRatio = tail.close > 0 ? Math.abs(tail.close - nextPrice) / nextPrice : 0;
-        if (diffRatio > 0.08 && tail.close > 0) {
+        if ((prevSource === 'Simulador' || diffRatio > 0.015) && tail.close > 0) {
           const factor = nextPrice / tail.close;
           for (const c of list) {
             c.open = Number((c.open * factor).toFixed(asset.decimals));

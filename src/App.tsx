@@ -29,6 +29,7 @@ import type {
   CapitalLiveSnapshot,
   CapitalPosition,
   CapitalWorkingOrder,
+  CardAIVerdict,
   ExchangeConnection,
   NewsItem,
   OrderSide,
@@ -99,6 +100,34 @@ const EMPTY_SNAPSHOT: TechnicalSnapshot = {
   reasons: [],
 };
 
+interface StoredUserPrefs {
+  favoriteSymbols?: string[];
+  refreshIntervalSec?: 2 | 5;
+  tradingRules?: TradingRulesConfig;
+  aiAnalysisEnabled?: boolean;
+}
+
+const PREFS_KEY_PREFIX = 'vertice_prefs_v1:';
+
+function readLocalPrefs(email?: string): StoredUserPrefs | null {
+  if (typeof window === 'undefined' || !email) return null;
+  try {
+    const raw = window.localStorage.getItem(`${PREFS_KEY_PREFIX}${email.toLowerCase()}`);
+    return raw ? (JSON.parse(raw) as StoredUserPrefs) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalPrefs(email: string | undefined, prefs: StoredUserPrefs): void {
+  if (typeof window === 'undefined' || !email) return;
+  try {
+    window.localStorage.setItem(`${PREFS_KEY_PREFIX}${email.toLowerCase()}`, JSON.stringify(prefs));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('terminal');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -143,6 +172,29 @@ export default function App() {
     >
   >({});
   const [closeAllBusy, setCloseAllBusy] = useState(false);
+  const [cardAiVerdicts, setCardAiVerdicts] = useState<Record<string, CardAIVerdict>>({});
+  const [aiScanBusy, setAiScanBusy] = useState(false);
+
+  const latestPrefsRef = useRef<{ email: string; prefs: StoredUserPrefs } | null>(null);
+  const preserveClientPrefs = useCallback((ws: WorkspaceState): WorkspaceState => {
+    const active = latestPrefsRef.current;
+    if (!active || active.email.toLowerCase() !== ws.user.email.toLowerCase()) {
+      return ws;
+    }
+    return {
+      ...ws,
+      user: {
+        ...ws.user,
+        favoriteSymbols: active.prefs.favoriteSymbols ?? ws.user.favoriteSymbols,
+        refreshIntervalSec: active.prefs.refreshIntervalSec ?? ws.user.refreshIntervalSec,
+        tradingRules: active.prefs.tradingRules ?? ws.user.tradingRules,
+        aiAnalysisEnabled:
+          typeof active.prefs.aiAnalysisEnabled === 'boolean'
+            ? active.prefs.aiAnalysisEnabled
+            : ws.user.aiAnalysisEnabled,
+      },
+    };
+  }, []);
 
   const refreshIntervalSec: 2 | 5 = workspace?.user.refreshIntervalSec === 5 ? 5 : 2;
   const refreshIntervalRef = useRef<2 | 5>(2);
@@ -419,7 +471,7 @@ export default function App() {
           } else if (msg.event === 'market:signals') {
             setSignals(msg.data as AssetSignal[]);
           } else if (msg.event === 'workspace:sync') {
-            setWorkspace(msg.data as WorkspaceState);
+            setWorkspace(preserveClientPrefs(msg.data as WorkspaceState));
           } else if (msg.event === 'notification:new') {
             const notif = msg.data as AppNotification;
             setLiveToast(notif);
@@ -509,39 +561,69 @@ export default function App() {
     setWorkspace(res.workspace);
   };
 
+  const saveAndSyncPrefs = async (
+    patch: Partial<StoredUserPrefs>,
+  ) => {
+    if (workspace) {
+      const merged: StoredUserPrefs = {
+        favoriteSymbols: patch.favoriteSymbols ?? workspace.user.favoriteSymbols ?? DEFAULT_FAVORITE_SYMBOLS,
+        refreshIntervalSec: patch.refreshIntervalSec ?? (workspace.user.refreshIntervalSec === 5 ? 5 : 2),
+        tradingRules: patch.tradingRules ?? workspace.user.tradingRules ?? DEFAULT_TRADING_RULES,
+        aiAnalysisEnabled:
+          typeof patch.aiAnalysisEnabled === 'boolean'
+            ? patch.aiAnalysisEnabled
+            : (workspace.user.aiAnalysisEnabled ?? true),
+      };
+      latestPrefsRef.current = { email: workspace.user.email, prefs: merged };
+      writeLocalPrefs(workspace.user.email, merged);
+      setWorkspace((prev) =>
+        prev
+          ? {
+              ...prev,
+              user: {
+                ...prev.user,
+                ...merged,
+              },
+            }
+          : prev,
+      );
+    }
+
+    const res = await apiFetch<{ workspace: WorkspaceState }>('/api/user/preferences', {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    });
+    const finalWs = preserveClientPrefs(res.workspace);
+    setWorkspace(finalWs);
+  };
+
   const handleToggleAutoSignals = async (autoSignalsEnabled: boolean) => {
     const res = await apiFetch<{ workspace: WorkspaceState }>('/api/user/preferences', {
       method: 'POST',
       body: JSON.stringify({ autoSignalsEnabled }),
     });
-    setWorkspace(res.workspace);
+    setWorkspace(preserveClientPrefs(res.workspace));
+  };
+
+  const handleToggleAiAnalysis = async (aiAnalysisEnabled: boolean) => {
+    await saveAndSyncPrefs({ aiAnalysisEnabled });
   };
 
   const handleToggleFavorite = async (symbol: string) => {
     const current = workspace?.user.favoriteSymbols ?? DEFAULT_FAVORITE_SYMBOLS;
     const exists = current.includes(symbol);
     const next = exists ? current.filter((s) => s !== symbol) : [...current, symbol];
-    const res = await apiFetch<{ workspace: WorkspaceState }>('/api/user/preferences', {
-      method: 'POST',
-      body: JSON.stringify({ favoriteSymbols: next }),
-    });
-    setWorkspace(res.workspace);
+    await saveAndSyncPrefs({ favoriteSymbols: next });
   };
 
   const handleChangeRefreshInterval = async (sec: 2 | 5) => {
-    const res = await apiFetch<{ workspace: WorkspaceState }>('/api/user/preferences', {
-      method: 'POST',
-      body: JSON.stringify({ refreshIntervalSec: sec }),
-    });
-    setWorkspace(res.workspace);
+    await saveAndSyncPrefs({ refreshIntervalSec: sec });
   };
 
   const handleUpdateTradingRules = async (partial: Partial<TradingRulesConfig>) => {
-    const res = await apiFetch<{ workspace: WorkspaceState }>('/api/user/preferences', {
-      method: 'POST',
-      body: JSON.stringify({ tradingRules: partial }),
-    });
-    setWorkspace(res.workspace);
+    const base = workspace?.user.tradingRules ?? DEFAULT_TRADING_RULES;
+    const nextRules: TradingRulesConfig = { ...base, ...partial };
+    await saveAndSyncPrefs({ tradingRules: nextRules });
   };
 
   const capitalConnector = useMemo(
@@ -560,6 +642,7 @@ export default function App() {
       setCapitalSyncing(true);
       try {
         const query = `?exchangeId=${encodeURIComponent(targetId)}&autoGuard=1`;
+        const rulesHeader = latestPrefsRef.current?.prefs.tradingRules;
         const res = await apiFetch<
           | (Omit<CapitalLiveSnapshot, 'syncedAt'> & {
               needsReconnect?: false;
@@ -583,7 +666,9 @@ export default function App() {
               }>;
             })
           | { needsReconnect: true; error: string }
-        >(`/api/capital/account${query}`);
+        >(`/api/capital/account${query}`, {
+          headers: rulesHeader ? { 'x-trading-rules': JSON.stringify(rulesHeader) } : undefined,
+        });
 
         if ('needsReconnect' in res && res.needsReconnect) {
           setCapitalSnapshot(null);
@@ -613,7 +698,7 @@ export default function App() {
         };
 
         if (typedRes.workspace) {
-          setWorkspace(typedRes.workspace);
+          setWorkspace(preserveClientPrefs(typedRes.workspace));
         }
         if (typedRes.guardStatuses) {
           setGuardStatuses(typedRes.guardStatuses);
@@ -707,9 +792,14 @@ export default function App() {
             peakUsd: number;
           }
         >;
-      }>('/api/risk/evaluate', { method: 'POST' })
+      }>('/api/risk/evaluate', {
+        method: 'POST',
+        body: JSON.stringify({
+          tradingRules: latestPrefsRef.current?.prefs.tradingRules,
+        }),
+      })
         .then((res) => {
-          setWorkspace(res.workspace);
+          setWorkspace(preserveClientPrefs(res.workspace));
           setGuardStatuses((prev) => ({ ...prev, ...res.guardStatuses }));
           if (res.closedEvents.length > 0) {
             const ev = res.closedEvents[0];
@@ -737,6 +827,7 @@ export default function App() {
     refreshIntervalSec,
     apiFetch,
     playSignalChime,
+    preserveClientPrefs,
   ]);
 
   const handleExecuteOrder = async (payload: {
@@ -750,11 +841,18 @@ export default function App() {
     exchange?: string;
     exchangeId?: string;
   }) => {
+    const activeRules =
+      latestPrefsRef.current?.prefs.tradingRules ??
+      workspace?.user.tradingRules ??
+      DEFAULT_TRADING_RULES;
     const res = await apiFetch<{ workspace: WorkspaceState }>('/api/orders', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        ...payload,
+        tradingRules: activeRules,
+      }),
     });
-    setWorkspace(res.workspace);
+    setWorkspace(preserveClientPrefs(res.workspace));
     if (capitalConnectorId) {
       void refreshCapitalSnapshot(capitalConnectorId);
     }
@@ -817,6 +915,22 @@ export default function App() {
       body: JSON.stringify({ symbol, timeframe: tf, marketScope }),
     });
     return res.recommendation;
+  };
+
+  const handleScanFavoritesWithAI = async (symbols: string[], tf: Timeframe) => {
+    setAiScanBusy(true);
+    try {
+      const res = await apiFetch<{
+        verdicts: Record<string, CardAIVerdict>;
+      }>('/api/ai/scan-favorites', {
+        method: 'POST',
+        body: JSON.stringify({ symbols, timeframe: tf }),
+      });
+      setCardAiVerdicts((prev) => ({ ...prev, ...res.verdicts }));
+      return res.verdicts;
+    } finally {
+      setAiScanBusy(false);
+    }
   };
 
   const handleSetup2FA = async () => {
@@ -1005,13 +1119,47 @@ export default function App() {
         platform: meta.platform,
       }),
     });
+    const hydrateAuthenticatedWorkspace = (ws: WorkspaceState): WorkspaceState => {
+      const saved = readLocalPrefs(ws.user.email);
+      if (saved) {
+        const mergedWs: WorkspaceState = {
+          ...ws,
+          user: {
+            ...ws.user,
+            favoriteSymbols: saved.favoriteSymbols ?? ws.user.favoriteSymbols,
+            refreshIntervalSec: saved.refreshIntervalSec ?? ws.user.refreshIntervalSec,
+            tradingRules: saved.tradingRules ?? ws.user.tradingRules,
+            aiAnalysisEnabled:
+              typeof saved.aiAnalysisEnabled === 'boolean'
+                ? saved.aiAnalysisEnabled
+                : ws.user.aiAnalysisEnabled,
+          },
+        };
+        latestPrefsRef.current = { email: ws.user.email, prefs: saved };
+        void apiFetch<{ workspace: WorkspaceState }>('/api/user/preferences', {
+          method: 'POST',
+          body: JSON.stringify(saved),
+        }).catch(() => {});
+        return mergedWs;
+      }
+      const initialPrefs: StoredUserPrefs = {
+        favoriteSymbols: ws.user.favoriteSymbols ?? DEFAULT_FAVORITE_SYMBOLS,
+        refreshIntervalSec: ws.user.refreshIntervalSec === 5 ? 5 : 2,
+        tradingRules: ws.user.tradingRules ?? DEFAULT_TRADING_RULES,
+        aiAnalysisEnabled: ws.user.aiAnalysisEnabled ?? true,
+      };
+      latestPrefsRef.current = { email: ws.user.email, prefs: initialPrefs };
+      writeLocalPrefs(ws.user.email, initialPrefs);
+      return ws;
+    };
+
     tokenRef.current = res.token;
     deviceIdRef.current = res.deviceId;
     setNeedsSetup(false);
     setEnvControlled(Boolean(res.envControlled));
     setIsServerless(Boolean(res.serverless));
     setToken(res.token);
-    setWorkspace(res.workspace);
+    setWorkspace(hydrateAuthenticatedWorkspace(res.workspace));
     await loadAuthenticatedMarketData();
   };
 
@@ -1037,12 +1185,46 @@ export default function App() {
     });
     if (res.requires2FA) return { requires2FA: true };
     if (res.token && res.workspace) {
+      const saved = readLocalPrefs(res.workspace.user.email);
+      let wsToUse = res.workspace;
+      if (saved) {
+        wsToUse = {
+          ...res.workspace,
+          user: {
+            ...res.workspace.user,
+            favoriteSymbols: saved.favoriteSymbols ?? res.workspace.user.favoriteSymbols,
+            refreshIntervalSec: saved.refreshIntervalSec ?? res.workspace.user.refreshIntervalSec,
+            tradingRules: saved.tradingRules ?? res.workspace.user.tradingRules,
+            aiAnalysisEnabled:
+              typeof saved.aiAnalysisEnabled === 'boolean'
+                ? saved.aiAnalysisEnabled
+                : res.workspace.user.aiAnalysisEnabled,
+          },
+        };
+        latestPrefsRef.current = { email: res.workspace.user.email, prefs: saved };
+      } else {
+        const initialPrefs: StoredUserPrefs = {
+          favoriteSymbols: res.workspace.user.favoriteSymbols ?? DEFAULT_FAVORITE_SYMBOLS,
+          refreshIntervalSec: res.workspace.user.refreshIntervalSec === 5 ? 5 : 2,
+          tradingRules: res.workspace.user.tradingRules ?? DEFAULT_TRADING_RULES,
+          aiAnalysisEnabled: res.workspace.user.aiAnalysisEnabled ?? true,
+        };
+        latestPrefsRef.current = { email: res.workspace.user.email, prefs: initialPrefs };
+        writeLocalPrefs(res.workspace.user.email, initialPrefs);
+      }
+
       tokenRef.current = res.token;
       if (res.deviceId) deviceIdRef.current = res.deviceId;
       setEnvControlled(Boolean(res.envControlled));
       setIsServerless(Boolean(res.serverless));
       setToken(res.token);
-      setWorkspace(res.workspace);
+      setWorkspace(wsToUse);
+      if (saved) {
+        void apiFetch<{ workspace: WorkspaceState }>('/api/user/preferences', {
+          method: 'POST',
+          body: JSON.stringify(saved),
+        }).catch(() => {});
+      }
       await loadAuthenticatedMarketData();
     }
     return {};
@@ -1438,18 +1620,23 @@ export default function App() {
                   exchanges={workspace.exchanges}
                   riskProfile={workspace.user.riskProfile}
                   autoSignalsEnabled={workspace.user.autoSignalsEnabled ?? true}
+                  aiAnalysisEnabled={workspace.user.aiAnalysisEnabled ?? true}
                   favoriteSymbols={workspace.user.favoriteSymbols ?? DEFAULT_FAVORITE_SYMBOLS}
                   refreshIntervalSec={refreshIntervalSec}
                   tradingRules={workspace.user.tradingRules ?? DEFAULT_TRADING_RULES}
                   guardStatuses={guardStatuses}
                   closeAllBusy={closeAllBusy}
                   soundAlerts={soundAlerts}
+                  cardAiVerdicts={cardAiVerdicts}
+                  aiScanBusy={aiScanBusy}
                   onToggleAutoSignals={handleToggleAutoSignals}
+                  onToggleAiAnalysis={handleToggleAiAnalysis}
                   onToggleSoundAlerts={() => setSoundAlerts((v) => !v)}
                   onToggleFavorite={handleToggleFavorite}
                   onChangeRefreshInterval={handleChangeRefreshInterval}
                   onUpdateTradingRules={handleUpdateTradingRules}
                   onCloseAllPositions={handleCloseAllPositions}
+                  onScanFavoritesWithAI={handleScanFavoritesWithAI}
                   pushPermission={pushNotifications.permission}
                   swState={pushNotifications.swState}
                   pushBusy={pushNotifications.busy}
