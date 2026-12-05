@@ -2,8 +2,6 @@ import React, { useMemo, useState } from 'react';
 import { ArrowDownLeft, ArrowUpRight, Plus, RefreshCw, ShieldCheck, Trash2, Wallet } from 'lucide-react';
 import type {
   Asset,
-  BinanceBalance,
-  BinanceOpenOrder,
   CapitalAccountSummary,
   CapitalLiveSnapshot,
   CapitalPosition,
@@ -13,7 +11,7 @@ import type {
   OrderType,
   PortfolioPosition,
 } from '../lib/types';
-import { formatCurrency, formatDateTime, formatPct, formatPrice, formatTimeOnly } from '../utils/format';
+import { formatCurrency, formatPct, formatPrice, formatTimeOnly } from '../utils/format';
 
 interface PortfolioViewProps {
   assets: Asset[];
@@ -23,6 +21,8 @@ interface PortfolioViewProps {
   capitalSnapshot: CapitalLiveSnapshot | null;
   capitalSyncError: string | null;
   capitalSyncing: boolean;
+  refreshIntervalSec?: 2 | 5;
+  closeAllBusy?: boolean;
   onOpenAssetInTerminal: (symbol: string) => void;
   onExecuteOrder: (payload: {
     symbol: string;
@@ -45,18 +45,7 @@ interface PortfolioViewProps {
     workingOrders: CapitalWorkingOrder[];
   }>;
   onCloseCapitalPosition: (dealId: string, exchangeId?: string) => Promise<void>;
-  onFetchBinanceAccount: (exchangeId?: string) => Promise<{
-    exchange: {
-      id: string;
-      label: string;
-      mode: 'Paper' | 'Live';
-      maskedKey: string;
-      lastSyncAt: number;
-    };
-    balances: BinanceBalance[];
-    openOrders: BinanceOpenOrder[];
-  }>;
-  onCancelBinanceOrder: (symbol: string, orderId: number, exchangeId?: string) => Promise<void>;
+  onCloseAllPositions: () => Promise<{ message: string }>;
   onOpenSecurity: () => void;
 }
 
@@ -68,13 +57,14 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({
   capitalSnapshot,
   capitalSyncError,
   capitalSyncing,
+  refreshIntervalSec = 2,
+  closeAllBusy = false,
   onOpenAssetInTerminal,
   onExecuteOrder,
   onFundsMove,
   onFetchCapitalAccount,
   onCloseCapitalPosition,
-  onFetchBinanceAccount,
-  onCancelBinanceOrder,
+  onCloseAllPositions,
   onOpenSecurity,
 }) => {
   const [fundsMode, setFundsMode] = useState<'DEPOSIT' | 'WITHDRAW' | null>(null);
@@ -82,6 +72,7 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({
   const [notes, setNotes] = useState('');
   const [fundsError, setFundsError] = useState<string | null>(null);
   const [busySymbol, setBusySymbol] = useState<string | null>(null);
+  const [closeAllFeedback, setCloseAllFeedback] = useState<string | null>(null);
 
   const capitalExchanges = useMemo(
     () => exchanges.filter((e) => e.provider === 'Capital.com'),
@@ -137,50 +128,6 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({
     }
   };
 
-  const binanceExchanges = useMemo(
-    () => exchanges.filter((e) => e.provider === 'Binance'),
-    [exchanges],
-  );
-  const [selectedBinanceId, setSelectedBinanceId] = useState<string | undefined>(undefined);
-  const activeBinance = binanceExchanges.find((b) => b.id === selectedBinanceId) || binanceExchanges[0];
-
-  const [binanceBusy, setBinanceBusy] = useState(false);
-  const [binanceError, setBinanceError] = useState<string | null>(null);
-  const [binanceData, setBinanceData] = useState<{
-    exchange: { id: string; label: string; mode: 'Paper' | 'Live'; maskedKey: string; lastSyncAt: number };
-    balances: BinanceBalance[];
-    openOrders: BinanceOpenOrder[];
-  } | null>(null);
-
-  const handleSyncBinance = async () => {
-    if (!activeBinance) return;
-    setBinanceBusy(true);
-    setBinanceError(null);
-    try {
-      const res = await onFetchBinanceAccount(activeBinance.id);
-      setBinanceData(res);
-    } catch (err: unknown) {
-      setBinanceError(err instanceof Error ? err.message : 'No se pudo consultar Binance.');
-    } finally {
-      setBinanceBusy(false);
-    }
-  };
-
-  const handleCancelOrder = async (symbol: string, orderId: number) => {
-    if (!activeBinance) return;
-    setBinanceBusy(true);
-    setBinanceError(null);
-    try {
-      await onCancelBinanceOrder(symbol, orderId, activeBinance.id);
-      const res = await onFetchBinanceAccount(activeBinance.id);
-      setBinanceData(res);
-    } catch (err: unknown) {
-      setBinanceError(err instanceof Error ? err.message : 'No se pudo cancelar la orden.');
-    } finally {
-      setBinanceBusy(false);
-    }
-  };
-
   const enriched = useMemo(() => {
     return positions.map((pos) => {
       const live = assets.find((a) => a.symbol === pos.symbol);
@@ -204,6 +151,26 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({
   const totalMarketValue = enriched.reduce((acc, p) => acc + p.marketValue, 0);
   const totalEquity = cashBalance + totalMarketValue;
   const totalUnrealized = enriched.reduce((acc, p) => acc + p.unrealizedPnl, 0);
+  const totalOpenCount =
+    enriched.length +
+    (capitalData?.positions.length ?? 0) +
+    (capitalData?.workingOrders.length ?? 0);
+
+  const handleCloseAllNow = async () => {
+    setCloseAllFeedback(null);
+    try {
+      const res = await onCloseAllPositions();
+      setCloseAllFeedback(res.message);
+      if (activeCapital) {
+        const refreshed = await onFetchCapitalAccount(activeCapital.id);
+        setLocalCapitalData(refreshed);
+      }
+    } catch (err: unknown) {
+      setCloseAllFeedback(
+        err instanceof Error ? err.message : 'No se pudieron cerrar todas las posiciones.',
+      );
+    }
+  };
 
   const handleClosePosition = async (symbol: string, quantity: number, exchangeSource: string) => {
     setBusySymbol(symbol);
@@ -358,27 +325,46 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({
 
       {/* Open Positions Table */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-          <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-            Cartera en Tiempo Real
-          </h3>
-          <span className="text-xs text-slate-500 dark:text-slate-400">
-            Actualización continua por WebSocket
-          </span>
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+              Cartera en Tiempo Real
+            </h3>
+            <span className="text-xs text-slate-500 dark:text-slate-400">
+              Actualización automática cada {refreshIntervalSec}s
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={closeAllBusy || totalOpenCount === 0}
+            onClick={() => void handleCloseAllNow()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-50 px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors"
+          >
+            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+            {closeAllBusy
+              ? 'Cerrando todo...'
+              : `Cerrar / Cancelar Todas (${totalOpenCount})`}
+          </button>
         </div>
+
+        {closeAllFeedback && (
+          <div className="px-5 py-2.5 text-xs font-medium text-emerald-600 dark:text-emerald-400 border-b border-slate-200 dark:border-slate-800 bg-emerald-50/50 dark:bg-emerald-950/20">
+            {closeAllFeedback}
+          </div>
+        )}
 
         {enriched.length === 0 ? (
           <div className="p-10 text-center space-y-3">
             <Wallet className="w-8 h-8 mx-auto text-slate-400" aria-hidden="true" />
             <p className="text-sm text-slate-600 dark:text-slate-400">
-              No tienes posiciones abiertas actualmente.
+              No tienes posiciones abiertas actualmente en el simulador local.
             </p>
             <button
               type="button"
-              onClick={() => onOpenAssetInTerminal('NVDA')}
+              onClick={() => onOpenAssetInTerminal('EUR/USD')}
               className="rounded-lg bg-emerald-600 hover:bg-emerald-700 px-4 py-2 text-xs font-semibold text-white transition-colors"
             >
-              Explorar Terminal de Trading
+              Explorar Terminal de Divisas
             </button>
           </div>
         ) : (
@@ -535,7 +521,7 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({
           <div className="p-5 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-700 dark:text-emerald-300">
               <span className="font-semibold">
-                Sincronización automática activa (cada 5s) — compara este balance directo con tu app oficial de Capital.com
+                Sincronización automática activa (cada {refreshIntervalSec}s) — compara este balance directo con tu app oficial de Capital.com
               </span>
               {capitalSnapshot && (
                 <span className="font-mono text-slate-500 dark:text-slate-400">
@@ -623,146 +609,40 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({
                 </div>
               )}
             </div>
-          </div>
-        )}
-      </div>
-
-      {/* Binance Connected Account (Shown when Binance connector exists) */}
-      {activeBinance && (
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-              Cuenta Binance Spot (Demo Testnet / Real Live)
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              {activeBinance.label} · {activeBinance.mode === 'Paper' ? 'Binance Spot Testnet (Demo)' : 'Binance Live (Real)'} · {activeBinance.maskedKey}
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {binanceExchanges.length > 1 && (
-              <select
-                aria-label="Seleccionar cuenta Binance"
-                value={activeBinance?.id || ''}
-                onChange={(e) => setSelectedBinanceId(e.target.value)}
-                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-slate-900 dark:text-white"
-              >
-                {binanceExchanges.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.label} ({b.mode === 'Paper' ? 'Testnet' : 'Live'})
-                  </option>
-                ))}
-              </select>
-            )}
-            <button
-              type="button"
-              disabled={binanceBusy}
-              onClick={() => void handleSyncBinance()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${binanceBusy ? 'animate-spin' : ''}`} aria-hidden="true" />
-              {binanceBusy ? 'Sincronizando...' : 'Sincronizar Saldos y Órdenes Binance'}
-            </button>
-          </div>
-        </div>
-
-        {binanceError && (
-          <div className="px-5 py-3 text-xs text-rose-500 border-b border-slate-200 dark:border-slate-800">
-            {binanceError}
-          </div>
-        )}
-
-        {activeBinance && !binanceData && !binanceError && (
-          <div className="p-6 text-xs text-slate-500 dark:text-slate-400">
-            Pulsa &ldquo;Sincronizar Saldos y Órdenes Binance&rdquo; para consultar en directo tus balances Spot y órdenes abiertas en{' '}
-            {activeBinance.mode === 'Paper' ? 'Binance Testnet' : 'Binance Live'}.
-          </div>
-        )}
-
-        {binanceData && (
-          <div className="p-5 space-y-5">
-            <div>
-              <div className="flex items-center justify-between mb-2">
-                <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-                  Balances Spot ({binanceData.exchange.mode === 'Paper' ? 'Testnet Demo' : 'Real Live'})
+            {capitalData.workingOrders.length > 0 && (
+              <div>
+                <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mb-2">
+                  Órdenes Pendientes en Capital.com ({capitalData.workingOrders.length})
                 </h4>
-                <span className="text-[11px] font-mono text-slate-400">
-                  Actualizado: {formatDateTime(binanceData.exchange.lastSyncAt)}
-                </span>
-              </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
-                {binanceData.balances.slice(0, 12).map((b) => (
-                  <div
-                    key={b.asset}
-                    className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 p-3"
-                  >
-                    <div className="text-xs font-semibold text-slate-900 dark:text-white">{b.asset}</div>
-                    <div className="mt-1 text-sm font-mono tabular-nums font-bold text-slate-900 dark:text-white">
-                      {b.free.toLocaleString('en-US', { maximumFractionDigits: 6 })}
-                    </div>
-                    {b.locked > 0 && (
-                      <div className="text-[11px] font-mono text-amber-500">
-                        En orden: {b.locked.toLocaleString('en-US', { maximumFractionDigits: 6 })}
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div>
-              <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mb-2">
-                Órdenes Abiertas en Binance ({binanceData.openOrders.length})
-              </h4>
-              {binanceData.openOrders.length === 0 ? (
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  No hay órdenes Límite pendientes en el libro de Binance.
-                </p>
-              ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
                       <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
-                        <th className="py-2 pr-3">ID Orden</th>
-                        <th className="py-2 px-3">Par</th>
-                        <th className="py-2 px-3">Lado</th>
-                        <th className="py-2 px-3 text-right">Precio</th>
-                        <th className="py-2 px-3 text-right">Cantidad</th>
-                        <th className="py-2 pl-3 text-right">Acción</th>
+                        <th className="py-2 pr-3">Instrumento</th>
+                        <th className="py-2 px-3">Dirección</th>
+                        <th className="py-2 px-3 text-right">Tamaño</th>
+                        <th className="py-2 pl-3 text-right">Nivel</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200 dark:divide-slate-800 font-mono tabular-nums">
-                      {binanceData.openOrders.map((ord) => (
-                        <tr key={ord.orderId}>
-                          <td className="py-2 pr-3 text-slate-700 dark:text-slate-300">#{ord.orderId}</td>
-                          <td className="py-2 px-3 font-semibold text-slate-900 dark:text-white">{ord.symbol}</td>
-                          <td className={`py-2 px-3 font-semibold ${ord.side === 'BUY' ? 'text-emerald-500' : 'text-rose-500'}`}>
-                            {ord.side} · {ord.type}
+                      {capitalData.workingOrders.map((ord) => (
+                        <tr key={ord.dealId}>
+                          <td className="py-2 pr-3 font-semibold text-slate-900 dark:text-white">{ord.epic}</td>
+                          <td className={`py-2 px-3 font-semibold ${ord.direction === 'BUY' ? 'text-emerald-500' : 'text-rose-500'}`}>
+                            {ord.direction} · {ord.type}
                           </td>
-                          <td className="py-2 px-3 text-right">${ord.price.toFixed(2)}</td>
-                          <td className="py-2 px-3 text-right">{ord.origQty}</td>
-                          <td className="py-2 pl-3 text-right">
-                            <button
-                              type="button"
-                              onClick={() => void handleCancelOrder(ord.symbol, ord.orderId)}
-                              className="inline-flex items-center gap-1 rounded border border-rose-300 dark:border-rose-800 px-2 py-1 text-[11px] font-sans text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30"
-                            >
-                              <Trash2 className="w-3 h-3" aria-hidden="true" />
-                              Cancelar
-                            </button>
-                          </td>
+                          <td className="py-2 px-3 text-right">{ord.orderSize}</td>
+                          <td className="py-2 pl-3 text-right">{ord.orderLevel.toFixed(4)}</td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
-              )}
-            </div>
+              </div>
+            )}
           </div>
         )}
-        </div>
-      )}
+      </div>
 
       {/* Deposit / Withdraw Modal */}
       {fundsMode && (

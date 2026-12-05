@@ -9,10 +9,17 @@ import type {
   ExchangeConnection,
   MarketAlert,
   PortfolioPosition,
+  PositionPeakState,
+  TradingRulesConfig,
   Transaction,
   UserSecurityProfile,
   WorkspaceState,
 } from '../src/lib/types';
+import {
+  DEFAULT_FAVORITE_SYMBOLS,
+  DEFAULT_TRADING_RULES,
+  sanitizeTradingRules,
+} from '../src/lib/riskEngine';
 import {
   decryptSecret,
   encryptSecret,
@@ -45,6 +52,10 @@ export interface StoredUser {
   riskProfile: UserSecurityProfile['riskProfile'];
   theme: 'dark' | 'light';
   autoSignalsEnabled?: boolean;
+  favoriteSymbols?: string[];
+  refreshIntervalSec?: 2 | 5;
+  tradingRules?: TradingRulesConfig;
+  positionPeaks?: Record<string, PositionPeakState>;
   cashBalance: number;
   positions: PortfolioPosition[];
   transactions: Transaction[];
@@ -72,6 +83,38 @@ export class VaultStore {
     this.load();
   }
 
+  private normalizeUserIntegrity(user: StoredUser): boolean {
+    let dirty = false;
+    const filteredExchanges = (user.exchanges || []).filter(
+      (ex) => ex.provider === 'Capital.com',
+    );
+    if (filteredExchanges.length !== (user.exchanges || []).length) {
+      user.exchanges = filteredExchanges;
+      dirty = true;
+    }
+    if (!Array.isArray(user.favoriteSymbols)) {
+      user.favoriteSymbols = [...DEFAULT_FAVORITE_SYMBOLS];
+      dirty = true;
+    }
+    if (user.refreshIntervalSec !== 2 && user.refreshIntervalSec !== 5) {
+      user.refreshIntervalSec = 2;
+      dirty = true;
+    }
+    const sanitizedRules = sanitizeTradingRules(user.tradingRules);
+    if (
+      !user.tradingRules ||
+      JSON.stringify(user.tradingRules) !== JSON.stringify(sanitizedRules)
+    ) {
+      user.tradingRules = sanitizedRules;
+      dirty = true;
+    }
+    if (!user.positionPeaks || typeof user.positionPeaks !== 'object') {
+      user.positionPeaks = {};
+      dirty = true;
+    }
+    return dirty;
+  }
+
   private load() {
     try {
       if (fs.existsSync(STORE_PATH)) {
@@ -79,6 +122,15 @@ export class VaultStore {
         const parsed = JSON.parse(raw) as StoreFile;
         if (parsed && typeof parsed.users === 'object') {
           this.data = parsed;
+          let dirty = false;
+          for (const user of Object.values(this.data.users)) {
+            if (this.normalizeUserIntegrity(user)) {
+              dirty = true;
+            }
+          }
+          if (dirty) {
+            this.save();
+          }
         }
       }
     } catch {
@@ -162,14 +214,8 @@ export class VaultStore {
   public ensureDemoUser(): StoredUser {
     const existing = this.data.users['demo-vault'];
     if (existing) {
-      // Clean legacy fake EX-1 dummy Binance key if present from prior boot
-      const hadFakeBinance = existing.exchanges.some(
-        (ex) => ex.id === 'EX-1' && ex.maskedKey.startsWith('bnb_'),
-      );
-      if (hadFakeBinance) {
-        existing.exchanges = existing.exchanges.filter((ex) => ex.id !== 'EX-1');
-        this.save();
-      }
+      const changed = this.normalizeUserIntegrity(existing);
+      if (changed) this.save();
       this.syncEnvCapitalConnector(existing);
       return existing;
     }
@@ -190,40 +236,33 @@ export class VaultStore {
       riskProfile: 'Moderado',
       theme: 'dark',
       autoSignalsEnabled: true,
+      favoriteSymbols: [...DEFAULT_FAVORITE_SYMBOLS],
+      refreshIntervalSec: 2,
+      tradingRules: { ...DEFAULT_TRADING_RULES },
+      positionPeaks: {},
       cashBalance: 28450.0,
       positions: [
         {
-          symbol: 'NVDA',
-          name: 'NVIDIA Corp.',
-          category: 'Acciones',
-          quantity: 45,
-          avgEntryPrice: 132.4,
-          stopLoss: 124.0,
-          takeProfit: 162.0,
-          exchangeSource: 'Alpaca Markets',
-          updatedAt: now - 86_400_000 * 3,
-        },
-        {
-          symbol: 'BTC-USD',
-          name: 'Bitcoin / USD',
-          category: 'Cripto',
-          quantity: 0.18,
-          avgEntryPrice: 88200.0,
-          stopLoss: 84000.0,
-          takeProfit: 102000.0,
-          exchangeSource: 'Binance Spot',
+          symbol: 'EUR/USD',
+          name: 'Euro / Dólar estadounidense',
+          category: 'Divisas',
+          quantity: 1000,
+          avgEntryPrice: 1.084,
+          stopLoss: 1.078,
+          takeProfit: 1.096,
+          exchangeSource: 'Capital.com Demo',
           updatedAt: now - 86_400_000 * 2,
         },
         {
-          symbol: 'SPY',
-          name: 'SPDR S&P 500 ETF',
-          category: 'ETF',
-          quantity: 18,
-          avgEntryPrice: 576.5,
-          stopLoss: 555.0,
-          takeProfit: 625.0,
-          exchangeSource: 'Interactive Brokers',
-          updatedAt: now - 86_400_000 * 5,
+          symbol: 'XAU/USD',
+          name: 'Oro Spot / USD',
+          category: 'Materias Primas',
+          quantity: 1,
+          avgEntryPrice: 2710.0,
+          stopLoss: 2680.0,
+          takeProfit: 2765.0,
+          exchangeSource: 'Capital.com Demo',
+          updatedAt: now - 86_400_000 * 3,
         },
       ],
       transactions: [
@@ -237,53 +276,27 @@ export class VaultStore {
           price: 55000,
           total: 55000,
           fee: 0,
-          exchange: 'Transferencia Bancaria SPEI/ACH',
+          exchange: 'Bóveda Capital.com',
           notes: 'Fondeo inicial verificado en bóveda',
         },
         {
           id: 'TX-9042',
-          timestamp: now - 86_400_000 * 5 + 3600_000,
-          symbol: 'SPY',
-          type: 'COMPRA',
-          orderType: 'LIMIT',
-          quantity: 18,
-          price: 576.5,
-          total: 10377,
-          fee: 2.5,
-          exchange: 'Interactive Brokers',
-          notes: 'Entrada núcleo índice S&P 500',
-        },
-        {
-          id: 'TX-9043',
           timestamp: now - 86_400_000 * 3,
-          symbol: 'NVDA',
+          symbol: 'XAU/USD',
           type: 'COMPRA',
           orderType: 'LIMIT',
-          quantity: 45,
-          price: 132.4,
-          total: 5958,
-          fee: 1.95,
-          exchange: 'Alpaca Markets',
-          notes: 'Ruptura de EMA 20 con confirmación de volumen',
-        },
-        {
-          id: 'TX-9044',
-          timestamp: now - 86_400_000 * 2,
-          symbol: 'BTC-USD',
-          type: 'COMPRA',
-          orderType: 'MARKET',
-          quantity: 0.18,
-          price: 88200,
-          total: 15876,
-          fee: 15.88,
-          exchange: 'Binance Spot',
-          notes: 'Acumulación en soporte institucional',
+          quantity: 1,
+          price: 2710,
+          total: 2710,
+          fee: 2.1,
+          exchange: 'Capital.com Demo',
+          notes: 'Entrada estratégica en Oro Spot',
         },
       ],
       alerts: [
         {
           id: 'ALT-101',
-          symbol: 'NVDA',
+          symbol: 'EUR/USD',
           indicator: 'RSI',
           operator: 'BELOW',
           threshold: 35,
@@ -294,10 +307,10 @@ export class VaultStore {
         },
         {
           id: 'ALT-102',
-          symbol: 'BTC-USD',
+          symbol: 'XAU/USD',
           indicator: 'PRICE',
           operator: 'ABOVE',
-          threshold: 98000,
+          threshold: 2760,
           active: true,
           triggeredCount: 0,
           createdAt: now - 43_200_000,
@@ -307,27 +320,14 @@ export class VaultStore {
       notifications: [
         {
           id: 'NOTIF-1',
-          title: 'Sincronización multi-dispositivo activa',
-          message: 'Tu bóveda está sincronizada en tiempo real con cifrado de extremo a extremo.',
+          title: 'Sincronización Capital.com activa',
+          message: 'Tu bóveda opera sincronizada con Capital.com y protección de doble Stop-Loss.',
           severity: 'info',
           createdAt: now - 1200_000,
           read: false,
         },
       ],
-      exchanges: [
-        {
-          id: 'EX-2',
-          provider: 'Alpaca',
-          label: 'Alpaca Acciones EEUU',
-          mode: 'Paper',
-          maskedKey: maskApiKey('PKALPACA7744112299'),
-          encryptedApiKey: encryptSecret('PKALPACA7744112299'),
-          encryptedApiSecret: encryptSecret('SKALPACA_demo_0000'),
-          status: 'Verificado',
-          lastSyncAt: now - 3600_000,
-          autoSync: true,
-        },
-      ],
+      exchanges: [],
       devices: [],
     };
 
@@ -365,6 +365,9 @@ export class VaultStore {
       this.data.users['owner-vault'] ||
       Object.values(this.data.users).find((u) => u.isOwner === true);
     if (owner) {
+      if (this.normalizeUserIntegrity(owner)) {
+        this.save();
+      }
       this.syncEnvCapitalConnector(owner);
     }
     return owner;
@@ -423,27 +426,31 @@ export class VaultStore {
       riskProfile: 'Moderado',
       theme: 'dark',
       autoSignalsEnabled: true,
+      favoriteSymbols: [...DEFAULT_FAVORITE_SYMBOLS],
+      refreshIntervalSec: 2,
+      tradingRules: { ...DEFAULT_TRADING_RULES },
+      positionPeaks: {},
       cashBalance: 28450.0,
       positions: [
         {
-          symbol: 'NVDA',
-          name: 'NVIDIA Corp.',
-          category: 'Acciones',
-          quantity: 45,
-          avgEntryPrice: 132.4,
-          stopLoss: 124.0,
-          takeProfit: 162.0,
+          symbol: 'EUR/USD',
+          name: 'Euro / Dólar estadounidense',
+          category: 'Divisas',
+          quantity: 1000,
+          avgEntryPrice: 1.084,
+          stopLoss: 1.078,
+          takeProfit: 1.096,
           exchangeSource: 'Simulador Local',
           updatedAt: now - 86_400_000 * 3,
         },
         {
-          symbol: 'BTC-USD',
-          name: 'Bitcoin / USD',
-          category: 'Cripto',
-          quantity: 0.18,
-          avgEntryPrice: 88200.0,
-          stopLoss: 84000.0,
-          takeProfit: 102000.0,
+          symbol: 'XAU/USD',
+          name: 'Oro Spot / USD',
+          category: 'Materias Primas',
+          quantity: 1,
+          avgEntryPrice: 2710.0,
+          stopLoss: 2680.0,
+          takeProfit: 2765.0,
           exchangeSource: 'Simulador Local',
           updatedAt: now - 86_400_000 * 2,
         },
@@ -466,7 +473,7 @@ export class VaultStore {
       alerts: [
         {
           id: 'ALT-101',
-          symbol: 'NVDA',
+          symbol: 'EUR/USD',
           indicator: 'RSI',
           operator: 'BELOW',
           threshold: 35,
@@ -479,8 +486,8 @@ export class VaultStore {
       notifications: [
         {
           id: 'NOTIF-1',
-          title: 'Acceso privado protegido activo',
-          message: 'Tu terminal y conectores de broker están resguardados bajo sesión autenticada.',
+          title: 'Acceso privado Capital.com protegido',
+          message: 'Tu terminal opera con horario programado (06:00–10:00) y doble Stop-Loss activo.',
           severity: 'success',
           createdAt: now - 600_000,
           read: false,
@@ -598,6 +605,9 @@ export class VaultStore {
   public getUserById(userId: string): StoredUser | undefined {
     const user = this.data.users[userId];
     if (user) {
+      if (this.normalizeUserIntegrity(user)) {
+        this.save();
+      }
       this.syncEnvCapitalConnector(user);
     }
     return user;
@@ -607,6 +617,9 @@ export class VaultStore {
     const normalized = email.trim().toLowerCase();
     const user = Object.values(this.data.users).find((u) => u.email.toLowerCase() === normalized);
     if (user) {
+      if (this.normalizeUserIntegrity(user)) {
+        this.save();
+      }
       this.syncEnvCapitalConnector(user);
     }
     return user;
@@ -630,6 +643,10 @@ export class VaultStore {
       riskProfile: 'Moderado',
       theme: 'dark',
       autoSignalsEnabled: true,
+      favoriteSymbols: [...DEFAULT_FAVORITE_SYMBOLS],
+      refreshIntervalSec: 2,
+      tradingRules: { ...DEFAULT_TRADING_RULES },
+      positionPeaks: {},
       cashBalance: 10000.0,
       positions: [],
       transactions: [
@@ -750,6 +767,7 @@ export class VaultStore {
   }
 
   public toPublicWorkspace(user: StoredUser): WorkspaceState {
+    const cleanRules = sanitizeTradingRules(user.tradingRules);
     return {
       user: {
         userId: user.userId,
@@ -768,14 +786,20 @@ export class VaultStore {
         riskProfile: user.riskProfile,
         theme: user.theme,
         autoSignalsEnabled: user.autoSignalsEnabled ?? true,
+        favoriteSymbols: Array.isArray(user.favoriteSymbols)
+          ? user.favoriteSymbols
+          : [...DEFAULT_FAVORITE_SYMBOLS],
+        refreshIntervalSec: user.refreshIntervalSec === 5 ? 5 : 2,
+        tradingRules: cleanRules,
       },
       cashBalance: Number(user.cashBalance.toFixed(2)),
       positions: user.positions,
       transactions: user.transactions,
       alerts: user.alerts,
       notifications: user.notifications,
-      exchanges: user.exchanges.map(
-        ({ id, provider, label, mode, maskedKey, status, lastSyncAt, autoSync }) => ({
+      exchanges: user.exchanges
+        .filter((ex) => ex.provider === 'Capital.com')
+        .map(({ id, provider, label, mode, maskedKey, status, lastSyncAt, autoSync }) => ({
           id,
           provider,
           label,
@@ -784,8 +808,7 @@ export class VaultStore {
           status,
           lastSyncAt,
           autoSync,
-        }),
-      ),
+        })),
       devices: user.devices,
     };
   }

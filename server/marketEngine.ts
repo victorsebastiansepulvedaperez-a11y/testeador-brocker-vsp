@@ -62,7 +62,7 @@ const ASSET_SEEDS: AssetSeed[] = [
     symbol: 'BTC-USD',
     name: 'Bitcoin / USD',
     category: 'Cripto',
-    exchange: 'Binance Spot',
+    exchange: 'Capital.com',
     basePrice: 94620.0,
     volatility: 0.0115,
     decimals: 2,
@@ -73,7 +73,7 @@ const ASSET_SEEDS: AssetSeed[] = [
     symbol: 'ETH-USD',
     name: 'Ethereum / USD',
     category: 'Cripto',
-    exchange: 'Binance Spot',
+    exchange: 'Capital.com',
     basePrice: 3425.5,
     volatility: 0.013,
     decimals: 2,
@@ -84,7 +84,7 @@ const ASSET_SEEDS: AssetSeed[] = [
     symbol: 'SOL-USD',
     name: 'Solana / USD',
     category: 'Cripto',
-    exchange: 'Binance Spot',
+    exchange: 'Capital.com',
     basePrice: 195.4,
     volatility: 0.016,
     decimals: 2,
@@ -95,7 +95,7 @@ const ASSET_SEEDS: AssetSeed[] = [
     symbol: 'BNB-USD',
     name: 'BNB / USD',
     category: 'Cripto',
-    exchange: 'Binance Spot',
+    exchange: 'Capital.com',
     basePrice: 645.2,
     volatility: 0.012,
     decimals: 2,
@@ -111,6 +111,28 @@ const ASSET_SEEDS: AssetSeed[] = [
     volatility: 0.0018,
     decimals: 4,
     currency: 'USD',
+    drift: 0.00005,
+  },
+  {
+    symbol: 'GBP/USD',
+    name: 'Libra / Dólar EEUU',
+    category: 'Divisas',
+    exchange: 'FX Interbank',
+    basePrice: 1.2684,
+    volatility: 0.0021,
+    decimals: 4,
+    currency: 'USD',
+    drift: 0.00004,
+  },
+  {
+    symbol: 'USD/JPY',
+    name: 'Dólar EEUU / Yen',
+    category: 'Divisas',
+    exchange: 'FX Interbank',
+    basePrice: 150.42,
+    volatility: 0.0022,
+    decimals: 3,
+    currency: 'JPY',
     drift: 0.00005,
   },
   {
@@ -215,7 +237,6 @@ export class MarketEngine {
     });
 
     this.newsFeed = this.buildBaselineNews(now);
-    void this.syncLivePublicFeeds();
   }
 
   private buildBaselineNews(now: number): NewsItem[] {
@@ -236,7 +257,7 @@ export class MarketEngine {
         id: 'news-2',
         title: 'Bitcoin consolida liquidez sobre soporte clave mientras crecen entradas netas en ETF spot',
         summary:
-          'El libro de órdenes en Binance Spot refleja compresión de volatilidad intradía en BTC-USD y ETH-USD ante la expectativa de datos macroeconómicos.',
+          'Los contratos de BTC-USD y ETH-USD en Capital.com reflejan compresión de volatilidad intradía ante la expectativa de datos macroeconómicos.',
         source: 'Bloomberg Línea',
         publishedAt: now - 47 * 60_000,
         category: 'Cripto',
@@ -295,93 +316,7 @@ export class MarketEngine {
     ];
   }
 
-  public async syncLivePublicFeeds(preferMode: 'Paper' | 'Live' = 'Paper'): Promise<void> {
-    if (Date.now() - this.lastExternalSync < 12_000) return;
-    this.lastExternalSync = Date.now();
-
-    const endpoints: Array<{ url: string; source: Asset['dataSource'] }> =
-      preferMode === 'Live'
-        ? [
-            {
-              url: 'https://api.binance.com/api/v3/ticker/24hr?symbols=["BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT"]',
-              source: 'Binance Live',
-            },
-            {
-              url: 'https://testnet.binance.vision/api/v3/ticker/24hr?symbols=["BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT"]',
-              source: 'Binance Testnet',
-            },
-          ]
-        : [
-            {
-              url: 'https://testnet.binance.vision/api/v3/ticker/24hr?symbols=["BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT"]',
-              source: 'Binance Testnet',
-            },
-            {
-              url: 'https://api.binance.com/api/v3/ticker/24hr?symbols=["BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT"]',
-              source: 'Binance Live',
-            },
-          ];
-
-    const reverseMap: Record<string, string> = {
-      BTCUSDT: 'BTC-USD',
-      ETHUSDT: 'ETH-USD',
-      SOLUSDT: 'SOL-USD',
-      BNBUSDT: 'BNB-USD',
-    };
-
-    for (const ep of endpoints) {
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 3500);
-        const res = await fetch(ep.url, { signal: controller.signal });
-        clearTimeout(timer);
-        if (!res.ok) continue;
-
-        const items = (await res.json()) as Array<{
-          symbol: string;
-          lastPrice: string;
-          openPrice?: string;
-          priceChangePercent: string;
-          highPrice: string;
-          lowPrice: string;
-          volume?: string;
-        }>;
-        for (const item of items) {
-          const mappedSymbol = reverseMap[item.symbol];
-          if (!mappedSymbol) continue;
-          const asset = this.assets.get(mappedSymbol);
-          const price = Number(item.lastPrice);
-          if (asset && Number.isFinite(price) && price > 0) {
-            asset.price = Number(price.toFixed(asset.decimals));
-            asset.dataSource = ep.source;
-            if (item.openPrice && Number(item.openPrice) > 0) {
-              asset.open24h = Number(Number(item.openPrice).toFixed(asset.decimals));
-            }
-            asset.changePct = Number(Number(item.priceChangePercent).toFixed(2));
-            const h = Number(item.highPrice);
-            const l = Number(item.lowPrice);
-            if (Number.isFinite(h) && h > 0) asset.high24h = Number(h.toFixed(asset.decimals));
-            if (Number.isFinite(l) && l > 0) asset.low24h = Number(l.toFixed(asset.decimals));
-            if (item.volume && Number.isFinite(Number(item.volume))) {
-              asset.volume24h = Math.round(Number(item.volume));
-            }
-            const tfMap = this.candles.get(mappedSymbol);
-            tfMap?.forEach((list) => {
-              const last = list[list.length - 1];
-              if (last) {
-                last.close = asset.price;
-                last.high = Math.max(last.high, asset.price);
-                last.low = Math.min(last.low, asset.price);
-              }
-            });
-          }
-        }
-        return;
-      } catch {
-        // Try next endpoint or seamlessly fall back to internal feed
-      }
-    }
-  }
+  private _unusedSyncPlaceholder?: never;
 
   public setExternalCandles(
     symbol: string,
@@ -485,7 +420,7 @@ export class MarketEngine {
       const tfMap = this.candles.get(seed.symbol);
       if (!asset || !tfMap) continue;
 
-      // Keep real Binance feeds untouched by synthetic random shocks
+      // Keep real Capital.com feeds untouched by synthetic random shocks
       if (asset.dataSource !== 'Simulador') {
         updated.push({ ...asset });
         continue;

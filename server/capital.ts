@@ -36,6 +36,8 @@ const EPIC_MAP: Record<string, string> = {
   'SOL-USD': 'SOLUSD',
   'BNB-USD': 'BNBUSD',
   'EUR/USD': 'EURUSD',
+  'GBP/USD': 'GBPUSD',
+  'USD/JPY': 'USDJPY',
   'XAU/USD': 'GOLD',
 };
 
@@ -569,7 +571,12 @@ export async function placeCapitalOrder(
   let liveOffer = 0;
   let minDist = 0;
   let minDealSize = 0;
-  let decimals = input.appSymbol === 'EUR/USD' ? 4 : 2;
+  let decimals =
+    input.appSymbol === 'EUR/USD' || input.appSymbol === 'GBP/USD'
+      ? 4
+      : input.appSymbol === 'USD/JPY'
+        ? 3
+        : 2;
   let marketStatus = 'TRADEABLE';
 
   try {
@@ -679,6 +686,12 @@ export async function placeCapitalOrder(
 
 export async function closeCapitalPosition(creds: CapitalCredentials, dealId: string): Promise<void> {
   await capitalRequest(creds, `/api/v1/positions/${encodeURIComponent(dealId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function cancelCapitalWorkingOrder(creds: CapitalCredentials, dealId: string): Promise<void> {
+  await capitalRequest(creds, `/api/v1/workingorders/${encodeURIComponent(dealId)}`, {
     method: 'DELETE',
   });
 }

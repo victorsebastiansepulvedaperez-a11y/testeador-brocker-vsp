@@ -17,14 +17,7 @@ import {
 } from './security';
 import { evaluateAlertCondition } from './alertEvaluator';
 import {
-  cancelBinanceSpotOrder,
-  fetchBinanceAccountBalances,
-  fetchBinanceKlines,
-  fetchBinanceOpenOrders,
-  mapSymbolToBinance,
-  placeBinanceSpotOrder,
-} from './binance';
-import {
+  cancelCapitalWorkingOrder,
   closeCapitalPosition,
   createCapitalSession,
   fetchCapitalAccountSnapshot,
@@ -41,6 +34,11 @@ import {
 } from './push';
 import { computeTechnicalSnapshot } from '../src/lib/indicators';
 import { runBacktest } from '../src/lib/backtest';
+import {
+  evaluatePositionRiskGuard,
+  evaluateTradingSchedule,
+  sanitizeTradingRules,
+} from '../src/lib/riskEngine';
 import type {
   AIRecommendation,
   AlertIndicator,
@@ -48,6 +46,7 @@ import type {
   AssetSignal,
   BacktestConfig,
   Candle,
+  CapitalPosition,
   ExchangeConnection,
   MarketAlert,
   OrderSide,
@@ -68,12 +67,38 @@ export interface RealtimeHooks {
   broadcastMarketSignals?: (signals: AssetSignal[]) => void;
 }
 
+export interface GuardStatusEntry {
+  secondSlArmed: boolean;
+  secondSlFloorUsd: number | null;
+  secondSlPrice: number | null;
+  progressPct: number;
+  peakUsd: number;
+}
+
+export interface AutoClosedEvent {
+  source: 'LOCAL' | 'CAPITAL';
+  symbol: string;
+  triggerType: string;
+  reason: string;
+  pnl: number;
+}
+
 export interface ApiAppContext {
   app: express.Express;
   market: MarketEngine;
   store: VaultStore;
   syncCapitalQuotesSafe: (creds: CapitalCredentials, force?: boolean) => Promise<void>;
   dispatchNativePushToUser: (user: StoredUser, payload: PushSignalPayload) => void;
+  evaluateUserRiskGuards: (
+    user: StoredUser,
+    capitalSnap?: {
+      creds: CapitalCredentials;
+      positions: CapitalPosition[];
+    },
+  ) => Promise<{
+    closedEvents: AutoClosedEvent[];
+    guardStatuses: Record<string, GuardStatusEntry>;
+  }>;
 }
 
 function getGeminiClient(): GoogleGenAI | null {
@@ -116,7 +141,7 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
 
   let lastCapitalQuoteSyncAt = 0;
   async function syncCapitalQuotesSafe(creds: CapitalCredentials, force = false): Promise<void> {
-    if (!force && Date.now() - lastCapitalQuoteSyncAt < 10_000) return;
+    if (!force && Date.now() - lastCapitalQuoteSyncAt < 1_800) return;
     lastCapitalQuoteSyncAt = Date.now();
     try {
       const quotes = await fetchCapitalMarketsQuotes(creds);
@@ -148,6 +173,251 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
         store.pruneExpiredPushSubscriptions(user.userId, expiredEndpoints);
       }
     });
+  }
+
+  async function evaluateUserRiskGuards(
+    user: StoredUser,
+    capitalSnap?: {
+      creds: CapitalCredentials;
+      positions: CapitalPosition[];
+    },
+  ): Promise<{
+    closedEvents: AutoClosedEvent[];
+    guardStatuses: Record<string, GuardStatusEntry>;
+  }> {
+    const rules = sanitizeTradingRules(user.tradingRules);
+    if (!user.positionPeaks) user.positionPeaks = {};
+    const closedEvents: AutoClosedEvent[] = [];
+    const guardStatuses: Record<string, GuardStatusEntry> = {};
+    let dirty = false;
+    const now = Date.now();
+
+    const activeLocalKeys = new Set<string>();
+    const positionsSnapshot = [...user.positions];
+
+    for (const pos of positionsSnapshot) {
+      const asset = market.getAsset(pos.symbol);
+      const currentPrice = asset?.price ?? pos.avgEntryPrice;
+      const decimals = asset?.decimals ?? 2;
+      const uplUsd = Number(((currentPrice - pos.avgEntryPrice) * pos.quantity).toFixed(2));
+      const peakKey = `LOCAL:${pos.symbol}`;
+      activeLocalKeys.add(peakKey);
+
+      const prevPeak = user.positionPeaks[peakKey];
+      const decision = evaluatePositionRiskGuard(
+        {
+          id: peakKey,
+          symbol: pos.symbol,
+          side: 'BUY',
+          entryPrice: pos.avgEntryPrice,
+          currentPrice,
+          quantity: pos.quantity,
+          uplUsd,
+          stopLoss: pos.stopLoss,
+          takeProfit: pos.takeProfit,
+          decimals,
+          prevPeakUsd: prevPeak?.peakUsd,
+          prevPeakProgressPct: prevPeak?.peakProgressPct,
+        },
+        rules,
+      );
+
+      if (decision.shouldClose && decision.reason) {
+        const gross = pos.quantity * currentPrice;
+        const fee = Number((gross * 0.0008).toFixed(2));
+        const netProceeds = gross - fee;
+        const realizedPnl = Number((uplUsd - fee).toFixed(2));
+
+        user.cashBalance += netProceeds;
+        user.positions = user.positions.filter((p) => p.symbol !== pos.symbol);
+        delete user.positionPeaks[peakKey];
+
+        user.transactions.unshift({
+          id: `TX-${Math.floor(1000 + Math.random() * 9000)}`,
+          timestamp: now,
+          symbol: pos.symbol,
+          type: 'VENTA',
+          orderType: 'MARKET',
+          quantity: pos.quantity,
+          price: Number(currentPrice.toFixed(decimals)),
+          total: Number(gross.toFixed(2)),
+          fee,
+          pnl: realizedPnl,
+          exchange: pos.exchangeSource || 'Simulador Local',
+          notes: decision.reason,
+        });
+
+        const notif = {
+          id: `NOTIF-${crypto.randomUUID().slice(0, 6)}`,
+          title: `Cierre automático: ${pos.symbol}`,
+          message: decision.reason,
+          symbol: pos.symbol,
+          severity: (realizedPnl >= 0 ? 'success' : 'warning') as 'success' | 'warning',
+          createdAt: now,
+          read: false,
+        };
+        user.notifications.unshift(notif);
+        if (user.notifications.length > 40) user.notifications.pop();
+        broadcastToUser(user.userId, 'notification:new', notif);
+        dispatchNativePushToUser(user, notif);
+
+        closedEvents.push({
+          source: 'LOCAL',
+          symbol: pos.symbol,
+          triggerType: decision.triggerType || 'AUTO',
+          reason: decision.reason,
+          pnl: realizedPnl,
+        });
+        dirty = true;
+      } else {
+        const changedPeak =
+          !prevPeak ||
+          Math.abs(prevPeak.peakUsd - decision.nextPeakUsd) > 0.01 ||
+          Math.abs(prevPeak.peakProgressPct - decision.nextPeakProgressPct) > 0.1;
+        if (changedPeak) {
+          user.positionPeaks[peakKey] = {
+            peakUsd: decision.nextPeakUsd,
+            peakProgressPct: decision.nextPeakProgressPct,
+            updatedAt: now,
+          };
+          dirty = true;
+        }
+        guardStatuses[peakKey] = {
+          secondSlArmed: decision.secondSlArmed,
+          secondSlFloorUsd: decision.secondSlFloorUsd,
+          secondSlPrice: decision.secondSlPrice,
+          progressPct: Number(decision.progressPct.toFixed(1)),
+          peakUsd: Number(decision.nextPeakUsd.toFixed(2)),
+        };
+      }
+    }
+
+    for (const key of Object.keys(user.positionPeaks)) {
+      if (key.startsWith('LOCAL:') && !activeLocalKeys.has(key)) {
+        delete user.positionPeaks[key];
+        dirty = true;
+      }
+    }
+
+    if (capitalSnap) {
+      const activeCapKeys = new Set<string>();
+      for (const capPos of capitalSnap.positions) {
+        const peakKey = `CAP:${capPos.dealId}`;
+        activeCapKeys.add(peakKey);
+        const decimals =
+          capPos.epic.includes('EURUSD') || capPos.epic.includes('GBPUSD')
+            ? 4
+            : capPos.epic.includes('USDJPY')
+              ? 3
+              : 2;
+        const currentPrice =
+          capPos.direction === 'BUY'
+            ? capPos.bid || capPos.offer || capPos.level
+            : capPos.offer || capPos.bid || capPos.level;
+
+        const prevPeak = user.positionPeaks[peakKey];
+        const decision = evaluatePositionRiskGuard(
+          {
+            id: peakKey,
+            symbol: capPos.epic,
+            side: capPos.direction,
+            entryPrice: capPos.level,
+            currentPrice,
+            quantity: capPos.size,
+            uplUsd: capPos.upl,
+            stopLoss: capPos.stopLevel,
+            takeProfit: capPos.profitLevel,
+            decimals,
+            prevPeakUsd: prevPeak?.peakUsd,
+            prevPeakProgressPct: prevPeak?.peakProgressPct,
+          },
+          rules,
+        );
+
+        if (decision.shouldClose && decision.reason) {
+          try {
+            await closeCapitalPosition(capitalSnap.creds, capPos.dealId);
+            delete user.positionPeaks[peakKey];
+
+            const envLabel =
+              capitalSnap.creds.mode === 'Live' ? 'Capital.com Live' : 'Capital.com Demo';
+            user.transactions.unshift({
+              id: `CAP-AUTO-${capPos.dealId.slice(0, 8)}`,
+              timestamp: now,
+              symbol: capPos.epic,
+              type: 'VENTA',
+              orderType: 'MARKET',
+              quantity: capPos.size,
+              price: Number(currentPrice.toFixed(decimals)),
+              total: Number((capPos.size * currentPrice).toFixed(2)),
+              fee: 0,
+              pnl: Number(capPos.upl.toFixed(2)),
+              exchange: envLabel,
+              notes: decision.reason,
+            });
+
+            const notif = {
+              id: `NOTIF-${crypto.randomUUID().slice(0, 6)}`,
+              title: `Capital.com cierre automático: ${capPos.epic}`,
+              message: decision.reason,
+              symbol: capPos.epic,
+              severity: (capPos.upl >= 0 ? 'success' : 'warning') as 'success' | 'warning',
+              createdAt: now,
+              read: false,
+            };
+            user.notifications.unshift(notif);
+            if (user.notifications.length > 40) user.notifications.pop();
+            broadcastToUser(user.userId, 'notification:new', notif);
+            dispatchNativePushToUser(user, notif);
+
+            closedEvents.push({
+              source: 'CAPITAL',
+              symbol: capPos.epic,
+              triggerType: decision.triggerType || 'AUTO',
+              reason: decision.reason,
+              pnl: Number(capPos.upl.toFixed(2)),
+            });
+            dirty = true;
+          } catch {
+            // Keep position state if Capital API temporarily rejects close
+          }
+        } else {
+          const changedPeak =
+            !prevPeak ||
+            Math.abs(prevPeak.peakUsd - decision.nextPeakUsd) > 0.01 ||
+            Math.abs(prevPeak.peakProgressPct - decision.nextPeakProgressPct) > 0.1;
+          if (changedPeak) {
+            user.positionPeaks[peakKey] = {
+              peakUsd: decision.nextPeakUsd,
+              peakProgressPct: decision.nextPeakProgressPct,
+              updatedAt: now,
+            };
+            dirty = true;
+          }
+          guardStatuses[peakKey] = {
+            secondSlArmed: decision.secondSlArmed,
+            secondSlFloorUsd: decision.secondSlFloorUsd,
+            secondSlPrice: decision.secondSlPrice,
+            progressPct: Number(decision.progressPct.toFixed(1)),
+            peakUsd: Number(decision.nextPeakUsd.toFixed(2)),
+          };
+        }
+      }
+
+      for (const key of Object.keys(user.positionPeaks)) {
+        if (key.startsWith('CAP:') && !activeCapKeys.has(key)) {
+          delete user.positionPeaks[key];
+          dirty = true;
+        }
+      }
+    }
+
+    if (dirty) {
+      store.save();
+      broadcastToUser(user.userId, 'workspace:sync', store.toPublicWorkspace(user));
+    }
+
+    return { closedEvents, guardStatuses };
   }
 
   function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
@@ -239,7 +509,6 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       return;
     }
 
-    let loadedCapital = false;
     const user = req.auth!.user;
     const capEx = user.exchanges.find((e) => e.provider === 'Capital.com');
     if (capEx) {
@@ -264,32 +533,9 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
               capCandles,
               capEx.mode === 'Live' ? 'Capital.com Live' : 'Capital.com Demo',
             );
-            loadedCapital = true;
           }
         } catch {
           // Fall back cleanly if Capital.com price endpoint rejects an asset or times out
-        }
-      }
-    }
-
-    if (!loadedCapital && mapSymbolToBinance(symbol)) {
-      const preferMode = req.query.mode === 'Live' ? 'Live' : 'Paper';
-      const tryModes: Array<'Paper' | 'Live'> =
-        preferMode === 'Live' ? ['Live', 'Paper'] : ['Paper', 'Live'];
-      for (const mode of tryModes) {
-        try {
-          const liveCandles = await fetchBinanceKlines(symbol, timeframe, mode, 160);
-          if (liveCandles.length > 0) {
-            market.setExternalCandles(
-              symbol,
-              timeframe,
-              liveCandles,
-              mode === 'Live' ? 'Binance Live' : 'Binance Testnet',
-            );
-            break;
-          }
-        } catch {
-          // Try next endpoint or fall back to cached candles
         }
       }
     }
@@ -488,10 +734,20 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
 
   app.post('/api/user/preferences', requireAuth, (req: AuthedRequest, res) => {
     const user = req.auth!.user;
-    const { theme, riskProfile, autoSignalsEnabled } = req.body as {
+    const {
+      theme,
+      riskProfile,
+      autoSignalsEnabled,
+      favoriteSymbols,
+      refreshIntervalSec,
+      tradingRules,
+    } = req.body as {
       theme?: 'dark' | 'light';
       riskProfile?: 'Conservador' | 'Moderado' | 'Agresivo';
       autoSignalsEnabled?: boolean;
+      favoriteSymbols?: unknown;
+      refreshIntervalSec?: unknown;
+      tradingRules?: Record<string, unknown>;
     };
 
     if (theme === 'dark' || theme === 'light') {
@@ -503,6 +759,28 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     if (typeof autoSignalsEnabled === 'boolean') {
       user.autoSignalsEnabled = autoSignalsEnabled;
     }
+    if (Array.isArray(favoriteSymbols)) {
+      const validSymbols = new Set(market.getAssets().map((a) => a.symbol));
+      const cleanFavs = Array.from(
+        new Set(
+          favoriteSymbols
+            .filter((s): s is string => typeof s === 'string')
+            .map((s) => s.trim())
+            .filter((s) => validSymbols.has(s)),
+        ),
+      );
+      user.favoriteSymbols = cleanFavs;
+    }
+    if (refreshIntervalSec === 2 || refreshIntervalSec === 5) {
+      user.refreshIntervalSec = refreshIntervalSec;
+    }
+    if (tradingRules && typeof tradingRules === 'object') {
+      user.tradingRules = sanitizeTradingRules({
+        ...sanitizeTradingRules(user.tradingRules),
+        ...tradingRules,
+      });
+    }
+
     store.save();
     const workspace = store.toPublicWorkspace(user);
     broadcastToUser(user.userId, 'workspace:sync', workspace);
@@ -602,82 +880,31 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     const fee = Number((gross * 0.0008).toFixed(2));
     const exchangeName = exchange?.trim().slice(0, 40) || asset.exchange;
 
-    // Real Binance Spot execution (Testnet Paper or Live) when a Binance connector is selected
+    const isClosingLocalPosition =
+      (!exchangeId || exchangeId === 'SIMULATOR') &&
+      side === 'SELL' &&
+      user.positions.some((p) => p.symbol === asset.symbol);
+
+    if (!isClosingLocalPosition) {
+      const rules = sanitizeTradingRules(user.tradingRules);
+      const schedule = evaluateTradingSchedule(rules);
+      if (!schedule.canOpenNewTrades) {
+        res.status(403).json({
+          error: `Fuera de horario de operación (${schedule.windowLabel} ${schedule.timezone}). Hora actual: ${schedule.currentTimeLabel}. Activa o ajusta el horario en la barra de control si necesitas probar.`,
+        });
+        return;
+      }
+    }
+
+    // Real Capital.com execution (Demo Paper or Real Live)
     if (exchangeId && exchangeId !== 'SIMULATOR') {
       const creds = store.getDecryptedExchangeCredentials(user.userId, exchangeId);
       if (!creds) {
         res.status(400).json({
           error:
-            'No se pudieron descifrar las claves del exchange. Elimina y vuelve a conectar tu API en Seguridad y APIs.',
+            'No se pudieron descifrar las claves de Capital.com. Elimina y vuelve a conectar tu API en Seguridad y APIs.',
         });
         return;
-      }
-
-      if (creds.connection.provider === 'Binance') {
-        if (!mapSymbolToBinance(asset.symbol)) {
-          res.status(400).json({
-            error: `El conector Binance Spot solo ejecuta pares cripto (BTC-USD, ETH-USD, SOL-USD, BNB-USD). Selecciona "Simulador Local" para operar ${asset.symbol}.`,
-          });
-          return;
-        }
-
-        try {
-          const binanceOrder = await placeBinanceSpotOrder({
-            apiKey: creds.apiKey,
-            apiSecret: creds.apiSecret,
-            mode: creds.connection.mode,
-            appSymbol: asset.symbol,
-            side,
-            orderType: orderType || 'MARKET',
-            quantity: qty,
-            limitPrice: orderType === 'LIMIT' ? Number(limitPrice) : undefined,
-          });
-
-          const executedPrice = binanceOrder.avgPrice > 0 ? binanceOrder.avgPrice : execPrice;
-          const executedTotal =
-            binanceOrder.cummulativeQuoteQty > 0
-              ? binanceOrder.cummulativeQuoteQty
-              : qty * executedPrice;
-          const envLabel = creds.connection.mode === 'Paper' ? 'Binance Testnet' : 'Binance Live';
-
-          user.transactions.unshift({
-            id: `BNB-${binanceOrder.orderId}`,
-            timestamp: Date.now(),
-            symbol: asset.symbol,
-            type: side === 'BUY' ? 'COMPRA' : 'VENTA',
-            orderType: orderType || 'MARKET',
-            quantity: binanceOrder.executedQty > 0 ? binanceOrder.executedQty : Number(qty.toFixed(6)),
-            price: Number(executedPrice.toFixed(asset.decimals)),
-            total: Number(executedTotal.toFixed(2)),
-            fee: Number((executedTotal * 0.001).toFixed(2)),
-            exchange: `${creds.connection.label} (${envLabel})`,
-            notes: `Binance Order #${binanceOrder.orderId} · Estado: ${binanceOrder.status}`,
-          });
-
-          user.notifications.unshift({
-            id: `NOTIF-${crypto.randomUUID().slice(0, 6)}`,
-            title: `${envLabel}: ${side === 'BUY' ? 'Compra' : 'Venta'} ${asset.symbol}`,
-            message: `Orden #${binanceOrder.orderId} (${binanceOrder.status}) por ${qty} ${asset.symbol}.`,
-            symbol: asset.symbol,
-            severity: 'success',
-            createdAt: Date.now(),
-            read: false,
-          });
-          if (user.notifications.length > 40) user.notifications.pop();
-
-          creds.connection.status = 'Verificado';
-          creds.connection.lastSyncAt = Date.now();
-          store.save();
-          const workspace = store.toPublicWorkspace(user);
-          broadcastToUser(user.userId, 'workspace:sync', workspace);
-          res.json({ workspace, binanceOrder });
-          return;
-        } catch (err: unknown) {
-          const message =
-            err instanceof Error ? err.message : 'Error ejecutando la orden en Binance.';
-          res.status(400).json({ error: message });
-          return;
-        }
       }
 
       if (creds.connection.provider === 'Capital.com') {
@@ -1027,20 +1254,13 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       identifier?: string;
     };
 
-    const validProviders: ExchangeConnection['provider'][] = [
-      'Capital.com',
-      'Binance',
-      'Interactive Brokers',
-      'Alpaca',
-      'Coinbase Pro',
-      'Kraken',
-    ];
+    const validProviders: ExchangeConnection['provider'][] = ['Capital.com'];
     if (!provider || !validProviders.includes(provider)) {
-      res.status(400).json({ error: 'Proveedor de exchange o broker inválido.' });
+      res.status(400).json({ error: 'Solo se admite el broker Capital.com.' });
       return;
     }
     if (!apiKey || apiKey.trim().length < 6 || !apiSecret || apiSecret.trim().length < 6) {
-      res.status(400).json({ error: 'API Key y Contraseña/Secret deben tener al menos 6 caracteres.' });
+      res.status(400).json({ error: 'API Key y Contraseña de API deben tener al menos 6 caracteres.' });
       return;
     }
 
@@ -1049,7 +1269,7 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     const cleanSecret = apiSecret.trim();
     const cleanIdentifier = identifier?.trim() || '';
 
-    if (provider === 'Capital.com' && !cleanIdentifier) {
+    if (!cleanIdentifier) {
       res.status(400).json({
         error: 'Para conectar Capital.com ingresa también tu correo de acceso (Identifier).',
       });
@@ -1057,76 +1277,57 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     }
 
     let status: ExchangeConnection['status'] = 'Conectado';
-    let message = `API de ${provider} cifrada con AES-256-GCM y vinculada.`;
+    let message = 'API de Capital.com cifrada con AES-256-GCM y vinculada.';
 
-    if (provider === 'Capital.com') {
-      try {
-        await createCapitalSession({
+    try {
+      await createCapitalSession({
+        apiKey: cleanKey,
+        identifier: cleanIdentifier,
+        apiPassword: cleanSecret,
+        mode: cleanMode,
+      });
+      const snap = await fetchCapitalAccountSnapshot({
+        apiKey: cleanKey,
+        identifier: cleanIdentifier,
+        apiPassword: cleanSecret,
+        mode: cleanMode,
+      });
+      void syncCapitalQuotesSafe(
+        {
           apiKey: cleanKey,
           identifier: cleanIdentifier,
           apiPassword: cleanSecret,
           mode: cleanMode,
-        });
-        const snap = await fetchCapitalAccountSnapshot({
-          apiKey: cleanKey,
-          identifier: cleanIdentifier,
-          apiPassword: cleanSecret,
-          mode: cleanMode,
-        });
-        void syncCapitalQuotesSafe(
-          {
-            apiKey: cleanKey,
-            identifier: cleanIdentifier,
-            apiPassword: cleanSecret,
-            mode: cleanMode,
-          },
-          true,
-        );
-        status = 'Verificado';
-        const acc = snap.accounts.find((a) => a.preferred) || snap.accounts[0];
-        const envName = cleanMode === 'Paper' ? 'Capital.com Demo' : 'Capital.com Live (Real)';
-        message = acc
-          ? `${envName} verificado. Cuenta ${acc.accountName}: ${acc.available.toFixed(2)} ${acc.currency} disponibles.`
-          : `${envName} verificado correctamente.`;
-      } catch (err: unknown) {
-        res.status(400).json({
-          error:
-            err instanceof Error
-              ? err.message
-              : 'No se pudo autenticar contra Capital.com.',
-        });
-        return;
-      }
-    } else if (provider === 'Binance') {
-      try {
-        const balances = await fetchBinanceAccountBalances(cleanKey, cleanSecret, cleanMode);
-        status = 'Verificado';
-        const usdt = balances.find((b) => b.asset === 'USDT');
-        const envName = cleanMode === 'Paper' ? 'Binance Spot Testnet (Demo)' : 'Binance Spot Live (Real)';
-        message = `${envName} verificado correctamente. Saldo USDT disponible: ${(usdt?.free ?? 0).toFixed(2)}.`;
-      } catch (err: unknown) {
-        const msg =
+        },
+        true,
+      );
+      status = 'Verificado';
+      const acc = snap.accounts.find((a) => a.preferred) || snap.accounts[0];
+      const envName = cleanMode === 'Paper' ? 'Capital.com Demo' : 'Capital.com Live (Real)';
+      message = acc
+        ? `${envName} verificado. Cuenta ${acc.accountName}: ${acc.available.toFixed(2)} ${acc.currency} disponibles.`
+        : `${envName} verificado correctamente.`;
+    } catch (err: unknown) {
+      res.status(400).json({
+        error:
           err instanceof Error
             ? err.message
-            : 'No se pudo autenticar contra Binance. Verifica tu API Key, API Secret y entorno (Paper/Live).';
-        res.status(400).json({ error: msg });
-        return;
-      }
-    } else {
-      status = 'Verificado';
+            : 'No se pudo autenticar contra Capital.com.',
+      });
+      return;
     }
 
     user.exchanges.unshift({
       id: `EX-${crypto.randomUUID().slice(0, 6).toUpperCase()}`,
-      provider,
+      provider: 'Capital.com',
       label:
         label?.trim().slice(0, 40) ||
-        `${provider} ${cleanMode === 'Paper' ? 'Demo' : 'Real'}`,
+        `Capital.com ${cleanMode === 'Paper' ? 'Demo' : 'Real'}`,
       mode: cleanMode,
       maskedKey: maskApiKey(cleanKey),
       encryptedApiKey: encryptSecret(cleanKey),
       encryptedApiSecret: encryptSecret(cleanSecret),
-      ...(cleanIdentifier ? { encryptedIdentifier: encryptSecret(cleanIdentifier) } : {}),
+      encryptedIdentifier: encryptSecret(cleanIdentifier),
       status,
       lastSyncAt: Date.now(),
       autoSync: true,
@@ -1140,194 +1341,189 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
 
   app.post('/api/exchanges/:id/test', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.auth!.user;
-    const ex = user.exchanges.find((e) => e.id === req.params.id);
+    const ex = user.exchanges.find((e) => e.id === req.params.id && e.provider === 'Capital.com');
     if (!ex) {
-      res.status(404).json({ error: 'Conector no encontrado.' });
+      res.status(404).json({ error: 'Conector de Capital.com no encontrado.' });
       return;
     }
 
-    if (ex.provider === 'Capital.com') {
-      const creds = store.getDecryptedExchangeCredentials(user.userId, ex.id);
-      if (!creds || !creds.identifier) {
-        ex.status = 'Error';
-        store.save();
-        res.status(400).json({
-          error:
-            'No se pudieron descifrar las credenciales tras reiniciar el servidor. Revoca y vuelve a conectar Capital.com.',
-        });
-        return;
-      }
+    const creds = store.getDecryptedExchangeCredentials(user.userId, ex.id);
+    if (!creds || !creds.identifier) {
+      ex.status = 'Error';
+      store.save();
+      res.status(400).json({
+        error:
+          'No se pudieron descifrar las credenciales tras reiniciar el servidor. Revoca y vuelve a conectar Capital.com.',
+      });
+      return;
+    }
+    try {
+      const snap = await fetchCapitalAccountSnapshot({
+        apiKey: creds.apiKey,
+        identifier: creds.identifier,
+        apiPassword: creds.apiSecret,
+        mode: ex.mode,
+      });
+      ex.status = 'Verificado';
+      ex.lastSyncAt = Date.now();
+      store.save();
+      const workspace = store.toPublicWorkspace(user);
+      broadcastToUser(user.userId, 'workspace:sync', workspace);
+      const acc = snap.accounts.find((a) => a.preferred) || snap.accounts[0];
+      res.json({
+        workspace,
+        message: acc
+          ? `Conexión verificada con Capital.com ${ex.mode === 'Paper' ? 'Demo' : 'Live'}. Disponible: ${acc.available.toFixed(2)} ${acc.currency}.`
+          : `Conexión verificada con Capital.com ${ex.mode === 'Paper' ? 'Demo' : 'Live'}.`,
+      });
+    } catch (err: unknown) {
+      ex.status = 'Error';
+      store.save();
+      const workspace = store.toPublicWorkspace(user);
+      broadcastToUser(user.userId, 'workspace:sync', workspace);
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Fallo al verificar credenciales con Capital.com.',
+      });
+    }
+  });
+
+  // Live Risk Guard evaluation endpoint (enforces $1 TP/SL & 2nd Stop-Loss inside TP)
+  app.post('/api/risk/evaluate', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.auth!.user;
+    if (user.vaultLocked) {
+      res.json({
+        workspace: store.toPublicWorkspace(user),
+        closedEvents: [],
+        guardStatuses: {},
+      });
+      return;
+    }
+    const { closedEvents, guardStatuses } = await evaluateUserRiskGuards(user);
+    res.json({
+      workspace: store.toPublicWorkspace(user),
+      closedEvents,
+      guardStatuses,
+    });
+  });
+
+  // One-tap Close All Positions & Cancel Pending Orders (Capital.com + Simulador Local)
+  app.post('/api/positions/close-all', requireAuth, requireUnlocked, async (req: AuthedRequest, res) => {
+    const user = req.auth!.user;
+    const now = Date.now();
+    let closedLocalCount = 0;
+    let closedCapitalPositions = 0;
+    let cancelledCapitalOrders = 0;
+    const errors: string[] = [];
+
+    // 1. Close all local simulator positions
+    const localPositions = [...user.positions];
+    for (const pos of localPositions) {
+      const asset = market.getAsset(pos.symbol);
+      const execPrice = asset?.price ?? pos.avgEntryPrice;
+      const decimals = asset?.decimals ?? 2;
+      const gross = pos.quantity * execPrice;
+      const fee = Number((gross * 0.0008).toFixed(2));
+      const realizedPnl = Number(((execPrice - pos.avgEntryPrice) * pos.quantity - fee).toFixed(2));
+      user.cashBalance += gross - fee;
+
+      user.transactions.unshift({
+        id: `TX-${Math.floor(1000 + Math.random() * 9000)}`,
+        timestamp: now,
+        symbol: pos.symbol,
+        type: 'VENTA',
+        orderType: 'MARKET',
+        quantity: pos.quantity,
+        price: Number(execPrice.toFixed(decimals)),
+        total: Number(gross.toFixed(2)),
+        fee,
+        pnl: realizedPnl,
+        exchange: pos.exchangeSource || 'Simulador Local',
+        notes: 'Cierre masivo al toque (Cerrar Todas)',
+      });
+      closedLocalCount += 1;
+    }
+    user.positions = [];
+
+    // 2. Close all open positions & working orders in connected Capital.com accounts
+    const capitalConnectors = user.exchanges.filter((e) => e.provider === 'Capital.com');
+    for (const cap of capitalConnectors) {
+      const creds = store.getDecryptedExchangeCredentials(user.userId, cap.id);
+      if (!creds?.identifier) continue;
+      const credsPayload: CapitalCredentials = {
+        apiKey: creds.apiKey,
+        identifier: creds.identifier,
+        apiPassword: creds.apiSecret,
+        mode: cap.mode,
+      };
       try {
-        const snap = await fetchCapitalAccountSnapshot({
-          apiKey: creds.apiKey,
-          identifier: creds.identifier,
-          apiPassword: creds.apiSecret,
-          mode: ex.mode,
-        });
-        ex.status = 'Verificado';
-        ex.lastSyncAt = Date.now();
-        store.save();
-        const workspace = store.toPublicWorkspace(user);
-        broadcastToUser(user.userId, 'workspace:sync', workspace);
-        const acc = snap.accounts.find((a) => a.preferred) || snap.accounts[0];
-        res.json({
-          workspace,
-          message: acc
-            ? `Conexión verificada con Capital.com ${ex.mode === 'Paper' ? 'Demo' : 'Live'}. Disponible: ${acc.available.toFixed(2)} ${acc.currency}.`
-            : `Conexión verificada con Capital.com ${ex.mode === 'Paper' ? 'Demo' : 'Live'}.`,
-        });
-        return;
+        const snap = await fetchCapitalAccountSnapshot(credsPayload);
+        for (const capPos of snap.positions) {
+          try {
+            await closeCapitalPosition(credsPayload, capPos.dealId);
+            closedCapitalPositions += 1;
+            user.transactions.unshift({
+              id: `CAP-ALL-${capPos.dealId.slice(0, 7)}`,
+              timestamp: now,
+              symbol: capPos.epic,
+              type: 'VENTA',
+              orderType: 'MARKET',
+              quantity: capPos.size,
+              price: capPos.bid || capPos.level,
+              total: Number((capPos.size * (capPos.bid || capPos.level)).toFixed(2)),
+              fee: 0,
+              pnl: Number(capPos.upl.toFixed(2)),
+              exchange: cap.label,
+              notes: 'Cierre masivo al toque en Capital.com',
+            });
+          } catch (err: unknown) {
+            errors.push(`${capPos.epic}: ${err instanceof Error ? err.message : 'Error al cerrar'}`);
+          }
+        }
+        for (const ord of snap.workingOrders) {
+          try {
+            await cancelCapitalWorkingOrder(credsPayload, ord.dealId);
+            cancelledCapitalOrders += 1;
+          } catch (err: unknown) {
+            errors.push(`Orden ${ord.epic}: ${err instanceof Error ? err.message : 'Error al cancelar'}`);
+          }
+        }
       } catch (err: unknown) {
-        ex.status = 'Error';
-        store.save();
-        const workspace = store.toPublicWorkspace(user);
-        broadcastToUser(user.userId, 'workspace:sync', workspace);
-        res.status(400).json({
-          error: err instanceof Error ? err.message : 'Fallo al verificar credenciales con Capital.com.',
-        });
-        return;
+        errors.push(`${cap.label}: ${err instanceof Error ? err.message : 'Error consultando Capital.com'}`);
       }
     }
 
-    if (ex.provider === 'Binance') {
-      const creds = store.getDecryptedExchangeCredentials(user.userId, ex.id);
-      if (!creds) {
-        ex.status = 'Error';
-        store.save();
-        res.status(400).json({
-          error:
-            'No se pudieron descifrar las claves tras reiniciar el servidor. Revoca este conector y vuelve a ingresar tus claves.',
-        });
-        return;
-      }
-      try {
-        const balances = await fetchBinanceAccountBalances(creds.apiKey, creds.apiSecret, ex.mode);
-        ex.status = 'Verificado';
-        ex.lastSyncAt = Date.now();
-        store.save();
-        const workspace = store.toPublicWorkspace(user);
-        broadcastToUser(user.userId, 'workspace:sync', workspace);
-        const usdt = balances.find((b) => b.asset === 'USDT');
-        res.json({
-          workspace,
-          balances,
-          message: `Conexión real verificada con Binance ${ex.mode === 'Paper' ? 'Testnet' : 'Live'}. USDT libre: ${(usdt?.free ?? 0).toFixed(2)}.`,
-        });
-        return;
-      } catch (err: unknown) {
-        ex.status = 'Error';
-        store.save();
-        const workspace = store.toPublicWorkspace(user);
-        broadcastToUser(user.userId, 'workspace:sync', workspace);
-        res.status(400).json({
-          error: err instanceof Error ? err.message : 'Fallo al verificar credenciales con Binance.',
-        });
-        return;
-      }
+    user.positionPeaks = {};
+    const totalClosed = closedLocalCount + closedCapitalPositions + cancelledCapitalOrders;
+    const summaryMsg =
+      totalClosed > 0
+        ? `Cierre masivo completado: ${closedCapitalPositions} pos. Capital.com, ${cancelledCapitalOrders} órdenes Capital.com y ${closedLocalCount} pos. locales cerradas.`
+        : 'No había posiciones abiertas ni órdenes pendientes por cerrar.';
+
+    if (totalClosed > 0) {
+      user.notifications.unshift({
+        id: `NOTIF-${crypto.randomUUID().slice(0, 6)}`,
+        title: 'Cierre Masivo Ejecutado',
+        message: summaryMsg,
+        severity: 'info',
+        createdAt: now,
+        read: false,
+      });
+      if (user.notifications.length > 40) user.notifications.pop();
     }
 
-    ex.status = 'Verificado';
-    ex.lastSyncAt = Date.now();
     store.save();
     const workspace = store.toPublicWorkspace(user);
     broadcastToUser(user.userId, 'workspace:sync', workspace);
-    res.json({ workspace, message: `Conexión cifrada verificada con ${ex.provider}.` });
+    res.json({
+      ok: errors.length === 0,
+      workspace,
+      closedLocalCount,
+      closedCapitalPositions,
+      cancelledCapitalOrders,
+      errors,
+      message: summaryMsg,
+    });
   });
-
-  app.get('/api/binance/account', requireAuth, async (req: AuthedRequest, res) => {
-    const user = req.auth!.user;
-    const requestedId = typeof req.query.exchangeId === 'string' ? req.query.exchangeId : undefined;
-    const target = requestedId
-      ? user.exchanges.find((e) => e.id === requestedId && e.provider === 'Binance')
-      : user.exchanges.find((e) => e.provider === 'Binance');
-
-    if (!target) {
-      res.status(404).json({ error: 'No tienes una cuenta de Binance conectada.' });
-      return;
-    }
-
-    const creds = store.getDecryptedExchangeCredentials(user.userId, target.id);
-    if (!creds) {
-      res.status(400).json({
-        error:
-          'Las claves de Binance no pudieron descifrarse en esta sesión. Vuelve a conectar tu API Key y Secret.',
-      });
-      return;
-    }
-
-    try {
-      const [balances, openOrders] = await Promise.all([
-        fetchBinanceAccountBalances(creds.apiKey, creds.apiSecret, target.mode),
-        fetchBinanceOpenOrders(creds.apiKey, creds.apiSecret, target.mode),
-      ]);
-      target.status = 'Verificado';
-      target.lastSyncAt = Date.now();
-      store.save();
-      res.json({
-        exchange: {
-          id: target.id,
-          label: target.label,
-          mode: target.mode,
-          maskedKey: target.maskedKey,
-          lastSyncAt: target.lastSyncAt,
-        },
-        balances,
-        openOrders,
-      });
-    } catch (err: unknown) {
-      target.status = 'Error';
-      store.save();
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Error consultando cuenta en Binance.',
-      });
-    }
-  });
-
-  app.delete(
-    '/api/binance/order/:symbol/:orderId',
-    requireAuth,
-    requireUnlocked,
-    async (req: AuthedRequest, res) => {
-      const user = req.auth!.user;
-      const exchangeId = typeof req.query.exchangeId === 'string' ? req.query.exchangeId : undefined;
-      const target = exchangeId
-        ? user.exchanges.find((e) => e.id === exchangeId && e.provider === 'Binance')
-        : user.exchanges.find((e) => e.provider === 'Binance');
-
-      if (!target) {
-        res.status(404).json({ error: 'Conector de Binance no encontrado.' });
-        return;
-      }
-
-      const creds = store.getDecryptedExchangeCredentials(user.userId, target.id);
-      if (!creds) {
-        res.status(400).json({ error: 'Credenciales de Binance no disponibles.' });
-        return;
-      }
-
-      const binanceSymbol = req.params.symbol.toUpperCase();
-      const orderId = Number(req.params.orderId);
-      if (!binanceSymbol || !Number.isFinite(orderId)) {
-        res.status(400).json({ error: 'Parámetros de orden inválidos.' });
-        return;
-      }
-
-      try {
-        await cancelBinanceSpotOrder(
-          creds.apiKey,
-          creds.apiSecret,
-          target.mode,
-          binanceSymbol,
-          orderId,
-        );
-        res.json({ ok: true, message: `Orden #${orderId} cancelada en Binance.` });
-      } catch (err: unknown) {
-        res.status(400).json({
-          error: err instanceof Error ? err.message : 'No se pudo cancelar la orden en Binance.',
-        });
-      }
-    },
-  );
 
   app.get('/api/capital/account', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.auth!.user;
@@ -1360,8 +1556,28 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
         apiPassword: creds.apiSecret,
         mode: target.mode,
       };
-      const snap = await fetchCapitalAccountSnapshot(credsPayload);
+      let snap = await fetchCapitalAccountSnapshot(credsPayload);
       void syncCapitalQuotesSafe(credsPayload);
+
+      let autoClosedEvents: AutoClosedEvent[] = [];
+      let guardStatuses: Record<string, GuardStatusEntry> = {};
+
+      if (req.query.autoGuard === '1' && !user.vaultLocked) {
+        const evalResult = await evaluateUserRiskGuards(user, {
+          creds: credsPayload,
+          positions: snap.positions,
+        });
+        autoClosedEvents = evalResult.closedEvents;
+        guardStatuses = evalResult.guardStatuses;
+        if (autoClosedEvents.some((ev) => ev.source === 'CAPITAL')) {
+          try {
+            snap = await fetchCapitalAccountSnapshot(credsPayload);
+          } catch {
+            // Keep prior snapshot filtered if refresh fails transiently
+          }
+        }
+      }
+
       target.status = 'Verificado';
       target.lastSyncAt = Date.now();
       store.save();
@@ -1374,6 +1590,9 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
           lastSyncAt: target.lastSyncAt,
         },
         ...snap,
+        autoClosedEvents,
+        guardStatuses,
+        workspace: autoClosedEvents.length > 0 ? store.toPublicWorkspace(user) : undefined,
       });
     } catch (err: unknown) {
       target.status = 'Error';
@@ -1750,6 +1969,7 @@ Genera una recomendación accionable analizando el contexto de la bolsa ${scopeT
     store,
     syncCapitalQuotesSafe,
     dispatchNativePushToUser,
+    evaluateUserRiskGuards,
   };
 }
 

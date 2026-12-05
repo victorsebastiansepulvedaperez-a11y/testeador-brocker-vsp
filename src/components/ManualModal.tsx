@@ -56,7 +56,7 @@ export const ManualModal: React.FC<ManualModalProps> = ({
               1. Cómo comprobar que tu cuenta está conectada y sincronizada en tiempo real
             </div>
             <p className="text-slate-700 dark:text-slate-300">
-              Una vez que vinculas <strong>Capital.com (Demo o Real)</strong> en <strong>Seguridad y APIs</strong>, este software consulta tu cuenta oficial cada <strong>5 segundos</strong> automáticamente.
+              Una vez que vinculas <strong>Capital.com (Demo o Real)</strong> en <strong>Seguridad y APIs</strong>, este software consulta tu cuenta oficial cada <strong>2 o 5 segundos</strong> (configurable en Terminal en Vivo) automáticamente.
             </p>
             <ul className="space-y-1.5 text-slate-700 dark:text-slate-300 list-disc list-inside">
               <li>
@@ -66,14 +66,15 @@ export const ManualModal: React.FC<ManualModalProps> = ({
               <li>
                 <strong>En Terminal en Vivo → &ldquo;Tu Dinero Hoy&rdquo;:</strong> Aparece la tarjeta{' '}
                 <strong>Cuenta Capital.com Sincronizada en Vivo</strong> mostrando exactamente tu <em>Balance</em>,{' '}
-                <em>Disponible</em>, <em>Ganancia/Pérdida abierta (P&amp;L)</em> y la hora de la última actualización.
+                <em>Disponible</em>, <em>Ganancia/Pérdida abierta (P&amp;L)</em>, tus protecciones activas y el botón{' '}
+                <strong>Cerrar / Cancelar Todas al Toque</strong>.
               </li>
               <li>
-                <strong>En Portafolio:</strong> Ves tus posiciones abiertas reales de Capital.com (epic, tamaño, precio de entrada y ganancia/pérdida en dólares) con botón para cerrarlas al instante.
+                <strong>En Portafolio:</strong> Ves tus posiciones abiertas y órdenes pendientes reales de Capital.com (epic, tamaño, precio de entrada y P&amp;L) con botón individual y global para cerrarlas al instante.
               </li>
             </ul>
             <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900/70 p-3 text-xs text-slate-600 dark:text-slate-300">
-              <strong>Prueba rápida de sincronización:</strong> Abre la app o web oficial de <strong>Capital.com Demo</strong> en otra pestaña y compárala lado a lado con Vértice Bursátil. Si abres una operación aquí o allá, verás cómo el mismo <em>Balance</em>, <em>Disponible</em> y <em>P&amp;L</em> se actualizan en ambos sitios en menos de 5 segundos.
+              <strong>Prueba rápida de sincronización:</strong> Abre la app o web oficial de <strong>Capital.com Demo</strong> en otra pestaña y compárala lado a lado con Vértice Bursátil. Si abres una operación aquí o allá, verás cómo el mismo <em>Balance</em>, <em>Disponible</em> y <em>P&amp;L</em> se actualizan en ambos sitios en 2 a 5 segundos.
             </div>
           </section>
 
@@ -81,11 +82,11 @@ export const ManualModal: React.FC<ManualModalProps> = ({
           <section className="space-y-2.5">
             <h3 className="font-bold text-slate-900 dark:text-white flex items-center gap-2">
               <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0" aria-hidden="true" />
-              2. Dónde conectar tu cuenta (Demo primero, Real después)
+              2. Dónde conectar tu cuenta Capital.com (Demo primero, Real después)
             </h3>
             <ol className="space-y-1.5 text-slate-600 dark:text-slate-300 list-decimal list-inside">
               <li>
-                Ve a la pestaña <strong>Seguridad y APIs</strong> → sección <strong>Integración API con Exchanges y Brokers Externos</strong>.
+                Ve a la pestaña <strong>Seguridad y APIs</strong> → sección <strong>Integración API con Capital.com</strong>.
               </li>
               <li>
                 Elige <strong>Capital.com</strong> y entorno <strong>Paper (Capital.com Demo)</strong>.
@@ -99,21 +100,24 @@ export const ManualModal: React.FC<ManualModalProps> = ({
             </ol>
           </section>
 
-          {/* Section 3: How to read Radar and Trade */}
+          {/* Section 3: How to read Radar, Favorites, Schedule & Dual SL */}
           <section className="space-y-2.5">
             <h3 className="font-bold text-slate-900 dark:text-white flex items-center gap-2">
               <Radar className="w-4 h-4 text-emerald-500 shrink-0" aria-hidden="true" />
-              3. Cómo operar las recomendaciones automáticas
+              3. Favoritos, Horario 06:00–10:00 y Doble Stop-Loss en Take-Profit
             </h3>
             <ol className="space-y-1.5 text-slate-600 dark:text-slate-300 list-decimal list-inside">
               <li>
-                El <strong>Radar Automático</strong> analiza los 10 activos en vivo (EMA 20/50, RSI, MACD, Bollinger y ATR) y te avisa automáticamente con sonido y notificación cuando surge una oportunidad <strong>COMPRAR</strong> o <strong>VENDER</strong>.
+                <strong>Favoritos (★) y Refresco 2s / 5s:</strong> Pulsa la estrella en tus divisas preferidas (EUR/USD, GBP/USD, USD/JPY, Oro, etc.) para filtrar la vista solo con tus elegidas y alternar actualización cada <strong>2s o 5s</strong>.
               </li>
               <li>
-                Haz clic en <strong>Cargar en Boleta</strong> en la tarjeta del activo recomendado. Esto rellena automáticamente la dirección, el precio de entrada, el <strong>Stop-Loss</strong> (dónde cortar si baja) y el <strong>Take-Profit</strong> (dónde tomar ganancia).
+                <strong>Horario de Operación (06:00 a 10:00 AM):</strong> El sistema bloquea nuevas aperturas fuera de tu franja horaria de mayor movimiento (puedes desactivarlo temporalmente cuando quieras hacer pruebas).
               </li>
               <li>
-                En la <strong>Boleta de Orden</strong>, confirma que el Broker diga <strong>Capital.com Demo</strong> (o <em>Simulador Local</em> para practicar sin API), ajusta tu cantidad y presiona <strong>Comprar / Vender</strong>.
+                <strong>Regla $1 USD + 2º Stop-Loss:</strong> Por defecto corta al ganar o perder <strong>$1 USD</strong>. Si desactivas la regla de $1 para buscar un Take-Profit mayor (ej. $20), al llegar al <strong>50% del objetivo</strong> (ej. +$10) se arma el <strong>2º Stop-Loss</strong> que cierra la posición si retrocede un <strong>10%</strong> desde ese máximo para asegurar ganancia.
+              </li>
+              <li>
+                El <strong>Radar Automático</strong> analiza los 12 activos en vivo (EMA 20/50, RSI, MACD, Bollinger y ATR) y te permite ejecutar con un toque o pulsar <strong>Cerrar / Cancelar Todas</strong> en cualquier momento.
               </li>
             </ol>
           </section>
@@ -125,7 +129,7 @@ export const ManualModal: React.FC<ManualModalProps> = ({
               4. Cómo ves crecer tu dinero
             </h3>
             <p className="text-slate-600 dark:text-slate-300">
-              Cada movimiento del precio cambia tu <strong>P&amp;L abierto</strong> en tiempo real tanto en el panel <strong>Tu Dinero Hoy</strong> como en <strong>Portafolio</strong>. Al cerrar una posición con ganancia (manualmente o al tocar el Take-Profit en Capital.com), ese resultado pasa directo a tu <strong>Balance</strong> y <strong>Efectivo Disponible</strong>, quedando registrado también en <strong>Historial</strong>.
+              Cada movimiento del precio cambia tu <strong>P&amp;L abierto</strong> en tiempo real tanto en el panel <strong>Tu Dinero Hoy</strong> como en <strong>Portafolio</strong>. Al cerrar una posición con ganancia (manualmente, por corte de $1, por 2º Stop-Loss o por Take-Profit en Capital.com), ese resultado pasa directo a tu <strong>Balance</strong> y <strong>Efectivo Disponible</strong>, quedando registrado en <strong>Historial</strong>.
             </p>
           </section>
         </div>
@@ -137,7 +141,7 @@ export const ManualModal: React.FC<ManualModalProps> = ({
               aria-hidden="true"
             />
             {hasCapitalConnected
-              ? 'Cuenta Capital.com conectada y sincronizándose cada 5s.'
+              ? 'Cuenta Capital.com conectada y sincronizándose en vivo.'
               : 'Aún no conectas Capital.com Demo en esta sesión.'}
           </div>
           <div className="flex flex-wrap items-center gap-2">

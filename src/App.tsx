@@ -24,8 +24,6 @@ import type {
   AssetSignal,
   BacktestConfig,
   BacktestResult,
-  BinanceBalance,
-  BinanceOpenOrder,
   Candle,
   CapitalAccountSummary,
   CapitalLiveSnapshot,
@@ -37,8 +35,10 @@ import type {
   OrderType,
   TechnicalSnapshot,
   Timeframe,
+  TradingRulesConfig,
   WorkspaceState,
 } from './lib/types';
+import { DEFAULT_FAVORITE_SYMBOLS, DEFAULT_TRADING_RULES } from './lib/riskEngine';
 import { computeTechnicalSnapshot } from './lib/indicators';
 import { detectDeviceMeta, formatCurrency } from './utils/format';
 import { TradingTerminalView } from './components/TradingTerminalView';
@@ -130,6 +130,23 @@ export default function App() {
   const [soundAlerts, setSoundAlerts] = useState(true);
   const soundAlertsRef = useRef(true);
   const [bootError, setBootError] = useState<string | null>(null);
+  const [guardStatuses, setGuardStatuses] = useState<
+    Record<
+      string,
+      {
+        secondSlArmed: boolean;
+        secondSlFloorUsd: number | null;
+        secondSlPrice: number | null;
+        progressPct: number;
+        peakUsd: number;
+      }
+    >
+  >({});
+  const [closeAllBusy, setCloseAllBusy] = useState(false);
+
+  const refreshIntervalSec: 2 | 5 = workspace?.user.refreshIntervalSec === 5 ? 5 : 2;
+  const refreshIntervalRef = useRef<2 | 5>(2);
+  refreshIntervalRef.current = refreshIntervalSec;
 
   useEffect(() => {
     soundAlertsRef.current = soundAlerts;
@@ -376,7 +393,7 @@ export default function App() {
             setSignals(signalsRes.signals);
           })
           .catch(() => {});
-      }, 4000);
+      }, refreshIntervalSec * 1000);
     };
 
     const connect = () => {
@@ -442,7 +459,14 @@ export default function App() {
       if (pollTimer) clearInterval(pollTimer);
       ws?.close();
     };
-  }, [token, isServerless, apiFetch, playSignalChime, pushNotifications.notifyIfBackground]);
+  }, [
+    token,
+    isServerless,
+    refreshIntervalSec,
+    apiFetch,
+    playSignalChime,
+    pushNotifications.notifyIfBackground,
+  ]);
 
   const unreadCount = useMemo(
     () => workspace?.notifications.filter((n) => !n.read).length ?? 0,
@@ -493,6 +517,33 @@ export default function App() {
     setWorkspace(res.workspace);
   };
 
+  const handleToggleFavorite = async (symbol: string) => {
+    const current = workspace?.user.favoriteSymbols ?? DEFAULT_FAVORITE_SYMBOLS;
+    const exists = current.includes(symbol);
+    const next = exists ? current.filter((s) => s !== symbol) : [...current, symbol];
+    const res = await apiFetch<{ workspace: WorkspaceState }>('/api/user/preferences', {
+      method: 'POST',
+      body: JSON.stringify({ favoriteSymbols: next }),
+    });
+    setWorkspace(res.workspace);
+  };
+
+  const handleChangeRefreshInterval = async (sec: 2 | 5) => {
+    const res = await apiFetch<{ workspace: WorkspaceState }>('/api/user/preferences', {
+      method: 'POST',
+      body: JSON.stringify({ refreshIntervalSec: sec }),
+    });
+    setWorkspace(res.workspace);
+  };
+
+  const handleUpdateTradingRules = async (partial: Partial<TradingRulesConfig>) => {
+    const res = await apiFetch<{ workspace: WorkspaceState }>('/api/user/preferences', {
+      method: 'POST',
+      body: JSON.stringify({ tradingRules: partial }),
+    });
+    setWorkspace(res.workspace);
+  };
+
   const capitalConnector = useMemo(
     () => workspace?.exchanges.find((e) => e.provider === 'Capital.com') ?? null,
     [workspace?.exchanges],
@@ -508,9 +559,29 @@ export default function App() {
       }
       setCapitalSyncing(true);
       try {
-        const query = `?exchangeId=${encodeURIComponent(targetId)}`;
+        const query = `?exchangeId=${encodeURIComponent(targetId)}&autoGuard=1`;
         const res = await apiFetch<
-          | (Omit<CapitalLiveSnapshot, 'syncedAt'> & { needsReconnect?: false })
+          | (Omit<CapitalLiveSnapshot, 'syncedAt'> & {
+              needsReconnect?: false;
+              workspace?: WorkspaceState;
+              guardStatuses?: Record<
+                string,
+                {
+                  secondSlArmed: boolean;
+                  secondSlFloorUsd: number | null;
+                  secondSlPrice: number | null;
+                  progressPct: number;
+                  peakUsd: number;
+                }
+              >;
+              autoClosedEvents?: Array<{
+                source: string;
+                symbol: string;
+                triggerType: string;
+                reason: string;
+                pnl: number;
+              }>;
+            })
           | { needsReconnect: true; error: string }
         >(`/api/capital/account${query}`);
 
@@ -520,8 +591,53 @@ export default function App() {
           return null;
         }
 
+        const typedRes = res as Omit<CapitalLiveSnapshot, 'syncedAt'> & {
+          workspace?: WorkspaceState;
+          guardStatuses?: Record<
+            string,
+            {
+              secondSlArmed: boolean;
+              secondSlFloorUsd: number | null;
+              secondSlPrice: number | null;
+              progressPct: number;
+              peakUsd: number;
+            }
+          >;
+          autoClosedEvents?: Array<{
+            source: string;
+            symbol: string;
+            triggerType: string;
+            reason: string;
+            pnl: number;
+          }>;
+        };
+
+        if (typedRes.workspace) {
+          setWorkspace(typedRes.workspace);
+        }
+        if (typedRes.guardStatuses) {
+          setGuardStatuses(typedRes.guardStatuses);
+        }
+        if (typedRes.autoClosedEvents && typedRes.autoClosedEvents.length > 0) {
+          const ev = typedRes.autoClosedEvents[0];
+          const notif: AppNotification = {
+            id: `GUARD-${Date.now()}`,
+            title: `Protección SL/TP ejecutada (${ev.symbol})`,
+            message: ev.reason,
+            symbol: ev.symbol,
+            severity: ev.pnl >= 0 ? 'success' : 'warning',
+            createdAt: Date.now(),
+            read: false,
+          };
+          setLiveToast(notif);
+          playSignalChime();
+        }
+
         const full: CapitalLiveSnapshot = {
-          ...(res as Omit<CapitalLiveSnapshot, 'syncedAt'>),
+          exchange: typedRes.exchange,
+          accounts: typedRes.accounts,
+          positions: typedRes.positions,
+          workingOrders: typedRes.workingOrders,
           syncedAt: Date.now(),
         };
         setCapitalSnapshot(full);
@@ -536,10 +652,10 @@ export default function App() {
         setCapitalSyncing(false);
       }
     },
-    [apiFetch, capitalConnectorId],
+    [apiFetch, capitalConnectorId, playSignalChime],
   );
 
-  // Automatic real-time 5s polling for connected Capital.com Demo / Live account
+  // Automatic 2s / 5s polling for Capital.com Demo / Live + risk guard evaluation
   useEffect(() => {
     if (!capitalConnector || !token || workspace?.user.vaultLocked) {
       if (!capitalConnector) {
@@ -555,9 +671,73 @@ export default function App() {
     }
     const timer = setInterval(() => {
       void refreshCapitalSnapshot(capitalConnector.id);
-    }, 5000);
+    }, refreshIntervalSec * 1000);
     return () => clearInterval(timer);
-  }, [capitalConnector, token, workspace?.user.vaultLocked, refreshCapitalSnapshot]);
+  }, [
+    capitalConnector,
+    token,
+    workspace?.user.vaultLocked,
+    refreshIntervalSec,
+    refreshCapitalSnapshot,
+  ]);
+
+  // Automatic 2s / 5s risk guard polling for local simulator positions (when Capital is not connected or has local positions)
+  const localPositionsCount = workspace?.positions.length ?? 0;
+  useEffect(() => {
+    if (!token || workspace?.user.vaultLocked || localPositionsCount === 0) {
+      return;
+    }
+    const runEval = () => {
+      void apiFetch<{
+        workspace: WorkspaceState;
+        closedEvents: Array<{
+          source: string;
+          symbol: string;
+          triggerType: string;
+          reason: string;
+          pnl: number;
+        }>;
+        guardStatuses: Record<
+          string,
+          {
+            secondSlArmed: boolean;
+            secondSlFloorUsd: number | null;
+            secondSlPrice: number | null;
+            progressPct: number;
+            peakUsd: number;
+          }
+        >;
+      }>('/api/risk/evaluate', { method: 'POST' })
+        .then((res) => {
+          setWorkspace(res.workspace);
+          setGuardStatuses((prev) => ({ ...prev, ...res.guardStatuses }));
+          if (res.closedEvents.length > 0) {
+            const ev = res.closedEvents[0];
+            setLiveToast({
+              id: `LOCAL-GUARD-${Date.now()}`,
+              title: `Cierre automático: ${ev.symbol}`,
+              message: ev.reason,
+              symbol: ev.symbol,
+              severity: ev.pnl >= 0 ? 'success' : 'warning',
+              createdAt: Date.now(),
+              read: false,
+            });
+            playSignalChime();
+          }
+        })
+        .catch(() => {});
+    };
+
+    const timer = setInterval(runEval, refreshIntervalSec * 1000);
+    return () => clearInterval(timer);
+  }, [
+    token,
+    workspace?.user.vaultLocked,
+    localPositionsCount,
+    refreshIntervalSec,
+    apiFetch,
+    playSignalChime,
+  ]);
 
   const handleExecuteOrder = async (payload: {
     symbol: string;
@@ -752,27 +932,23 @@ export default function App() {
     await refreshCapitalSnapshot(exchangeId);
   };
 
-  const handleFetchBinanceAccount = async (exchangeId?: string) => {
-    const query = exchangeId ? `?exchangeId=${encodeURIComponent(exchangeId)}` : '';
-    return apiFetch<{
-      exchange: {
-        id: string;
-        label: string;
-        mode: 'Paper' | 'Live';
-        maskedKey: string;
-        lastSyncAt: number;
-      };
-      balances: BinanceBalance[];
-      openOrders: BinanceOpenOrder[];
-    }>(`/api/binance/account${query}`);
-  };
-
-  const handleCancelBinanceOrder = async (symbol: string, orderId: number, exchangeId?: string) => {
-    const query = exchangeId ? `?exchangeId=${encodeURIComponent(exchangeId)}` : '';
-    await apiFetch<{ ok: boolean; message: string }>(
-      `/api/binance/order/${encodeURIComponent(symbol)}/${orderId}${query}`,
-      { method: 'DELETE' },
-    );
+  const handleCloseAllPositions = async (): Promise<{ message: string }> => {
+    setCloseAllBusy(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        workspace: WorkspaceState;
+        message: string;
+      }>('/api/positions/close-all', { method: 'POST' });
+      setWorkspace(res.workspace);
+      setGuardStatuses({});
+      if (capitalConnectorId) {
+        await refreshCapitalSnapshot(capitalConnectorId);
+      }
+      return { message: res.message };
+    } finally {
+      setCloseAllBusy(false);
+    }
   };
 
   const handleTestExchange = async (id: string) => {
@@ -1126,7 +1302,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setActiveTab('portfolio')}
-                    title="Cuenta Capital.com sincronizada cada 5s (compara con tu app original)"
+                    title={`Cuenta Capital.com sincronizada cada ${refreshIntervalSec}s`}
                     className="hidden md:flex items-center gap-4 rounded-lg border border-emerald-500/40 bg-emerald-50/50 dark:bg-emerald-950/25 px-3 py-1.5 text-left hover:border-emerald-500 transition-colors"
                   >
                     <div>
@@ -1262,9 +1438,18 @@ export default function App() {
                   exchanges={workspace.exchanges}
                   riskProfile={workspace.user.riskProfile}
                   autoSignalsEnabled={workspace.user.autoSignalsEnabled ?? true}
+                  favoriteSymbols={workspace.user.favoriteSymbols ?? DEFAULT_FAVORITE_SYMBOLS}
+                  refreshIntervalSec={refreshIntervalSec}
+                  tradingRules={workspace.user.tradingRules ?? DEFAULT_TRADING_RULES}
+                  guardStatuses={guardStatuses}
+                  closeAllBusy={closeAllBusy}
                   soundAlerts={soundAlerts}
                   onToggleAutoSignals={handleToggleAutoSignals}
                   onToggleSoundAlerts={() => setSoundAlerts((v) => !v)}
+                  onToggleFavorite={handleToggleFavorite}
+                  onChangeRefreshInterval={handleChangeRefreshInterval}
+                  onUpdateTradingRules={handleUpdateTradingRules}
+                  onCloseAllPositions={handleCloseAllPositions}
                   pushPermission={pushNotifications.permission}
                   swState={pushNotifications.swState}
                   pushBusy={pushNotifications.busy}
@@ -1287,13 +1472,14 @@ export default function App() {
                   capitalSnapshot={capitalSnapshot}
                   capitalSyncError={capitalSyncError}
                   capitalSyncing={capitalSyncing}
+                  refreshIntervalSec={refreshIntervalSec}
+                  closeAllBusy={closeAllBusy}
                   onOpenAssetInTerminal={openAssetInTerminal}
                   onExecuteOrder={handleExecuteOrder}
                   onFundsMove={handleFundsMove}
                   onFetchCapitalAccount={handleFetchCapitalAccount}
                   onCloseCapitalPosition={handleCloseCapitalPosition}
-                  onFetchBinanceAccount={handleFetchBinanceAccount}
-                  onCancelBinanceOrder={handleCancelBinanceOrder}
+                  onCloseAllPositions={handleCloseAllPositions}
                   onOpenSecurity={() => setActiveTab('security')}
                 />
               )}

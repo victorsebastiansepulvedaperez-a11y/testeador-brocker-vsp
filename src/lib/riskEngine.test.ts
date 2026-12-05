@@ -1,0 +1,140 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  DEFAULT_TRADING_RULES,
+  evaluatePositionRiskGuard,
+  evaluateTradingSchedule,
+  sanitizeTradingRules,
+} from './riskEngine';
+
+test('evaluateTradingSchedule enforces 06:00 to 10:00 AM window strictly in configured timezone', () => {
+  const rules = sanitizeTradingRules({
+    scheduleEnabled: true,
+    startTime: '06:00',
+    endTime: '10:00',
+    timezone: 'UTC',
+  });
+
+  // 05:59 UTC -> blocked
+  assert.equal(evaluateTradingSchedule(rules, Date.UTC(2026, 11, 5, 5, 59, 0)).canOpenNewTrades, false);
+  // 06:00 UTC -> allowed
+  assert.equal(evaluateTradingSchedule(rules, Date.UTC(2026, 11, 5, 6, 0, 0)).canOpenNewTrades, true);
+  // 09:59 UTC -> allowed
+  assert.equal(evaluateTradingSchedule(rules, Date.UTC(2026, 11, 5, 9, 59, 0)).canOpenNewTrades, true);
+  // 10:00 UTC -> cutoff reached, blocked
+  assert.equal(evaluateTradingSchedule(rules, Date.UTC(2026, 11, 5, 10, 0, 0)).canOpenNewTrades, false);
+
+  // Disabled for testing -> always allowed
+  const disabled = { ...rules, scheduleEnabled: false };
+  assert.equal(evaluateTradingSchedule(disabled, Date.UTC(2026, 11, 5, 15, 0, 0)).canOpenNewTrades, true);
+});
+
+test('evaluatePositionRiskGuard cuts at +$1 TP and -$1 SL when fixedDollarRuleEnabled is true', () => {
+  const rules = { ...DEFAULT_TRADING_RULES, fixedDollarRuleEnabled: true };
+
+  const tpHit = evaluatePositionRiskGuard(
+    {
+      id: 'deal-1',
+      symbol: 'EUR/USD',
+      side: 'BUY',
+      entryPrice: 1.08,
+      currentPrice: 1.082,
+      quantity: 500,
+      uplUsd: 1.05,
+      stopLoss: 1.06,
+      takeProfit: 1.12,
+      decimals: 4,
+    },
+    rules,
+  );
+  assert.equal(tpHit.shouldClose, true);
+  assert.equal(tpHit.triggerType, 'FIXED_DOLLAR_TP');
+
+  const slHit = evaluatePositionRiskGuard(
+    {
+      id: 'deal-2',
+      symbol: 'EUR/USD',
+      side: 'BUY',
+      entryPrice: 1.08,
+      currentPrice: 1.078,
+      quantity: 500,
+      uplUsd: -1.02,
+      stopLoss: 1.06,
+      takeProfit: 1.12,
+      decimals: 4,
+    },
+    rules,
+  );
+  assert.equal(slHit.shouldClose, true);
+  assert.equal(slHit.triggerType, 'FIXED_DOLLAR_SL');
+});
+
+test('evaluatePositionRiskGuard arms 2nd Stop-Loss at 50% of TP and closes on 10% pullback when $1 rule is disabled', () => {
+  const rules = {
+    ...DEFAULT_TRADING_RULES,
+    fixedDollarRuleEnabled: false,
+    secondStopLossEnabled: true,
+    tpActivationPct: 50,
+    tpTrailingDropPct: 10,
+  };
+
+  // Entry 100, TP 120 (+20 target). Currently at 105 (25% progress, +$5) -> not armed yet, passes $1 safely
+  const step1 = evaluatePositionRiskGuard(
+    {
+      id: 'deal-tp',
+      symbol: 'XAU/USD',
+      side: 'BUY',
+      entryPrice: 100,
+      currentPrice: 105,
+      quantity: 1,
+      uplUsd: 5,
+      stopLoss: 90,
+      takeProfit: 120,
+    },
+    rules,
+  );
+  assert.equal(step1.shouldClose, false);
+  assert.equal(step1.secondSlArmed, false);
+
+  // Price reaches halfway to TP: 110 (50% progress, +$10 USD) -> 2nd Stop-Loss arms with floor at $9.00 (10% below $10)
+  const step2 = evaluatePositionRiskGuard(
+    {
+      id: 'deal-tp',
+      symbol: 'XAU/USD',
+      side: 'BUY',
+      entryPrice: 100,
+      currentPrice: 110,
+      quantity: 1,
+      uplUsd: 10,
+      stopLoss: 90,
+      takeProfit: 120,
+      prevPeakUsd: step1.nextPeakUsd,
+      prevPeakProgressPct: step1.nextPeakProgressPct,
+    },
+    rules,
+  );
+  assert.equal(step2.shouldClose, false);
+  assert.equal(step2.secondSlArmed, true);
+  assert.equal(step2.secondSlFloorUsd, 9);
+  assert.equal(step2.secondSlPrice, 109);
+
+  // Price pulls back 10% from the $10 halfway peak down to $109 (+$9 USD) -> 2nd Stop-Loss triggers!
+  const step3 = evaluatePositionRiskGuard(
+    {
+      id: 'deal-tp',
+      symbol: 'XAU/USD',
+      side: 'BUY',
+      entryPrice: 100,
+      currentPrice: 109,
+      quantity: 1,
+      uplUsd: 9,
+      stopLoss: 90,
+      takeProfit: 120,
+      prevPeakUsd: step2.nextPeakUsd,
+      prevPeakProgressPct: step2.nextPeakProgressPct,
+    },
+    rules,
+  );
+  assert.equal(step3.shouldClose, true);
+  assert.equal(step3.triggerType, 'SECOND_SL_TP');
+});

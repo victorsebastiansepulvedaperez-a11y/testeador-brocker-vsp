@@ -8,12 +8,17 @@ import {
   BrainCircuit,
   Briefcase,
   CheckCircle2,
+  Clock,
   Eye,
   EyeOff,
   LineChart,
   Radar,
   RefreshCw,
+  Shield,
   ShieldAlert,
+  Star,
+  Timer,
+  Trash2,
   TrendingUp,
   Volume2,
   VolumeX,
@@ -32,7 +37,9 @@ import type {
   PortfolioPosition,
   TechnicalSnapshot,
   Timeframe,
+  TradingRulesConfig,
 } from '../lib/types';
+import { evaluateTradingSchedule } from '../lib/riskEngine';
 import { ZoomableAssetChart } from './ZoomableAssetChart';
 import { formatCurrency, formatPct, formatPrice, formatTimeOnly } from '../utils/format';
 
@@ -41,6 +48,14 @@ interface PortfolioSummary {
   investedValue: number;
   totalEquity: number;
   unrealizedPnl: number;
+}
+
+interface GuardStatusView {
+  secondSlArmed: boolean;
+  secondSlFloorUsd: number | null;
+  secondSlPrice: number | null;
+  progressPct: number;
+  peakUsd: number;
 }
 
 interface TradingTerminalViewProps {
@@ -63,9 +78,18 @@ interface TradingTerminalViewProps {
   exchanges: ExchangeConnection[];
   riskProfile: 'Conservador' | 'Moderado' | 'Agresivo';
   autoSignalsEnabled: boolean;
+  favoriteSymbols: string[];
+  refreshIntervalSec: 2 | 5;
+  tradingRules: TradingRulesConfig;
+  guardStatuses: Record<string, GuardStatusView>;
+  closeAllBusy: boolean;
   soundAlerts: boolean;
   onToggleAutoSignals: (enabled: boolean) => Promise<void>;
   onToggleSoundAlerts: () => void;
+  onToggleFavorite: (symbol: string) => Promise<void>;
+  onChangeRefreshInterval: (sec: 2 | 5) => Promise<void>;
+  onUpdateTradingRules: (partial: Partial<TradingRulesConfig>) => Promise<void>;
+  onCloseAllPositions: () => Promise<{ message: string }>;
   pushPermission?: 'default' | 'granted' | 'denied' | 'unsupported';
   swState?: 'checking' | 'ready' | 'unsupported' | 'error';
   pushBusy?: boolean;
@@ -92,8 +116,6 @@ interface TradingTerminalViewProps {
   onOpenManual: () => void;
 }
 
-const BINANCE_SPOT_SYMBOLS = new Set(['BTC-USD', 'ETH-USD', 'SOL-USD', 'BNB-USD']);
-
 const TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '1H', '1D'];
 
 export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
@@ -116,9 +138,18 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
   exchanges,
   riskProfile,
   autoSignalsEnabled,
+  favoriteSymbols,
+  refreshIntervalSec,
+  tradingRules,
+  guardStatuses,
+  closeAllBusy,
   soundAlerts,
   onToggleAutoSignals,
   onToggleSoundAlerts,
+  onToggleFavorite,
+  onChangeRefreshInterval,
+  onUpdateTradingRules,
+  onCloseAllPositions,
   pushPermission,
   swState,
   pushBusy,
@@ -138,7 +169,14 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
   const [hiddenCharts, setHiddenCharts] = useState<Record<string, boolean>>({});
   const [zoomModalSymbol, setZoomModalSymbol] = useState<string | null>(null);
   const [aiExchangeScope, setAiExchangeScope] = useState<string>('ALL');
-  const [aiTargetSymbol, setAiTargetSymbol] = useState<string>(selectedSymbol || 'NVDA');
+  const [aiTargetSymbol, setAiTargetSymbol] = useState<string>(selectedSymbol || 'EUR/USD');
+  const [watchlistFilter, setWatchlistFilter] = useState<'FAVORITES' | 'DIVISAS' | 'ALL'>(
+    favoriteSymbols.length > 0 ? 'FAVORITES' : 'ALL',
+  );
+  const [nowClockMs, setNowClockMs] = useState<number>(() => Date.now());
+  const [rulesEditOpen, setRulesEditOpen] = useState(false);
+  const [rulesBusy, setRulesBusy] = useState(false);
+  const [closeAllFeedback, setCloseAllFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const [side, setSide] = useState<OrderSide>('BUY');
   const [orderType, setOrderType] = useState<OrderType>('MARKET');
@@ -162,6 +200,32 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
   const orderTicketRef = useRef<HTMLFormElement | null>(null);
   const pendingSignalRef = useRef<AssetSignal | null>(null);
   const manualLevelsRef = useRef(false);
+
+  useEffect(() => {
+    const t = setInterval(() => setNowClockMs(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  const scheduleEval = useMemo(
+    () => evaluateTradingSchedule(tradingRules, nowClockMs),
+    [tradingRules, nowClockMs],
+  );
+
+  const favoriteSet = useMemo(() => new Set(favoriteSymbols), [favoriteSymbols]);
+  const filteredWatchlistAssets = useMemo(() => {
+    if (watchlistFilter === 'FAVORITES') {
+      return assets.filter((a) => favoriteSet.has(a.symbol));
+    }
+    if (watchlistFilter === 'DIVISAS') {
+      return assets.filter((a) => a.category === 'Divisas');
+    }
+    return assets;
+  }, [assets, watchlistFilter, favoriteSet]);
+
+  const divisasCount = useMemo(
+    () => assets.filter((a) => a.category === 'Divisas').length,
+    [assets],
+  );
 
   const signalBySymbol = useMemo(() => {
     const map = new Map<string, AssetSignal>();
@@ -318,9 +382,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
   }
 
   const activeExchange = exchanges.find((ex) => ex.id === selectedExchangeId) ?? null;
-  const isBinanceSelected = activeExchange?.provider === 'Binance';
   const isCapitalSelected = activeExchange?.provider === 'Capital.com';
-  const isBinancePairSupported = BINANCE_SPOT_SYMBOLS.has(asset.symbol);
   const currentHolding = positions.find((p) => p.symbol === asset.symbol);
   const qtyNum = Number(quantity) || 0;
   const execPrice = orderType === 'LIMIT' && Number(limitPrice) > 0 ? Number(limitPrice) : asset.price;
@@ -386,9 +448,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
         type: 'ok',
         text: isCapitalSelected
           ? `Operación enviada a Capital.com ${activeExchange?.mode === 'Paper' ? 'Demo' : 'Live (Real)'}: ${qtyNum} ${asset.symbol}.`
-          : isBinanceSelected
-            ? `Orden enviada a Binance ${activeExchange?.mode === 'Paper' ? 'Testnet (Demo)' : 'Live (Real)'}: ${qtyNum} ${asset.symbol}.`
-            : `Orden de ${side === 'BUY' ? 'compra' : 'venta'} ejecutada (${qtyNum} ${asset.symbol}).`,
+          : `Orden de ${side === 'BUY' ? 'compra' : 'venta'} ejecutada (${qtyNum} ${asset.symbol}).`,
       });
     } catch (err: unknown) {
       setOrderMessage({
@@ -501,7 +561,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
   const computeQuickQuantity = (symbol: string, price: number): number => {
     if (!Number.isFinite(price) || price <= 0) return 1;
     const raw = quickAmountUsd / price;
-    if (symbol === 'EUR/USD') {
+    if (symbol === 'EUR/USD' || symbol === 'GBP/USD' || symbol === 'USD/JPY') {
       return Math.max(100, Math.round(raw));
     }
     if (price >= 10_000) {
@@ -559,9 +619,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
 
       const brokerName = isCapitalSelected
         ? `Capital.com ${activeExchange?.mode === 'Paper' ? 'Demo' : 'Live'}`
-        : isBinanceSelected
-          ? `Binance ${activeExchange?.mode === 'Paper' ? 'Testnet' : 'Live'}`
-          : 'Simulador Local';
+        : 'Simulador Local';
 
       const okMsg = `${targetSide === 'BUY' ? 'Compra' : 'Venta'} ejecutada en ${brokerName}: ${quickQty} ${targetAsset.symbol} · SL $${levels.sl} · TP $${levels.tp}.`;
       setQuickFeedback({ type: 'ok', text: okMsg });
@@ -575,9 +633,36 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
     }
   };
 
+  const totalOpenCount =
+    positions.length +
+    (capitalSnapshot?.positions.length ?? 0) +
+    (capitalSnapshot?.workingOrders.length ?? 0);
+
+  const handleCloseAllNow = async () => {
+    setCloseAllFeedback(null);
+    try {
+      const res = await onCloseAllPositions();
+      setCloseAllFeedback({ type: 'ok', text: res.message });
+    } catch (err: unknown) {
+      setCloseAllFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'No se pudieron cerrar todas las posiciones.',
+      });
+    }
+  };
+
+  const handleRulePatch = async (patch: Partial<TradingRulesConfig>) => {
+    setRulesBusy(true);
+    try {
+      await onUpdateTradingRules(patch);
+    } finally {
+      setRulesBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
-      {/* 1. Clear "Cuánto Tengo" Money Summary Bar */}
+      {/* 1. Clear "Cuánto Tengo" Money Summary Bar + One-Tap Close All */}
       <section
         aria-label="Resumen claro de tu saldo y posición"
         data-testid="money-summary-bar"
@@ -591,6 +676,18 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
             </h2>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="close-all-positions-btn"
+              disabled={closeAllBusy || totalOpenCount === 0}
+              onClick={() => void handleCloseAllNow()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-45 px-3 py-1.5 text-xs font-semibold text-white transition-colors whitespace-nowrap"
+            >
+              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+              {closeAllBusy
+                ? 'Cerrando todas...'
+                : `Cerrar / Cancelar Todas (${totalOpenCount})`}
+            </button>
             <button
               type="button"
               onClick={onOpenManual}
@@ -619,6 +716,27 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
           </div>
         </div>
 
+        {closeAllFeedback && (
+          <div
+            role="status"
+            className={`flex items-center justify-between gap-2 rounded-lg border px-3.5 py-2 text-xs ${
+              closeAllFeedback.type === 'ok'
+                ? 'border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/35 text-emerald-800 dark:text-emerald-300'
+                : 'border-rose-500/40 bg-rose-50 dark:bg-rose-950/35 text-rose-800 dark:text-rose-300'
+            }`}
+          >
+            <span>{closeAllFeedback.text}</span>
+            <button
+              type="button"
+              onClick={() => setCloseAllFeedback(null)}
+              className="opacity-70 hover:opacity-100"
+              aria-label="Cerrar aviso de cierre masivo"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {/* Connected Capital.com Real-Time Account Comparison Strip */}
         {capitalConnected && (
           <div
@@ -628,7 +746,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-xs font-bold text-emerald-800 dark:text-emerald-300">
                 Cuenta Conectada: Capital.com{' '}
-                {capitalSnapshot?.exchange.mode === 'Live' ? 'Live (Real)' : 'Demo'} · Sincronizada cada 5s
+                {capitalSnapshot?.exchange.mode === 'Live' ? 'Live (Real)' : 'Demo'} · Sincronizada cada {refreshIntervalSec}s
               </div>
               <div className="flex items-center gap-2 text-[11px] font-mono text-slate-600 dark:text-slate-300">
                 {capitalSnapshot && <span>Última lectura: {formatTimeOnly(capitalSnapshot.syncedAt)}</span>}
@@ -773,6 +891,312 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
             </span>
           </div>
         </div>
+
+        {/* Active Risk Guard Monitor for Open Trades */}
+        {((capitalSnapshot?.positions.length ?? 0) > 0 || positions.length > 0) && (
+          <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-slate-900 dark:text-white">
+                Protección en Vivo de Posiciones Abiertas ({positions.length + (capitalSnapshot?.positions.length ?? 0)})
+              </span>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                {tradingRules.fixedDollarRuleEnabled
+                  ? `Corte programado activo: +$${tradingRules.fixedDollarTakeProfitUsd.toFixed(2)} / -$${tradingRules.fixedDollarStopLossUsd.toFixed(2)} USD`
+                  : tradingRules.secondStopLossEnabled
+                    ? `2º Stop-Loss en TP activo: se arma al ${tradingRules.tpActivationPct}% y cierra si cae ${tradingRules.tpTrailingDropPct}%`
+                    : 'Protección automática pausada'}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
+              {capitalSnapshot?.positions.map((cp) => {
+                const gs = guardStatuses[`CAP:${cp.dealId}`];
+                return (
+                  <div
+                    key={cp.dealId}
+                    className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 px-3 py-2 text-[11px] flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-bold text-slate-900 dark:text-white truncate">
+                        Capital.com · {cp.epic} ({cp.direction})
+                      </div>
+                      <div className="text-slate-500 dark:text-slate-400 font-mono">
+                        {gs?.secondSlArmed
+                          ? `2º SL Armado · Piso +$${gs.secondSlFloorUsd?.toFixed(2)} (Pico +$${gs.peakUsd.toFixed(2)})`
+                          : tradingRules.fixedDollarRuleEnabled
+                            ? `Corte en +$${tradingRules.fixedDollarTakeProfitUsd} / -$${tradingRules.fixedDollarStopLossUsd}`
+                            : `Progreso TP: ${gs?.progressPct ?? 0}% (arma al ${tradingRules.tpActivationPct}%)`}
+                      </div>
+                    </div>
+                    <span
+                      className={`font-mono tabular-nums font-bold shrink-0 ${
+                        cp.upl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      {cp.upl >= 0 ? '+' : ''}
+                      {cp.upl.toFixed(2)} {cp.currency}
+                    </span>
+                  </div>
+                );
+              })}
+
+              {positions.map((lp) => {
+                const liveAsset = assets.find((a) => a.symbol === lp.symbol);
+                const curPrice = liveAsset?.price ?? lp.avgEntryPrice;
+                const upl = (curPrice - lp.avgEntryPrice) * lp.quantity;
+                const gs = guardStatuses[`LOCAL:${lp.symbol}`];
+                return (
+                  <div
+                    key={lp.symbol}
+                    className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 px-3 py-2 text-[11px] flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-bold text-slate-900 dark:text-white truncate">
+                        Local · {lp.symbol} ({lp.quantity} uds)
+                      </div>
+                      <div className="text-slate-500 dark:text-slate-400 font-mono">
+                        {gs?.secondSlArmed
+                          ? `2º SL Armado · Piso +$${gs.secondSlFloorUsd?.toFixed(2)} (Pico +$${gs.peakUsd.toFixed(2)})`
+                          : tradingRules.fixedDollarRuleEnabled
+                            ? `Corte en +$${tradingRules.fixedDollarTakeProfitUsd} / -$${tradingRules.fixedDollarStopLossUsd}`
+                            : `Progreso TP: ${gs?.progressPct ?? 0}% (arma al ${tradingRules.tpActivationPct}%)`}
+                      </div>
+                    </div>
+                    <span
+                      className={`font-mono tabular-nums font-bold shrink-0 ${
+                        upl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      {upl >= 0 ? '+' : ''}
+                      {formatCurrency(upl)}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* 1B. Control de Horario (06:00–10:00 AM), Regla $1 USD, Doble Stop-Loss y Velocidad (2s / 5s) */}
+      <section
+        aria-label="Reglas de horario, doble stop-loss y actualización"
+        data-testid="risk-schedule-control-bar"
+        className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-4 sm:p-5 space-y-3"
+      >
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+          {/* Horario 06:00 - 10:00 AM */}
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex items-center gap-2">
+              <Clock className="w-4 h-4 text-emerald-500 shrink-0" aria-hidden="true" />
+              <span className="text-xs font-bold text-slate-900 dark:text-white">
+                Horario ({tradingRules.startTime} – {tradingRules.endTime})
+              </span>
+            </div>
+            <span
+              className={`font-mono tabular-nums text-xs font-semibold ${
+                scheduleEval.canOpenNewTrades
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {scheduleEval.currentTimeLabel} ·{' '}
+              {!tradingRules.scheduleEnabled
+                ? 'Modo Libre (Pruebas)'
+                : scheduleEval.isWithinWindow
+                  ? 'Dentro de horario'
+                  : 'Fuera de horario (bloqueado)'}
+            </span>
+            <button
+              type="button"
+              data-testid="toggle-schedule-btn"
+              disabled={rulesBusy}
+              onClick={() => void handleRulePatch({ scheduleEnabled: !tradingRules.scheduleEnabled })}
+              className={`rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
+                tradingRules.scheduleEnabled
+                  ? 'border-emerald-500/50 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                  : 'border-amber-500/50 bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300'
+              }`}
+            >
+              {tradingRules.scheduleEnabled ? 'Horario Activo' : 'Horario Desactivado'}
+            </button>
+          </div>
+
+          {/* Toggles: Corte $1 + 2º Stop-Loss + Frecuencia 2s/5s + Editar */}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="toggle-fixed-dollar-btn"
+              disabled={rulesBusy}
+              onClick={() =>
+                void handleRulePatch({
+                  fixedDollarRuleEnabled: !tradingRules.fixedDollarRuleEnabled,
+                })
+              }
+              title="Cierra automáticamente al alcanzar +$1 USD de ganancia o -$1 USD de pérdida"
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                tradingRules.fixedDollarRuleEnabled
+                  ? 'border-emerald-500/50 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <Shield className="w-3.5 h-3.5" aria-hidden="true" />
+              Corte ${tradingRules.fixedDollarTakeProfitUsd} / -${tradingRules.fixedDollarStopLossUsd}:{' '}
+              {tradingRules.fixedDollarRuleEnabled ? 'Activo' : 'Desactivado'}
+            </button>
+
+            <button
+              type="button"
+              data-testid="toggle-second-sl-btn"
+              disabled={rulesBusy}
+              onClick={() =>
+                void handleRulePatch({
+                  secondStopLossEnabled: !tradingRules.secondStopLossEnabled,
+                })
+              }
+              title="Al llegar a la mitad (50%) del Take-Profit, arma un 2º Stop-Loss que cierra si retrocede 10%"
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                tradingRules.secondStopLossEnabled
+                  ? 'border-sky-500/50 bg-sky-50 dark:bg-sky-950/30 text-sky-700 dark:text-sky-300'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              2º SL en TP ({tradingRules.tpActivationPct}% / -{tradingRules.tpTrailingDropPct}%):{' '}
+              {tradingRules.secondStopLossEnabled ? 'Activo' : 'Pausado'}
+            </button>
+
+            <div
+              role="group"
+              aria-label="Frecuencia de actualización"
+              className="inline-flex items-center gap-1 rounded-md bg-slate-100 dark:bg-slate-800/80 p-0.5"
+            >
+              <Timer className="w-3.5 h-3.5 ml-1.5 text-slate-500" aria-hidden="true" />
+              {([2, 5] as const).map((sec) => (
+                <button
+                  key={sec}
+                  type="button"
+                  data-testid={`refresh-rate-${sec}s`}
+                  onClick={() => void onChangeRefreshInterval(sec)}
+                  className={`px-2 py-1 text-[11px] font-mono font-semibold rounded transition-colors ${
+                    refreshIntervalSec === sec
+                      ? 'bg-white dark:bg-slate-900 text-emerald-600 dark:text-emerald-400 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  {sec}s
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setRulesEditOpen((v) => !v)}
+              className="rounded-md border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              {rulesEditOpen ? 'Ocultar ajustes' : 'Ajustar reglas'}
+            </button>
+          </div>
+        </div>
+
+        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+          {tradingRules.fixedDollarRuleEnabled
+            ? `Regla $1 activa: las operaciones se cerrarán automáticamente al ganar +$${tradingRules.fixedDollarTakeProfitUsd.toFixed(2)} USD o perder -$${tradingRules.fixedDollarStopLossUsd.toFixed(2)} USD. Desactívala para dejar correr ganancias mayores.`
+            : `Modo ganancias extendidas activo: el 2º Stop-Loss en Take-Profit se armará al alcanzar el ${tradingRules.tpActivationPct}% de tu Take-Profit y cerrará para proteger ganancias si retrocede ${tradingRules.tpTrailingDropPct}%.`}
+        </p>
+
+        {rulesEditOpen && (
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 pt-3 border-t border-slate-200 dark:border-slate-800 text-xs">
+            <div>
+              <label htmlFor="rule-start" className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                Hora inicio
+              </label>
+              <input
+                id="rule-start"
+                type="time"
+                value={tradingRules.startTime}
+                onChange={(e) => void handleRulePatch({ startTime: e.target.value })}
+                className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-mono text-slate-900 dark:text-white"
+              />
+            </div>
+            <div>
+              <label htmlFor="rule-end" className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                Hora límite
+              </label>
+              <input
+                id="rule-end"
+                type="time"
+                value={tradingRules.endTime}
+                onChange={(e) => void handleRulePatch({ endTime: e.target.value })}
+                className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-mono text-slate-900 dark:text-white"
+              />
+            </div>
+            <div>
+              <label htmlFor="rule-tp-usd" className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                Corte Ganancia ($)
+              </label>
+              <input
+                id="rule-tp-usd"
+                type="number"
+                step="0.5"
+                min="0.5"
+                value={tradingRules.fixedDollarTakeProfitUsd}
+                onChange={(e) =>
+                  void handleRulePatch({ fixedDollarTakeProfitUsd: Number(e.target.value) || 1 })
+                }
+                className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-mono text-slate-900 dark:text-white"
+              />
+            </div>
+            <div>
+              <label htmlFor="rule-sl-usd" className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                Corte Pérdida ($)
+              </label>
+              <input
+                id="rule-sl-usd"
+                type="number"
+                step="0.5"
+                min="0.5"
+                value={tradingRules.fixedDollarStopLossUsd}
+                onChange={(e) =>
+                  void handleRulePatch({ fixedDollarStopLossUsd: Number(e.target.value) || 1 })
+                }
+                className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-mono text-slate-900 dark:text-white"
+              />
+            </div>
+            <div>
+              <label htmlFor="rule-act-pct" className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                Armar 2º SL (% TP)
+              </label>
+              <input
+                id="rule-act-pct"
+                type="number"
+                step="5"
+                min="10"
+                max="95"
+                value={tradingRules.tpActivationPct}
+                onChange={(e) =>
+                  void handleRulePatch({ tpActivationPct: Number(e.target.value) || 50 })
+                }
+                className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-mono text-slate-900 dark:text-white"
+              />
+            </div>
+            <div>
+              <label htmlFor="rule-drop-pct" className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                Retroceso máx (%)
+              </label>
+              <input
+                id="rule-drop-pct"
+                type="number"
+                step="1"
+                min="1"
+                max="80"
+                value={tradingRules.tpTrailingDropPct}
+                onChange={(e) =>
+                  void handleRulePatch({ tpTrailingDropPct: Number(e.target.value) || 10 })
+                }
+                className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-mono text-slate-900 dark:text-white"
+              />
+            </div>
+          </div>
+        )}
       </section>
 
       {/* 2. Automatic Buy / Sell Radar ("Qué Comprar, Cómo Comprar y Cuándo Vender") */}
@@ -968,12 +1392,21 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
         className="space-y-3"
       >
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] px-4 py-3.5">
-          <div>
-            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-              Señal Cuantitativa, Gráfico Individual y Compra / Venta Directa
-            </h3>
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                {watchlistFilter === 'FAVORITES'
+                  ? 'Mis Favoritos (Vista Rápida)'
+                  : watchlistFilter === 'DIVISAS'
+                    ? 'Divisas en Vivo (Forex)'
+                    : 'Todos los Instrumentos y Divisas'}
+              </h3>
+              <span className="text-[11px] font-mono text-emerald-600 dark:text-emerald-400">
+                Actualización cada {refreshIntervalSec}s
+              </span>
+            </div>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Cada divisa o activo incluye su propio gráfico con zoom (puedes ocultarlo o ampliarlo), señal cuantitativa, Stop-Loss y Take-Profit listos para operar en{' '}
+              Marca con la estrella (<span className="text-amber-500">★</span>) tus divisas o activos preferidos para ver solo los que necesitas en{' '}
               <span className="font-semibold text-emerald-600 dark:text-emerald-400">
                 {activeExchange
                   ? `${activeExchange.label} (${activeExchange.mode === 'Paper' ? 'Demo' : 'Real'})`
@@ -983,6 +1416,51 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {/* Favorites / Divisas / Todas segmented filter */}
+            <div
+              role="group"
+              aria-label="Filtrar lista de divisas y activos"
+              className="inline-flex items-center rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1"
+            >
+              <button
+                type="button"
+                data-testid="filter-favorites-btn"
+                onClick={() => setWatchlistFilter('FAVORITES')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap ${
+                  watchlistFilter === 'FAVORITES'
+                    ? 'bg-white dark:bg-slate-900 text-amber-600 dark:text-amber-400 shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <Star className="w-3 h-3 fill-current" aria-hidden="true" />
+                Favoritos ({favoriteSymbols.length})
+              </button>
+              <button
+                type="button"
+                data-testid="filter-divisas-btn"
+                onClick={() => setWatchlistFilter('DIVISAS')}
+                className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap ${
+                  watchlistFilter === 'DIVISAS'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                Divisas ({divisasCount})
+              </button>
+              <button
+                type="button"
+                data-testid="filter-all-btn"
+                onClick={() => setWatchlistFilter('ALL')}
+                className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap ${
+                  watchlistFilter === 'ALL'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                Todas ({assets.length})
+              </button>
+            </div>
+
             {/* Global Timeframe for Card Charts */}
             <div
               role="group"
@@ -1070,10 +1548,26 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
           </div>
         )}
 
+        {filteredWatchlistAssets.length === 0 ? (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-8 text-center space-y-3">
+            <Star className="w-8 h-8 mx-auto text-amber-500/70" aria-hidden="true" />
+            <p className="text-sm text-slate-600 dark:text-slate-300">
+              No tienes divisas ni activos marcados en <strong>Mis Favoritos</strong> aún.
+            </p>
+            <button
+              type="button"
+              onClick={() => setWatchlistFilter('ALL')}
+              className="rounded-lg bg-emerald-600 hover:bg-emerald-700 px-4 py-2 text-xs font-semibold text-white"
+            >
+              Ver todas y elegir favoritas
+            </button>
+          </div>
+        ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-          {assets.map((item) => {
+          {filteredWatchlistAssets.map((item) => {
             const active = item.symbol === asset.symbol;
             const up = item.changePct >= 0;
+            const isFav = favoriteSet.has(item.symbol);
             const itemSignal = signalBySymbol.get(item.symbol);
             const sigAction = itemSignal?.action ?? 'MANTENER';
             const sigLabel =
@@ -1118,7 +1612,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                     : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] hover:border-slate-300 dark:hover:border-slate-700'
                 }`}
               >
-                {/* Top Card Header + Chart Toggle */}
+                {/* Top Card Header + Favorite + Chart Toggle */}
                 <div className="space-y-2.5">
                   <div className="flex items-start justify-between gap-2">
                     <button
@@ -1144,24 +1638,41 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                       </div>
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={() => toggleSingleChart(item.symbol)}
-                      aria-expanded={!isChartHidden}
-                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
-                    >
-                      {isChartHidden ? (
-                        <>
-                          <LineChart className="w-3 h-3 text-emerald-500" aria-hidden="true" />
-                          Ver gráfico
-                        </>
-                      ) : (
-                        <>
-                          <EyeOff className="w-3 h-3" aria-hidden="true" />
-                          Ocultar
-                        </>
-                      )}
-                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        data-testid={`fav-toggle-${item.symbol}`}
+                        onClick={() => void onToggleFavorite(item.symbol)}
+                        aria-label={isFav ? `Quitar ${item.symbol} de favoritos` : `Agregar ${item.symbol} a favoritos`}
+                        title={isFav ? 'Quitar de Favoritos' : 'Agregar a Favoritos'}
+                        className={`rounded-md border p-1 transition-colors ${
+                          isFav
+                            ? 'border-amber-400/60 bg-amber-50 dark:bg-amber-950/30 text-amber-500'
+                            : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 text-slate-400 hover:text-amber-500'
+                        }`}
+                      >
+                        <Star className={`w-3.5 h-3.5 ${isFav ? 'fill-current' : ''}`} />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => toggleSingleChart(item.symbol)}
+                        aria-expanded={!isChartHidden}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                      >
+                        {isChartHidden ? (
+                          <>
+                            <LineChart className="w-3 h-3 text-emerald-500" aria-hidden="true" />
+                            Ver gráfico
+                          </>
+                        ) : (
+                          <>
+                            <EyeOff className="w-3 h-3" aria-hidden="true" />
+                            Ocultar
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </div>
 
                   {/* Price & Quantitative Signal Summary */}
@@ -1279,6 +1790,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
             );
           })}
         </div>
+        )}
       </section>
 
       {/* Bottom Workspace Split: Bolsa-Selectable AI Analyzer (left) + Order Ticket (right) — Large Chart Removed */}
@@ -1651,12 +2163,18 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                 <option value="SIMULATOR">Simulador Local (USD)</option>
                 {exchanges.map((ex) => (
                   <option key={ex.id} value={ex.id}>
-                    {ex.label} ({ex.provider === 'Binance' && ex.mode === 'Paper' ? 'Testnet' : ex.mode === 'Paper' ? 'Demo' : 'Real'})
+                    {ex.label} ({ex.mode === 'Paper' ? 'Demo' : 'Real'})
                   </option>
                 ))}
               </select>
             </div>
           </div>
+
+          {!scheduleEval.canOpenNewTrades && (
+            <div className="rounded-lg border border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+              Fuera de horario ({tradingRules.startTime}–{tradingRules.endTime}). Desactiva el horario en la barra superior si deseas operar en modo prueba.
+            </div>
+          )}
 
           {isCapitalSelected && (
             <div
@@ -1669,24 +2187,6 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
               {activeExchange.mode === 'Live'
                 ? 'ADVERTENCIA: Esta orden abrirá una posición con dinero real en Capital.com Live.'
                 : 'Modo Demo activo: la operación se enviará a Capital.com Demo con capital virtual.'}
-            </div>
-          )}
-
-          {isBinanceSelected && (
-            <div
-              className={`rounded-lg border px-3 py-2 text-xs ${
-                !isBinancePairSupported
-                  ? 'border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
-                  : activeExchange.mode === 'Live'
-                    ? 'border-rose-500/40 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300'
-                    : 'border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
-              }`}
-            >
-              {!isBinancePairSupported
-                ? `Binance Spot solo opera pares Cripto (BTC-USD, ETH-USD, SOL-USD, BNB-USD). Selecciona Simulador Local para ${asset.symbol}.`
-                : activeExchange.mode === 'Live'
-                  ? 'ADVERTENCIA: Las órdenes se ejecutarán con fondos reales en Binance Live.'
-                  : 'Modo Demo activo: las órdenes se enviarán a Binance Spot Testnet con saldo virtual.'}
             </div>
           )}
 

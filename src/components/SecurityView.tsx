@@ -86,9 +86,8 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
   const [bioMsg, setBioMsg] = useState<string | null>(null);
   const [bioErr, setBioErr] = useState<string | null>(null);
 
-  // Exchange Connector state
-  const [provider, setProvider] = useState<ExchangeConnection['provider']>('Capital.com');
-  const [exLabel, setExLabel] = useState('');
+  // Capital.com Connector state
+  const [provider] = useState<ExchangeConnection['provider']>('Capital.com');
   const [exMode, setExMode] = useState<'Paper' | 'Live'>('Paper');
   const [exIdentifier, setExIdentifier] = useState('');
   const [apiKey, setApiKey] = useState('');
@@ -158,19 +157,18 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
     try {
       const msg = await onAddExchange({
         provider,
-        label: exLabel || `${provider} ${exMode === 'Paper' ? 'Demo' : 'Real'}`,
+        label: `Capital.com ${exMode === 'Paper' ? 'Demo' : 'Real'}`,
         mode: exMode,
         apiKey,
         apiSecret,
-        identifier: provider === 'Capital.com' ? exIdentifier : undefined,
+        identifier: exIdentifier,
       });
       setApiKey('');
       setApiSecret('');
       setExIdentifier('');
-      setExLabel('');
-      setExMsg(msg || `API de ${provider} cifrada con AES-256-GCM y vinculada.`);
+      setExMsg(msg || 'API de Capital.com cifrada con AES-256-GCM y vinculada.');
     } catch (err: unknown) {
-      setExErr(err instanceof Error ? err.message : 'Error al conectar exchange.');
+      setExErr(err instanceof Error ? err.message : 'Error al conectar Capital.com.');
     }
   };
 
@@ -449,15 +447,15 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
         </section>
       </div>
 
-      {/* External Exchange API Connectors */}
+      {/* Capital.com API Connectors */}
       <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-200 dark:border-slate-800">
           <div>
             <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-              Integración API con Exchanges y Brokers Externos
+              Integración API con Capital.com (Demo y Real)
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Las claves API se cifran en el servidor con AES-256-GCM y nunca se devuelven al navegador en texto plano.
+              Las credenciales de Capital.com se cifran en el servidor con AES-256-GCM y nunca se devuelven al navegador en texto plano.
             </p>
           </div>
         </div>
@@ -497,15 +495,10 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
             <select
               id="ex-provider"
               value={provider}
-              onChange={(e) => setProvider(e.target.value as ExchangeConnection['provider'])}
-              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
+              disabled
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
             >
               <option value="Capital.com">Capital.com</option>
-              <option value="Binance">Binance</option>
-              <option value="Interactive Brokers">Interactive Brokers</option>
-              <option value="Alpaca">Alpaca</option>
-              <option value="Coinbase Pro">Coinbase Pro</option>
-              <option value="Kraken">Kraken</option>
             </select>
           </div>
 
@@ -522,52 +515,27 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
               onChange={(e) => setExMode(e.target.value as 'Paper' | 'Live')}
               className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
             >
-              <option value="Paper">
-                {provider === 'Capital.com'
-                  ? 'Paper (Capital.com Demo)'
-                  : provider === 'Binance'
-                    ? 'Paper (Binance Testnet Demo)'
-                    : 'Paper (Demo)'}
-              </option>
+              <option value="Paper">Paper (Capital.com Demo)</option>
               <option value="Live">Live (Dinero Real)</option>
             </select>
           </div>
 
-          {provider === 'Capital.com' ? (
-            <div>
-              <label
-                htmlFor="ex-identifier"
-                className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-              >
-                Correo Capital.com
-              </label>
-              <input
-                id="ex-identifier"
-                type="email"
-                value={exIdentifier}
-                onChange={(e) => setExIdentifier(e.target.value)}
-                placeholder="tu@correo.com"
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
-              />
-            </div>
-          ) : (
-            <div>
-              <label
-                htmlFor="ex-label"
-                className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-              >
-                Etiqueta
-              </label>
-              <input
-                id="ex-label"
-                type="text"
-                value={exLabel}
-                onChange={(e) => setExLabel(e.target.value)}
-                placeholder="Ej. Cuenta Principal"
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
-              />
-            </div>
-          )}
+          <div>
+            <label
+              htmlFor="ex-identifier"
+              className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+            >
+              Correo Capital.com
+            </label>
+            <input
+              id="ex-identifier"
+              type="email"
+              value={exIdentifier}
+              onChange={(e) => setExIdentifier(e.target.value)}
+              placeholder="tu@correo.com"
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
+            />
+          </div>
 
           <div>
             <label
@@ -591,14 +559,14 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
               htmlFor="ex-secret"
               className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
             >
-              {provider === 'Capital.com' ? 'Contraseña de API' : 'API Secret'}
+              Contraseña de API
             </label>
             <input
               id="ex-secret"
               type="password"
               value={apiSecret}
               onChange={(e) => setApiSecret(e.target.value)}
-              placeholder={provider === 'Capital.com' ? 'Contraseña API' : 'Ingresa Secret'}
+              placeholder="Contraseña API"
               className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono text-slate-900 dark:text-white"
             />
           </div>

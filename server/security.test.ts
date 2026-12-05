@@ -73,11 +73,11 @@ test('timingSafeEqualStrings matches identical strings and rejects mismatches of
 });
 
 test('encryptSecret and decryptSecret round-trip API secrets cleanly', () => {
-  const raw = 'sk_live_binance_991188227733';
+  const raw = 'cap_live_secret_991188227733';
   const encrypted = encryptSecret(raw);
   assert.notEqual(encrypted, raw);
   assert.equal(decryptSecret(encrypted), raw);
-  assert.equal(maskApiKey(raw), 'sk_l••••••••7733');
+  assert.equal(maskApiKey(raw), 'cap_••••••••7733');
 });
 
 test('TOTP RFC 6238 generation and verification succeed within step window', () => {
@@ -167,5 +167,27 @@ test('VaultStore.ensureEnvOwnerUser hydrates owner-vault on cold serverless inst
     assert.equal(coldStore.getUserById('owner-vault')?.userId, 'owner-vault');
   });
 });
+
+test('VaultStore initializes 06:00-10:00 rules, favorites, 2s refresh and strips non-Capital connectors', () => {
+  withIsolatedStoreEnv(() => {
+    const store = new VaultStore();
+    const demo = store.ensureDemoUser();
+    const pub = store.toPublicWorkspace(demo);
+
+    assert.equal(pub.user.refreshIntervalSec, 2);
+    assert.equal(pub.user.tradingRules?.scheduleEnabled, true);
+    assert.equal(pub.user.tradingRules?.startTime, '06:00');
+    assert.equal(pub.user.tradingRules?.endTime, '10:00');
+    assert.equal(pub.user.tradingRules?.fixedDollarRuleEnabled, true);
+    assert.equal(pub.user.tradingRules?.fixedDollarTakeProfitUsd, 1);
+    assert.equal(pub.user.tradingRules?.fixedDollarStopLossUsd, 1);
+    assert.equal(pub.user.tradingRules?.secondStopLossEnabled, true);
+    assert.equal(pub.user.tradingRules?.tpActivationPct, 50);
+    assert.equal(pub.user.tradingRules?.tpTrailingDropPct, 10);
+    assert.ok(pub.user.favoriteSymbols?.includes('EUR/USD'));
+    assert.equal(pub.exchanges.every((ex) => ex.provider === 'Capital.com'), true);
+  });
+});
+
 
 

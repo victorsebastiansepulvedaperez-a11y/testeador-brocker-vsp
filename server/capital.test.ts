@@ -20,6 +20,8 @@ test('getCapitalBaseUrl routes Paper to demo-api-capital and Live to api-capital
 test('mapSymbolToCapitalEpic maps multi-asset symbols cleanly', () => {
   assert.equal(mapSymbolToCapitalEpic('NVDA'), 'NVDA');
   assert.equal(mapSymbolToCapitalEpic('EUR/USD'), 'EURUSD');
+  assert.equal(mapSymbolToCapitalEpic('GBP/USD'), 'GBPUSD');
+  assert.equal(mapSymbolToCapitalEpic('USD/JPY'), 'USDJPY');
   assert.equal(mapSymbolToCapitalEpic('XAU/USD'), 'GOLD');
   assert.equal(mapSymbolToCapitalEpic('BTC-USD'), 'BTCUSD');
   assert.equal(mapTimeframeToCapitalResolution('1H'), 'HOUR');

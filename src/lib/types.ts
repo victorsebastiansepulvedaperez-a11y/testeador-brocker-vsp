@@ -10,8 +10,6 @@ export interface Asset {
   dataSource:
     | 'Capital.com Demo'
     | 'Capital.com Live'
-    | 'Binance Testnet'
-    | 'Binance Live'
     | 'Simulador';
   price: number;
   open24h: number;
@@ -207,7 +205,7 @@ export interface NewsItem {
 
 export interface ExchangeConnection {
   id: string;
-  provider: 'Capital.com' | 'Binance' | 'Interactive Brokers' | 'Alpaca' | 'Coinbase Pro' | 'Kraken';
+  provider: 'Capital.com';
   label: string;
   mode: 'Live' | 'Paper';
   maskedKey: string;
@@ -267,24 +265,6 @@ export interface CapitalLiveSnapshot {
   syncedAt: number;
 }
 
-export interface BinanceBalance {
-  asset: string;
-  free: number;
-  locked: number;
-}
-
-export interface BinanceOpenOrder {
-  orderId: number;
-  symbol: string;
-  side: 'BUY' | 'SELL';
-  type: string;
-  price: number;
-  origQty: number;
-  executedQty: number;
-  status: string;
-  time: number;
-}
-
 export interface DeviceSession {
   id: string;
   name: string;
@@ -300,6 +280,25 @@ export interface BiometricPasskey {
   lastUsedAt?: number;
 }
 
+export interface TradingRulesConfig {
+  scheduleEnabled: boolean;
+  startTime: string;
+  endTime: string;
+  timezone: string;
+  fixedDollarRuleEnabled: boolean;
+  fixedDollarTakeProfitUsd: number;
+  fixedDollarStopLossUsd: number;
+  secondStopLossEnabled: boolean;
+  tpActivationPct: number;
+  tpTrailingDropPct: number;
+}
+
+export interface PositionPeakState {
+  peakUsd: number;
+  peakProgressPct: number;
+  updatedAt: number;
+}
+
 export interface UserSecurityProfile {
   userId: string;
   email: string;
@@ -312,6 +311,9 @@ export interface UserSecurityProfile {
   riskProfile: 'Conservador' | 'Moderado' | 'Agresivo';
   theme: 'dark' | 'light';
   autoSignalsEnabled?: boolean;
+  favoriteSymbols?: string[];
+  refreshIntervalSec?: 2 | 5;
+  tradingRules?: TradingRulesConfig;
 }
 
 export interface AIRecommendation {

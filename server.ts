@@ -52,7 +52,14 @@ function broadcastMarketSignals(signals: AssetSignal[]) {
 }
 
 async function startServer() {
-  const { app, market, store, syncCapitalQuotesSafe, dispatchNativePushToUser } = createApiApp({
+  const {
+    app,
+    market,
+    store,
+    syncCapitalQuotesSafe,
+    dispatchNativePushToUser,
+    evaluateUserRiskGuards,
+  } = createApiApp({
     broadcastToUser,
     broadcastMarketTicks,
     broadcastMarketSignals,
@@ -205,22 +212,23 @@ async function startServer() {
           storeDirty = true;
         }
       }
+      if (!user.vaultLocked && user.positions.length > 0) {
+        void evaluateUserRiskGuards(user);
+      }
       if (userChanged) {
         broadcastToUser(user.userId, 'workspace:sync', store.toPublicWorkspace(user));
       }
     }
     if (storeDirty) store.save();
-  }, 2500);
+  }, 2000);
 
-  // Periodic real public Binance & Capital.com price sync (every 15s)
+  // Periodic live Capital.com price sync (every 5s)
   setInterval(() => {
-    let syncedCapital = false;
     for (const user of store.getAllUsers()) {
       const cap = user.exchanges.find((e) => e.provider === 'Capital.com' && e.status === 'Verificado');
       if (cap) {
         const creds = store.getDecryptedExchangeCredentials(user.userId, cap.id);
         if (creds?.identifier) {
-          syncedCapital = true;
           void syncCapitalQuotesSafe({
             apiKey: creds.apiKey,
             identifier: creds.identifier,
@@ -231,10 +239,7 @@ async function startServer() {
         }
       }
     }
-    if (!syncedCapital) {
-      void market.syncLivePublicFeeds();
-    }
-  }, 15_000);
+  }, 5000);
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Vértice Bursátil running on http://0.0.0.0:${PORT}`);
