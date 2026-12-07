@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  computeCapitalOrderQuantity,
   formatCapitalErrorMessage,
   getCapitalBaseUrl,
   mapSymbolToCapitalEpic,
@@ -221,4 +222,23 @@ test('evaluateTradingSchedule allows trades at any hour when scheduleEnabled is 
   assert.equal(res.canOpenNewTrades, true);
   assert.equal(res.scheduleEnabled, false);
 });
+
+test('computeCapitalOrderQuantity respects FX min deal size (100 units) and fractional crypto/stocks', () => {
+  assert.equal(computeCapitalOrderQuantity('USD/JPY', 150, 100), 100);
+  assert.equal(computeCapitalOrderQuantity('EUR/USD', 1.08, 250), 231);
+  assert.ok(computeCapitalOrderQuantity('BTC-USD', 90000, 100) >= 0.001);
+  assert.ok(computeCapitalOrderQuantity('NVDA', 140, 280) >= 1.5);
+});
+
+test('sanitizeTradingRules supports 50..99 min confidence, opposite-signal closing, and signal source', () => {
+  const custom = sanitizeTradingRules({
+    autoTradeMinConfidence: 60,
+    autoTradeCloseOnOppositeSignal: true,
+    autoTradeSignalSource: 'AI_NEWS',
+  });
+  assert.equal(custom.autoTradeMinConfidence, 60);
+  assert.equal(custom.autoTradeCloseOnOppositeSignal, true);
+  assert.equal(custom.autoTradeSignalSource, 'AI_NEWS');
+});
+
 

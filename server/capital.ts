@@ -612,6 +612,29 @@ interface CapitalSingleMarketInfo {
   };
 }
 
+export function computeCapitalOrderQuantity(
+  symbol: string,
+  price: number,
+  amountUsd: number,
+): number {
+  if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(amountUsd) || amountUsd <= 0) {
+    return 0;
+  }
+  const upper = symbol.toUpperCase();
+  // Capital.com FX CFDs use contract/currency units (typically >= 100 units for EURUSD/GBPUSD/USDJPY)
+  if (upper === 'USD/JPY') {
+    return Math.max(100, Math.round(amountUsd));
+  }
+  if (upper === 'EUR/USD' || upper === 'GBP/USD') {
+    return Math.max(100, Math.round(amountUsd / price));
+  }
+  const raw = amountUsd / price;
+  if (price >= 10_000) return Math.max(0.001, Number(raw.toFixed(4)));
+  if (price >= 2000) return Math.max(0.005, Number(raw.toFixed(4)));
+  if (price >= 20) return Math.max(0.01, Number(raw.toFixed(3)));
+  return Math.max(0.5, Number(raw.toFixed(2)));
+}
+
 export async function placeCapitalOrder(
   creds: CapitalCredentials,
   input: {
@@ -679,7 +702,10 @@ export async function placeCapitalOrder(
 
   let orderSize = Number(input.quantity.toFixed(4));
   if (minDealSize > 0 && orderSize < minDealSize) {
-    if (refPrice > 0 && minDealSize * refPrice <= 2500) {
+    const estUsdNotional = input.appSymbol.endsWith('/JPY')
+      ? minDealSize
+      : minDealSize * refPrice;
+    if (refPrice > 0 && estUsdNotional <= 2500) {
       orderSize = minDealSize;
     } else {
       throw new Error(`El tamaño mínimo en Capital.com para ${epic} es ${minDealSize}.`);

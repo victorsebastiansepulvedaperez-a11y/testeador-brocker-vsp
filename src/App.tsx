@@ -23,6 +23,7 @@ import type {
   AppNotification,
   Asset,
   AssetSignal,
+  AutoTradeDiagnostics,
   AutoTradeSignal,
   BacktestConfig,
   BacktestResult,
@@ -179,6 +180,7 @@ export default function App() {
   const [aiScanBusy, setAiScanBusy] = useState(false);
   const [aiProvidersStatus, setAiProvidersStatus] = useState<AIProvidersStatus | null>(null);
   const [autoTradeCandidates, setAutoTradeCandidates] = useState<AutoTradeSignal[]>([]);
+  const [autoTradeDiagnostics, setAutoTradeDiagnostics] = useState<AutoTradeDiagnostics | null>(null);
   const [autoScanBusy, setAutoScanBusy] = useState(false);
 
   const latestPrefsRef = useRef<{ email: string; prefs: StoredUserPrefs } | null>(null);
@@ -658,6 +660,7 @@ export default function App() {
                 reason: string;
               }>;
               autoTradeCandidates?: AutoTradeSignal[];
+              autoTradeDiagnostics?: AutoTradeDiagnostics;
             })
           | { needsReconnect: true; error: string }
         >(`/api/capital/account${query}`, {
@@ -699,6 +702,7 @@ export default function App() {
             reason: string;
           }>;
           autoTradeCandidates?: AutoTradeSignal[];
+          autoTradeDiagnostics?: AutoTradeDiagnostics;
         };
 
         if (typedRes.workspace) {
@@ -709,6 +713,9 @@ export default function App() {
         }
         if (typedRes.autoTradeCandidates && typedRes.autoTradeCandidates.length > 0) {
           setAutoTradeCandidates(typedRes.autoTradeCandidates);
+        }
+        if (typedRes.autoTradeDiagnostics) {
+          setAutoTradeDiagnostics(typedRes.autoTradeDiagnostics);
         }
         if (typedRes.autoClosedEvents && typedRes.autoClosedEvents.length > 0) {
           const ev = typedRes.autoClosedEvents[0];
@@ -831,10 +838,12 @@ export default function App() {
           }
         >;
         autoTradeCandidates?: AutoTradeSignal[];
+        autoTradeDiagnostics?: AutoTradeDiagnostics;
       }>('/api/risk/evaluate', {
         method: 'POST',
         body: JSON.stringify({
           tradingRules: latestPrefsRef.current?.prefs.tradingRules,
+          timeframe: timeframeRef.current,
         }),
       })
         .then((res) => {
@@ -842,6 +851,9 @@ export default function App() {
           setGuardStatuses((prev) => ({ ...prev, ...res.guardStatuses }));
           if (res.autoTradeCandidates && res.autoTradeCandidates.length > 0) {
             setAutoTradeCandidates(res.autoTradeCandidates);
+          }
+          if (res.autoTradeDiagnostics) {
+            setAutoTradeDiagnostics(res.autoTradeDiagnostics);
           }
           if (res.closedEvents.length > 0) {
             const ev = res.closedEvents[0];
@@ -968,6 +980,19 @@ export default function App() {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+    setCardAiVerdicts((prev) => ({
+      ...prev,
+      [res.analysis.symbol]: {
+        symbol: res.analysis.symbol,
+        action: res.analysis.action,
+        confidence: res.analysis.confidence,
+        macroReason: res.analysis.worldNewsSummary,
+        stopLoss: res.analysis.stopLoss,
+        takeProfit: res.analysis.takeProfit,
+        sources: res.analysis.sources,
+        updatedAt: res.analysis.generatedAt,
+      },
+    }));
     return res.analysis;
   };
 
@@ -994,6 +1019,7 @@ export default function App() {
       const res = await apiFetch<{
         workspace: WorkspaceState;
         candidates: AutoTradeSignal[];
+        autoTradeDiagnostics?: AutoTradeDiagnostics;
         openedEvents?: Array<{
           source: string;
           symbol: string;
@@ -1007,10 +1033,14 @@ export default function App() {
         method: 'POST',
         body: JSON.stringify({
           tradingRules: latestPrefsRef.current?.prefs.tradingRules,
+          timeframe: timeframeRef.current,
         }),
       });
       setWorkspace(preserveClientPrefs(res.workspace));
       setAutoTradeCandidates(res.candidates);
+      if (res.autoTradeDiagnostics) {
+        setAutoTradeDiagnostics(res.autoTradeDiagnostics);
+      }
       if (res.openedEvents && res.openedEvents.length > 0) {
         const ev = res.openedEvents[0];
         setLiveToast({
@@ -1723,6 +1753,7 @@ export default function App() {
                   cardAiVerdicts={cardAiVerdicts}
                   aiScanBusy={aiScanBusy}
                   autoTradeCandidates={autoTradeCandidates}
+                  autoTradeDiagnostics={autoTradeDiagnostics}
                   autoScanBusy={autoScanBusy}
                   onToggleAutoSignals={handleToggleAutoSignals}
                   onToggleAiAnalysis={handleToggleAiAnalysis}

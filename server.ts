@@ -12,7 +12,28 @@ import { evaluateAlertCondition } from './server/alertEvaluator';
 import type { MarketEngine } from './server/marketEngine';
 import type { AssetSignal } from './src/lib/types';
 
-const PORT = Number(process.env.PORT) || 3000;
+function resolveServerPort(): number {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg.startsWith('--port=')) {
+      const parsed = Number(arg.slice('--port='.length));
+      if (Number.isInteger(parsed) && parsed > 0) return parsed;
+    } else if (arg === '--port' && args[i + 1]) {
+      const parsed = Number(args[i + 1]);
+      if (Number.isInteger(parsed) && parsed > 0) return parsed;
+    }
+  }
+  const envPort = Number(process.env.PORT);
+  const isProdMode = process.env.NODE_ENV === 'production';
+  // In container dev mode PORT=8080 belongs to nginx proxy; app must listen on 3000
+  if (!isProdMode && envPort === 8080) {
+    return 3000;
+  }
+  return Number.isInteger(envPort) && envPort > 0 ? envPort : 3000;
+}
+
+const PORT = resolveServerPort();
 const isProd = process.env.NODE_ENV === 'production';
 
 // Track active WebSocket clients per userId
@@ -66,14 +87,31 @@ async function startServer() {
     broadcastMarketSignals,
   });
 
-  // Setup Vite or Production Static
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ server, path: '/ws' });
+
+  // Setup Vite (lazy async init so port 3000 binds immediately for health checks) or Production Static
   if (!isProd) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+    const viteReady = import('vite').then(({ createServer: createViteServer }) =>
+      createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: false,
+          watch: process.env.DISABLE_HMR === 'true' ? null : undefined,
+        },
+        appType: 'spa',
+      }),
+    );
+    viteReady.catch((err) => {
+      console.error('Vite middleware initialization error:', err);
     });
-    app.use(vite.middlewares);
+    app.use((req, res, next) => {
+      viteReady
+        .then((vite) => {
+          vite.middlewares(req, res, next);
+        })
+        .catch(next);
+    });
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     if (fs.existsSync(distDir)) {
@@ -83,9 +121,6 @@ async function startServer() {
       });
     }
   }
-
-  const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
 
   wss.on('connection', (ws, req) => {
     const url = new URL(req.url || '/ws', `http://${req.headers.host || 'localhost'}`);

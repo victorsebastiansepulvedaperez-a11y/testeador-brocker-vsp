@@ -46,6 +46,7 @@ interface CurrencyLiveRoomProps {
   aiProvidersStatus?: AIProvidersStatus | null;
   favoriteSymbols: string[];
   capitalConnected: boolean;
+  autoTradeMinConfidence?: number;
   onAnalyzeCurrencyRoom: (payload: {
     symbol: string;
     timeframe: Timeframe;
@@ -92,6 +93,7 @@ export const CurrencyLiveRoom: React.FC<CurrencyLiveRoomProps> = ({
   aiProvidersStatus,
   favoriteSymbols,
   capitalConnected,
+  autoTradeMinConfidence = 80,
   onAnalyzeCurrencyRoom,
   onQuickTrade,
   onLoadIntoTicket,
@@ -133,9 +135,9 @@ export const CurrencyLiveRoom: React.FC<CurrencyLiveRoomProps> = ({
     return analyzeAssetAllChartsForAutoTrade({
       asset: selectedAsset,
       candlesByTimeframe: byTf,
-      minConfidence: 80,
+      minConfidence: autoTradeMinConfidence,
     });
-  }, [selectedAsset, activeCandles]);
+  }, [selectedAsset, activeCandles, autoTradeMinConfidence]);
 
   const speakText = useCallback(
     (text: string, force = false) => {

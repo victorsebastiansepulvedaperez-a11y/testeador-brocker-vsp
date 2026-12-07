@@ -317,7 +317,59 @@ export class MarketEngine {
   }
 
   private lastPublicFallbackAt = 0;
+  private lastPublicCandlesAt = 0;
   private inFlightPublicFallback: Promise<boolean> | null = null;
+
+  private parseYahooCandlesFromResponse(
+    data: {
+      chart?: {
+        result?: Array<{
+          timestamp?: number[];
+          indicators?: {
+            quote?: Array<{
+              open?: (number | null)[];
+              high?: (number | null)[];
+              low?: (number | null)[];
+              close?: (number | null)[];
+              volume?: (number | null)[];
+            }>;
+          };
+        }>;
+      };
+    } | null,
+    decimals: number,
+  ): Candle[] {
+    const res = data?.chart?.result?.[0];
+    const ts = res?.timestamp;
+    const q = res?.indicators?.quote?.[0];
+    if (!Array.isArray(ts) || !q || !Array.isArray(q.close)) return [];
+    const out: Candle[] = [];
+    for (let i = 0; i < ts.length; i++) {
+      const close = q.close[i];
+      const open = q.open?.[i] ?? close;
+      const high = q.high?.[i] ?? close;
+      const low = q.low?.[i] ?? close;
+      if (
+        typeof ts[i] === 'number' &&
+        typeof open === 'number' &&
+        typeof high === 'number' &&
+        typeof low === 'number' &&
+        typeof close === 'number' &&
+        Number.isFinite(close) &&
+        close > 0
+      ) {
+        out.push({
+          time: ts[i] * 1000,
+          open: Number(open.toFixed(decimals)),
+          high: Number(Math.max(open, close, high).toFixed(decimals)),
+          low: Number(Math.max(0.0001, Math.min(open, close, low)).toFixed(decimals)),
+          close: Number(close.toFixed(decimals)),
+          volume: typeof q.volume?.[i] === 'number' && Number.isFinite(q.volume[i]!) ? Math.round(q.volume[i]!) : 0,
+        });
+      }
+    }
+    return out;
+  }
 
   public async syncLivePublicFallbackQuotes(skipSymbols = new Set<string>()): Promise<boolean> {
     if (this.inFlightPublicFallback) {
@@ -328,7 +380,13 @@ export class MarketEngine {
     }
 
     const runner = (async () => {
-      this.lastPublicFallbackAt = Date.now();
+      const now = Date.now();
+      this.lastPublicFallbackAt = now;
+      const shouldRefreshCandles = now - this.lastPublicCandlesAt >= 28_000;
+      if (shouldRefreshCandles) {
+        this.lastPublicCandlesAt = now;
+      }
+
       const quotes: Array<{
         symbol: string;
         price: number;
@@ -354,7 +412,7 @@ export class MarketEngine {
         }
       };
 
-      // 1. Live Crypto spot via Coinbase public endpoint (never Binance)
+      // 1. Live Crypto spot + real historical candles via Coinbase (never Binance)
       const cryptoSymbols = ['BTC-USD', 'ETH-USD', 'SOL-USD'].filter((s) => !skipSymbols.has(s));
       const cryptoResults = await Promise.allSettled(
         cryptoSymbols.map(async (sym) => {
@@ -362,6 +420,46 @@ export class MarketEngine {
             `https://api.coinbase.com/v2/prices/${encodeURIComponent(sym)}/spot`,
           )) as { data?: { amount?: string } } | null;
           const price = Number(data?.data?.amount);
+          if (shouldRefreshCandles) {
+            const assetMeta = this.assets.get(sym);
+            const decimals = assetMeta?.decimals ?? 2;
+            const candleJobs: Array<[Timeframe, number]> = [
+              ['5m', 300],
+              ['15m', 900],
+              ['1H', 3600],
+            ];
+            await Promise.allSettled(
+              candleJobs.map(async ([tfKey, gran]) => {
+                const rawArr = (await fetchWithTimeout(
+                  `https://api.exchange.coinbase.com/products/${encodeURIComponent(sym)}/candles?granularity=${gran}`,
+                  3500,
+                )) as unknown;
+                if (!Array.isArray(rawArr) || rawArr.length < 20) return;
+                const parsed: Candle[] = rawArr
+                  .filter((row): row is number[] => Array.isArray(row) && row.length >= 6)
+                  .map((row) => ({
+                    time: Number(row[0]) * 1000,
+                    low: Number(Number(row[1]).toFixed(decimals)),
+                    high: Number(Number(row[2]).toFixed(decimals)),
+                    open: Number(Number(row[3]).toFixed(decimals)),
+                    close: Number(Number(row[4]).toFixed(decimals)),
+                    volume: Math.round(Number(row[5]) || 0),
+                  }))
+                  .sort((a, b) => a.time - b.time)
+                  .slice(-140);
+                if (parsed.length >= 20) {
+                  this.setExternalCandles(
+                    sym,
+                    tfKey,
+                    parsed,
+                    assetMeta?.dataSource.startsWith('Capital.com')
+                      ? assetMeta.dataSource
+                      : 'Mercado en Vivo',
+                  );
+                }
+              }),
+            );
+          }
           if (Number.isFinite(price) && price > 0) {
             return { symbol: sym, price };
           }
@@ -372,7 +470,7 @@ export class MarketEngine {
         if (r.status === 'fulfilled' && r.value) quotes.push(r.value);
       }
 
-      // 2. Live FX / Gold / Stocks / BNB fallback via Yahoo Finance chart meta
+      // 2. Live FX / Gold / Stocks / BNB fallback + real OHLCV candles via Yahoo Finance chart API
       const yahooPairs: Array<[string, string]> = [
         ['EUR/USD', 'EURUSD=X'],
         ['GBP/USD', 'GBPUSD=X'],
@@ -384,23 +482,80 @@ export class MarketEngine {
         ['MSFT', 'MSFT'],
         ['SPY', 'SPY'],
       ];
-      const missingYahoo = yahooPairs.filter(([sym]) => !skipSymbols.has(sym));
+      const yahooQuotesToFetch = yahooPairs.filter(
+        ([sym]) => !skipSymbols.has(sym) || shouldRefreshCandles,
+      );
       const yahooResults = await Promise.allSettled(
-        missingYahoo.map(async ([sym, ticker]) => {
+        yahooQuotesToFetch.map(async ([sym, ticker]) => {
+          const assetMeta = this.assets.get(sym);
+          const decimals = assetMeta?.decimals ?? 2;
           const data = (await fetchWithTimeout(
             `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=5m&range=1d`,
           )) as {
             chart?: {
               result?: Array<{
+                timestamp?: number[];
                 meta?: {
                   regularMarketPrice?: number;
                   chartPreviousClose?: number;
                   regularMarketDayHigh?: number;
                   regularMarketDayLow?: number;
                 };
+                indicators?: {
+                  quote?: Array<{
+                    open?: (number | null)[];
+                    high?: (number | null)[];
+                    low?: (number | null)[];
+                    close?: (number | null)[];
+                    volume?: (number | null)[];
+                  }>;
+                };
               }>;
             };
           } | null;
+
+          if (shouldRefreshCandles && data) {
+            const candles5m = this.parseYahooCandlesFromResponse(data, decimals);
+            if (candles5m.length >= 25) {
+              const targetSource = assetMeta?.dataSource.startsWith('Capital.com')
+                ? assetMeta.dataSource
+                : 'Mercado en Vivo';
+              this.setExternalCandles(sym, '5m', candles5m.slice(-140), targetSource);
+            }
+            const [res15m, res1h] = await Promise.allSettled([
+              fetchWithTimeout(
+                `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=15m&range=5d`,
+                3500,
+              ),
+              fetchWithTimeout(
+                `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1h&range=1mo`,
+                3500,
+              ),
+            ]);
+            const sourceLabel = assetMeta?.dataSource.startsWith('Capital.com')
+              ? assetMeta.dataSource
+              : 'Mercado en Vivo';
+            if (res15m.status === 'fulfilled' && res15m.value) {
+              const c15 = this.parseYahooCandlesFromResponse(
+                res15m.value as Parameters<MarketEngine['parseYahooCandlesFromResponse']>[0],
+                decimals,
+              );
+              if (c15.length >= 25) {
+                this.setExternalCandles(sym, '15m', c15.slice(-140), sourceLabel);
+              }
+            }
+            if (res1h.status === 'fulfilled' && res1h.value) {
+              const c1h = this.parseYahooCandlesFromResponse(
+                res1h.value as Parameters<MarketEngine['parseYahooCandlesFromResponse']>[0],
+                decimals,
+              );
+              if (c1h.length >= 25) {
+                this.setExternalCandles(sym, '1H', c1h.slice(-140), sourceLabel);
+              }
+            }
+          }
+
+          if (skipSymbols.has(sym)) return null;
           const meta = data?.chart?.result?.[0]?.meta;
           const price = Number(meta?.regularMarketPrice);
           const prev = Number(meta?.chartPreviousClose);
@@ -424,8 +579,8 @@ export class MarketEngine {
         if (r.status === 'fulfilled' && r.value) quotes.push(r.value);
       }
 
-      if (quotes.length === 0) return false;
-      return this.applyExternalMarketQuotes(quotes, 'Mercado en Vivo');
+      if (quotes.length === 0) return shouldRefreshCandles;
+      return this.applyExternalMarketQuotes(quotes, 'Mercado en Vivo') || shouldRefreshCandles;
     })().finally(() => {
       this.inFlightPublicFallback = null;
     });

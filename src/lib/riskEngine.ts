@@ -18,6 +18,8 @@ export const DEFAULT_TRADING_RULES: TradingRulesConfig = {
   autoTradeSideMode: 'BOTH',
   autoTradeScope: 'FAVORITES',
   autoTradeTargetExchangeId: 'AUTO',
+  autoTradeCloseOnOppositeSignal: true,
+  autoTradeSignalSource: 'HYBRID',
 };
 
 export const DEFAULT_FAVORITE_SYMBOLS = ['EUR/USD', 'GBP/USD', 'USD/JPY', 'XAU/USD'];
@@ -68,6 +70,13 @@ export function sanitizeTradingRules(
       ? partial.autoTradeScope
       : base.autoTradeScope;
 
+  const signalSource =
+    partial.autoTradeSignalSource === 'HYBRID' ||
+    partial.autoTradeSignalSource === 'TECHNICAL' ||
+    partial.autoTradeSignalSource === 'AI_NEWS'
+      ? partial.autoTradeSignalSource
+      : base.autoTradeSignalSource;
+
   const rawTarget =
     typeof partial.autoTradeTargetExchangeId === 'string' && partial.autoTradeTargetExchangeId.trim()
       ? partial.autoTradeTargetExchangeId.trim().slice(0, 64)
@@ -109,7 +118,7 @@ export function sanitizeTradingRules(
         ? partial.autoTradeEnabled
         : base.autoTradeEnabled,
     autoTradeMinConfidence:
-      Number.isFinite(autoMinConf) && autoMinConf >= 60 && autoMinConf <= 99
+      Number.isFinite(autoMinConf) && autoMinConf >= 50 && autoMinConf <= 99
         ? Math.round(autoMinConf)
         : base.autoTradeMinConfidence,
     autoTradeAmountUsd:
@@ -123,6 +132,11 @@ export function sanitizeTradingRules(
     autoTradeSideMode: sideMode,
     autoTradeScope: scope,
     autoTradeTargetExchangeId: targetExchangeId,
+    autoTradeCloseOnOppositeSignal:
+      typeof partial.autoTradeCloseOnOppositeSignal === 'boolean'
+        ? partial.autoTradeCloseOnOppositeSignal
+        : base.autoTradeCloseOnOppositeSignal,
+    autoTradeSignalSource: signalSource,
   };
 }
 

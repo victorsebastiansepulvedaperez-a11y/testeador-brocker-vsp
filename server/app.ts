@@ -24,6 +24,7 @@ import {
 import {
   cancelCapitalWorkingOrder,
   closeCapitalPosition,
+  computeCapitalOrderQuantity,
   createCapitalSession,
   fetchCapitalAccountSnapshot,
   fetchCapitalMarketsQuotes,
@@ -56,6 +57,7 @@ import type {
   AlertIndicator,
   AlertOperator,
   AssetSignal,
+  AutoTradeDiagnostics,
   AutoTradeSignal,
   BacktestConfig,
   Candle,
@@ -132,11 +134,13 @@ export interface ApiAppContext {
       positions: CapitalPosition[];
       exchangeLabel?: string;
     },
+    primaryTimeframe?: Timeframe,
   ) => Promise<{
     closedEvents: AutoClosedEvent[];
     openedEvents: AutoOpenedEvent[];
     guardStatuses: Record<string, GuardStatusEntry>;
     candidates: AutoTradeSignal[];
+    autoTradeDiagnostics: AutoTradeDiagnostics;
   }>;
 }
 
@@ -245,25 +249,80 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     await syncCapitalQuotesWithCoverage(creds, force);
   }
 
+  const capitalCandleSyncAt = new Map<string, number>();
+  let inFlightPoolCandleSync: Promise<void> | null = null;
+
+  async function syncPoolCapitalCandlesSafe(
+    creds: CapitalCredentials,
+    symbols: string[],
+    envLabel: 'Capital.com Live' | 'Capital.com Demo',
+  ): Promise<void> {
+    if (inFlightPoolCandleSync) {
+      return inFlightPoolCandleSync;
+    }
+    const now = Date.now();
+    const tfs: Timeframe[] = ['5m', '15m', '1H'];
+    const targets = symbols.slice(0, 4);
+    const stalePairs: Array<{ symbol: string; tf: Timeframe }> = [];
+    for (const sym of targets) {
+      for (const tf of tfs) {
+        const key = `${sym}:${tf}`;
+        if (now - (capitalCandleSyncAt.get(key) ?? 0) >= 28_000) {
+          stalePairs.push({ symbol: sym, tf });
+        }
+      }
+    }
+    if (stalePairs.length === 0) return;
+
+    const runner = (async () => {
+      for (const { symbol, tf } of stalePairs) {
+        capitalCandleSyncAt.set(`${symbol}:${tf}`, Date.now());
+      }
+      await Promise.allSettled(
+        stalePairs.map(async ({ symbol, tf }) => {
+          const capCandles = await fetchCapitalPrices(creds, symbol, tf, 120);
+          if (capCandles.length > 0) {
+            market.setExternalCandles(symbol, tf, capCandles, envLabel);
+          }
+        }),
+      );
+    })().finally(() => {
+      inFlightPoolCandleSync = null;
+    });
+
+    inFlightPoolCandleSync = runner;
+    await runner;
+  }
+
   async function syncMarketForUser(user: StoredUser, force = false): Promise<void> {
     const capEx =
       user.exchanges.find((e) => e.provider === 'Capital.com' && e.status === 'Verificado') ||
       user.exchanges.find((e) => e.provider === 'Capital.com');
 
     let covered = new Set<string>();
+    let capCreds: CapitalCredentials | null = null;
+    let capEnvLabel: 'Capital.com Live' | 'Capital.com Demo' = 'Capital.com Demo';
+
     if (capEx) {
       const creds = store.getDecryptedExchangeCredentials(user.userId, capEx.id);
       if (creds?.identifier) {
-        covered = await syncCapitalQuotesWithCoverage(
-          {
-            apiKey: creds.apiKey,
-            identifier: creds.identifier,
-            apiPassword: creds.apiSecret,
-            mode: capEx.mode,
-          },
-          force,
-        );
+        capCreds = {
+          apiKey: creds.apiKey,
+          identifier: creds.identifier,
+          apiPassword: creds.apiSecret,
+          mode: capEx.mode,
+        };
+        capEnvLabel = capEx.mode === 'Live' ? 'Capital.com Live' : 'Capital.com Demo';
+        covered = await syncCapitalQuotesWithCoverage(capCreds, force);
       }
+    }
+
+    if (capCreds) {
+      const favList =
+        user.favoriteSymbols && user.favoriteSymbols.length > 0
+          ? user.favoriteSymbols
+          : ['EUR/USD', 'BTC-USD', 'GBP/USD', 'XAU/USD'];
+      await syncPoolCapitalCandlesSafe(capCreds, favList, capEnvLabel);
     }
 
     const fallbackUpdated = await market.syncLivePublicFallbackQuotes(covered);
@@ -550,8 +609,66 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
   }
 
   const lastAutoTradeAtByUserSymbol = new Map<string, number>();
+  const aiVerdictsByUser = new Map<string, Map<string, CardAIVerdict>>();
+  const autoTradeErrorsByUser = new Map<
+    string,
+    Array<{ symbol: string; error: string; at: number }>
+  >();
+  const lastAutoErrNotifAt = new Map<string, number>();
+  const lastBgAiScanAtByUser = new Map<string, number>();
+  type AutoCycleResult = {
+    closedEvents: AutoClosedEvent[];
+    openedEvents: AutoOpenedEvent[];
+    guardStatuses: Record<string, GuardStatusEntry>;
+    candidates: AutoTradeSignal[];
+    autoTradeDiagnostics: AutoTradeDiagnostics;
+  };
+  const inFlightAutoCycleByUser = new Map<string, Promise<AutoCycleResult>>();
 
-  function scanUserAutoTradeSignals(user: StoredUser): AutoTradeSignal[] {
+  function upsertUserAiVerdict(userId: string, verdict: CardAIVerdict): void {
+    let userMap = aiVerdictsByUser.get(userId);
+    if (!userMap) {
+      userMap = new Map();
+      aiVerdictsByUser.set(userId, userMap);
+    }
+    userMap.set(verdict.symbol, verdict);
+  }
+
+  function getValidUserAiVerdict(userId: string, symbol: string): CardAIVerdict | undefined {
+    const verdict = aiVerdictsByUser.get(userId)?.get(symbol);
+    if (!verdict) return undefined;
+    if (Date.now() - verdict.updatedAt > 20 * 60_000) return undefined;
+    return verdict;
+  }
+
+  function recordAutoTradeError(user: StoredUser, symbol: string, error: string): void {
+    const now = Date.now();
+    const list = (autoTradeErrorsByUser.get(user.userId) ?? []).filter(
+      (e) => now - e.at < 15 * 60_000,
+    );
+    list.unshift({ symbol, error, at: now });
+    autoTradeErrorsByUser.set(user.userId, list.slice(0, 5));
+
+    const notifKey = `${user.userId}:${symbol}:${error.slice(0, 40)}`;
+    if (now - (lastAutoErrNotifAt.get(notifKey) ?? 0) >= 60_000) {
+      lastAutoErrNotifAt.set(notifKey, now);
+      const notif = {
+        id: `NOTIF-${crypto.randomUUID().slice(0, 6)}`,
+        title: `Auto-Trade rechazado (${symbol})`,
+        message: error,
+        symbol,
+        severity: 'warning' as const,
+        createdAt: now,
+        read: false,
+      };
+      user.notifications.unshift(notif);
+      if (user.notifications.length > 40) user.notifications.pop();
+      broadcastToUser(user.userId, 'notification:new', notif);
+      store.save();
+    }
+  }
+
+  function getScopedPoolForUser(user: StoredUser) {
     const rules = sanitizeTradingRules(user.tradingRules);
     const favSet = new Set(user.favoriteSymbols ?? []);
     const allAssets = market.getAssets();
@@ -559,18 +676,135 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       rules.autoTradeScope === 'FAVORITES' && favSet.size > 0
         ? allAssets.filter((a) => favSet.has(a.symbol))
         : allAssets;
-    const pool = scopedAssets.length > 0 ? scopedAssets : allAssets;
+    return scopedAssets.length > 0 ? scopedAssets : allAssets;
+  }
+
+  function maybeTriggerBackgroundAiScan(user: StoredUser): void {
+    const rules = sanitizeTradingRules(user.tradingRules);
+    const effectiveSource =
+      rules.autoTradeSignalSource === 'TECHNICAL' ||
+      (user.aiAnalysisEnabled === false && rules.autoTradeSignalSource !== 'AI_NEWS')
+        ? 'TECHNICAL'
+        : rules.autoTradeSignalSource || 'HYBRID';
+    if (!rules.autoTradeEnabled || user.vaultLocked || effectiveSource === 'TECHNICAL') {
+      return;
+    }
+    if (!getMetaApiConfig() && !getGeminiClient()) {
+      return;
+    }
     const now = Date.now();
+    if (now - (lastBgAiScanAtByUser.get(user.userId) ?? 0) < 90_000) {
+      return;
+    }
+    lastBgAiScanAtByUser.set(user.userId, now);
+
+    const targetAssets = getScopedPoolForUser(user).slice(0, 6);
+    if (targetAssets.length === 0) return;
+
+    const snapshotsSummary = targetAssets
+      .map((a) => {
+        const candles = market.getCandles(a.symbol, '15m', 90);
+        const snap = computeTechnicalSnapshot(candles);
+        return `- ${a.symbol} (${a.name}, ${a.dataSource}): Precio $${a.price.toFixed(a.decimals)}, Var24h ${a.changePct}%, RSI ${snap.rsi14?.toFixed(1) ?? 'N/D'}, Tendencia ${snap.trend}, SL ref $${snap.suggestedStopLoss.toFixed(a.decimals)}, TP ref $${snap.suggestedTakeProfit.toFixed(a.decimals)}`;
+      })
+      .join('\n');
+
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const prompt = `Fecha actual: ${todayStr}.
+Revisa noticias económicas y geopolíticas mundiales reales de HOY y evalúa objetivamente si conviene COMPRAR, VENDER o ESPERAR en temporalidad 15m para estos activos:
+
+${snapshotsSummary}
+
+Responde EXCLUSIVAMENTE con un objeto JSON válido con la clave "verdicts":
+{
+  "verdicts": {
+    "SIMBOLO": {
+      "action": "COMPRAR" | "VENDER" | "ESPERAR",
+      "confidence": número 10..99,
+      "macroReason": "1 frase concreta con el factor real que justifica la señal.",
+      "stopLoss": número,
+      "takeProfit": número
+    }
+  }
+}`;
+
+    void runUnifiedAIJson({
+      preferred: 'AUTO',
+      systemInstruction:
+        'Analiza de forma verídica usando eventos mundiales actuales e indicadores en vivo. Devuelve únicamente JSON válido en español.',
+      prompt,
+      liveNewsQuery: { symbol: targetAssets[0].symbol, name: 'forex crypto gold stocks' },
+    })
+      .then(({ parsed, sources }) => {
+        const rawVerdicts =
+          parsed.verdicts && typeof parsed.verdicts === 'object'
+            ? (parsed.verdicts as Record<string, Record<string, unknown>>)
+            : {};
+        const ts = Date.now();
+        for (const a of targetAssets) {
+          const entry = rawVerdicts[a.symbol];
+          if (!entry) continue;
+          const rawAct = String(entry.action || '').toUpperCase();
+          const action: CardAIVerdict['action'] =
+            rawAct === 'COMPRAR' || rawAct === 'VENDER' ? rawAct : 'ESPERAR';
+          const slNum = Number(entry.stopLoss);
+          const tpNum = Number(entry.takeProfit);
+          upsertUserAiVerdict(user.userId, {
+            symbol: a.symbol,
+            action,
+            confidence: Math.min(99, Math.max(10, Number(entry.confidence) || 65)),
+            macroReason:
+              typeof entry.macroReason === 'string' && entry.macroReason.trim()
+                ? entry.macroReason.trim()
+                : 'Evaluado con noticias globales e indicadores en vivo.',
+            stopLoss:
+              Number.isFinite(slNum) && slNum > a.price * 0.45 && slNum < a.price * 1.8
+                ? Number(slNum.toFixed(a.decimals))
+                : undefined,
+            takeProfit:
+              Number.isFinite(tpNum) && tpNum > a.price * 0.45 && tpNum < a.price * 1.8
+                ? Number(tpNum.toFixed(a.decimals))
+                : undefined,
+            sources,
+            updatedAt: ts,
+          });
+        }
+      })
+      .catch(() => {
+        // Silent background refresh failure — live charts remain authoritative unless AI_NEWS strictly chosen
+      });
+  }
+
+  function scanUserAutoTradeSignals(
+    user: StoredUser,
+    primaryTimeframe: Timeframe = '15m',
+  ): AutoTradeSignal[] {
+    const rules = sanitizeTradingRules(user.tradingRules);
+    const pool = getScopedPoolForUser(user);
+    const now = Date.now();
+    const effectiveSource =
+      rules.autoTradeSignalSource === 'TECHNICAL' ||
+      (user.aiAnalysisEnabled === false && rules.autoTradeSignalSource !== 'AI_NEWS')
+        ? 'TECHNICAL'
+        : rules.autoTradeSignalSource || 'HYBRID';
 
     const evaluated = pool.map((asset) => {
       const byTf: Partial<Record<Timeframe, Candle[]>> = {};
       for (const tf of ALL_AUTO_TRADE_TIMEFRAMES) {
         byTf[tf] = market.getCandles(asset.symbol, tf, 90);
       }
+      const aiVerdict =
+        effectiveSource !== 'TECHNICAL'
+          ? getValidUserAiVerdict(user.userId, asset.symbol)
+          : undefined;
+
       return analyzeAssetAllChartsForAutoTrade({
         asset,
         candlesByTimeframe: byTf,
         minConfidence: rules.autoTradeMinConfidence,
+        primaryTimeframe,
+        signalSource: effectiveSource,
+        aiVerdict,
         evaluatedAt: now,
       });
     });
@@ -582,14 +816,6 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     return evaluated;
   }
 
-  function computeQuantityForAutoAmount(price: number, amountUsd: number): number {
-    if (!Number.isFinite(price) || price <= 0) return 0;
-    const raw = amountUsd / price;
-    if (price >= 2000) return Math.max(0.0005, Number(raw.toFixed(4)));
-    if (price >= 20) return Math.max(0.005, Number(raw.toFixed(3)));
-    return Math.max(0.5, Number(raw.toFixed(2)));
-  }
-
   async function executeAutomatedTradeCycle(
     user: StoredUser,
     capitalSnap?: {
@@ -597,25 +823,48 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       positions: CapitalPosition[];
       exchangeLabel?: string;
     },
-  ): Promise<{
-    closedEvents: AutoClosedEvent[];
-    openedEvents: AutoOpenedEvent[];
-    guardStatuses: Record<string, GuardStatusEntry>;
-    candidates: AutoTradeSignal[];
-  }> {
-    const rules = sanitizeTradingRules(user.tradingRules);
+    primaryTimeframe: Timeframe = '15m',
+  ): Promise<AutoCycleResult> {
+    const activeLock = inFlightAutoCycleByUser.get(user.userId);
+    if (activeLock) {
+      return activeLock;
+    }
 
-    // Resolve target Capital.com execution venue strictly (no fake local simulator fallback)
+    const runner = runAutomatedTradeCycleInner(user, capitalSnap, primaryTimeframe).finally(() => {
+      inFlightAutoCycleByUser.delete(user.userId);
+    });
+    inFlightAutoCycleByUser.set(user.userId, runner);
+    return runner;
+  }
+
+  async function runAutomatedTradeCycleInner(
+    user: StoredUser,
+    capitalSnap?: {
+      creds: CapitalCredentials;
+      positions: CapitalPosition[];
+      exchangeLabel?: string;
+    },
+    primaryTimeframe: Timeframe = '15m',
+  ): Promise<AutoCycleResult> {
+    const rules = sanitizeTradingRules(user.tradingRules);
+    const now = Date.now();
+
+    // Resolve target Capital.com execution venue strictly
     let targetCapitalCreds: CapitalCredentials | null = null;
     let targetCapitalLabel = 'Capital.com';
     let resolvedCapitalSnap = capitalSnap;
+    let capitalFetchError: string | null = null;
 
     if (resolvedCapitalSnap) {
       targetCapitalCreds = resolvedCapitalSnap.creds;
       targetCapitalLabel =
         resolvedCapitalSnap.exchangeLabel ||
         (resolvedCapitalSnap.creds.mode === 'Live' ? 'Capital.com Live' : 'Capital.com Demo');
-    } else if (rules.autoTradeTargetExchangeId && rules.autoTradeTargetExchangeId !== 'AUTO' && rules.autoTradeTargetExchangeId !== 'SIMULATOR') {
+    } else if (
+      rules.autoTradeTargetExchangeId &&
+      rules.autoTradeTargetExchangeId !== 'AUTO' &&
+      rules.autoTradeTargetExchangeId !== 'SIMULATOR'
+    ) {
       const cap = user.exchanges.find(
         (e) => e.id === rules.autoTradeTargetExchangeId && e.provider === 'Capital.com',
       );
@@ -657,9 +906,24 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
           positions: liveSnap.positions,
           exchangeLabel: targetCapitalLabel,
         };
-      } catch {
+      } catch (err: unknown) {
+        capitalFetchError =
+          err instanceof Error ? err.message : 'No se pudo consultar Capital.com.';
+        recordAutoTradeError(user, 'Capital.com', capitalFetchError);
         targetCapitalCreds = null;
       }
+    }
+
+    if (rules.autoTradeEnabled && !user.vaultLocked) {
+      const poolSymbols = getScopedPoolForUser(user).map((a) => a.symbol);
+      if (targetCapitalCreds) {
+        const envLbl =
+          targetCapitalCreds.mode === 'Live' ? 'Capital.com Live' : 'Capital.com Demo';
+        await syncPoolCapitalCandlesSafe(targetCapitalCreds, poolSymbols, envLbl);
+      } else {
+        await market.syncLivePublicFallbackQuotes();
+      }
+      maybeTriggerBackgroundAiScan(user);
     }
 
     const { closedEvents, guardStatuses } = await evaluateUserRiskGuards(
@@ -669,52 +933,238 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
         : undefined,
     );
 
-    const candidates = scanUserAutoTradeSignals(user);
+    const candidates = scanUserAutoTradeSignals(user, primaryTimeframe);
     const openedEvents: AutoOpenedEvent[] = [];
+    const schedule = evaluateTradingSchedule(rules, now);
+    const recentErrors = (autoTradeErrorsByUser.get(user.userId) ?? []).filter(
+      (e) => now - e.at < 15 * 60_000,
+    );
 
-    if (!rules.autoTradeEnabled || user.vaultLocked || !targetCapitalCreds) {
-      return { closedEvents, openedEvents, guardStatuses, candidates };
+    if (!rules.autoTradeEnabled) {
+      return {
+        closedEvents,
+        openedEvents,
+        guardStatuses,
+        candidates,
+        autoTradeDiagnostics: {
+          blockedBy: 'DISABLED',
+          message: 'Automatización pausada.',
+          scheduleWindowLabel: schedule.windowLabel,
+          currentTimeLabel: schedule.currentTimeLabel,
+          openPositionsCount: resolvedCapitalSnap?.positions.length ?? 0,
+          maxPositions: rules.autoTradeMaxPositions,
+          lastErrors: recentErrors,
+          evaluatedAt: now,
+        },
+      };
     }
 
-    const schedule = evaluateTradingSchedule(rules);
-    if (!schedule.canOpenNewTrades) {
-      return { closedEvents, openedEvents, guardStatuses, candidates };
+    if (user.vaultLocked) {
+      return {
+        closedEvents,
+        openedEvents,
+        guardStatuses,
+        candidates,
+        autoTradeDiagnostics: {
+          blockedBy: 'LOCKED',
+          message: 'La bóveda está bloqueada. Desbloquéala para operar automáticamente.',
+          scheduleWindowLabel: schedule.windowLabel,
+          currentTimeLabel: schedule.currentTimeLabel,
+          openPositionsCount: resolvedCapitalSnap?.positions.length ?? 0,
+          maxPositions: rules.autoTradeMaxPositions,
+          lastErrors: recentErrors,
+          evaluatedAt: now,
+        },
+      };
     }
 
-    const now = Date.now();
+    if (!targetCapitalCreds) {
+      return {
+        closedEvents,
+        openedEvents,
+        guardStatuses,
+        candidates,
+        autoTradeDiagnostics: {
+          blockedBy: 'NO_CAPITAL',
+          message:
+            capitalFetchError ||
+            'Conecta o verifica tu cuenta de Capital.com en Seguridad y APIs para enviar órdenes.',
+          scheduleWindowLabel: schedule.windowLabel,
+          currentTimeLabel: schedule.currentTimeLabel,
+          openPositionsCount: 0,
+          maxPositions: rules.autoTradeMaxPositions,
+          lastErrors: recentErrors,
+          evaluatedAt: now,
+        },
+      };
+    }
+
     for (const closed of closedEvents) {
       lastAutoTradeAtByUserSymbol.set(`${user.userId}:${closed.symbol}`, now);
     }
 
-    const openCapitalEpics = new Set((resolvedCapitalSnap?.positions ?? []).map((p) => p.epic));
-    const currentOpenCount = resolvedCapitalSnap?.positions.length ?? 0;
+    const currentPositions: CapitalPosition[] = [...(resolvedCapitalSnap?.positions ?? [])];
+    let dirty = false;
 
-    if (currentOpenCount >= rules.autoTradeMaxPositions) {
-      return { closedEvents, openedEvents, guardStatuses, candidates };
+    // 1. Optional automatic opposite-signal closing (closes BUY when VENDER >= threshold, or SELL when COMPRAR >= threshold)
+    if (rules.autoTradeCloseOnOppositeSignal !== false && currentPositions.length > 0) {
+      for (const cand of candidates) {
+        if (!cand.eligible) continue;
+        if (cand.action !== 'COMPRAR' && cand.action !== 'VENDER') continue;
+        const desiredSide: OrderSide = cand.action === 'COMPRAR' ? 'BUY' : 'SELL';
+        const capEpic = mapSymbolToCapitalEpic(cand.symbol);
+        const oppositeOpen = currentPositions.filter(
+          (p) =>
+            (p.epic === cand.symbol || (capEpic ? p.epic === capEpic : false)) &&
+            p.direction !== desiredSide,
+        );
+        for (const opp of oppositeOpen) {
+          try {
+            await closeCapitalPosition(targetCapitalCreds, opp.dealId);
+            const idx = currentPositions.findIndex((p) => p.dealId === opp.dealId);
+            if (idx >= 0) currentPositions.splice(idx, 1);
+            if (user.positionPeaks) {
+              delete user.positionPeaks[`CAP:${opp.dealId}`];
+            }
+            lastAutoTradeAtByUserSymbol.set(`${user.userId}:${cand.symbol}`, now);
+
+            const closeReason = `Cierre por señal contraria ${cand.action} ${cand.confidence}% en ${cand.symbol}`;
+            const closePrice = opp.direction === 'BUY' ? opp.bid || opp.level : opp.offer || opp.level;
+            user.transactions.unshift({
+              id: `AUTO-REV-${opp.dealId.slice(0, 7)}`,
+              timestamp: now,
+              symbol: cand.symbol,
+              type: opp.direction === 'BUY' ? 'VENTA' : 'COMPRA',
+              orderType: 'MARKET',
+              quantity: opp.size,
+              price: Number(closePrice.toFixed(cand.decimals)),
+              total: Number((opp.size * closePrice).toFixed(2)),
+              fee: 0,
+              pnl: Number(opp.upl.toFixed(2)),
+              exchange: targetCapitalLabel,
+              notes: closeReason,
+            });
+            const notif = {
+              id: `NOTIF-${crypto.randomUUID().slice(0, 6)}`,
+              title: `Auto-Cierre contrario: ${cand.symbol}`,
+              message: closeReason,
+              symbol: cand.symbol,
+              severity: (opp.upl >= 0 ? 'success' : 'warning') as 'success' | 'warning',
+              createdAt: now,
+              read: false,
+            };
+            user.notifications.unshift(notif);
+            if (user.notifications.length > 40) user.notifications.pop();
+            broadcastToUser(user.userId, 'notification:new', notif);
+            dispatchNativePushToUser(user, notif);
+
+            closedEvents.push({
+              source: 'CAPITAL',
+              symbol: cand.symbol,
+              triggerType: 'OPPOSITE_SIGNAL',
+              reason: closeReason,
+              pnl: Number(opp.upl.toFixed(2)),
+            });
+            dirty = true;
+          } catch (err: unknown) {
+            const errMsg =
+              err instanceof Error ? err.message : 'No se pudo cerrar la posición contraria.';
+            recordAutoTradeError(user, cand.symbol, errMsg);
+          }
+        }
+      }
     }
+
+    if (!schedule.canOpenNewTrades) {
+      if (dirty) {
+        store.save();
+        broadcastToUser(user.userId, 'workspace:sync', store.toPublicWorkspace(user));
+      }
+      return {
+        closedEvents,
+        openedEvents,
+        guardStatuses,
+        candidates,
+        autoTradeDiagnostics: {
+          blockedBy: 'SCHEDULE',
+          message: `Bloqueado por horario (${schedule.windowLabel} ${schedule.timezone} · hora actual ${schedule.currentTimeLabel}). Desactiva el horario si deseas operar a cualquier hora.`,
+          scheduleWindowLabel: schedule.windowLabel,
+          currentTimeLabel: schedule.currentTimeLabel,
+          openPositionsCount: currentPositions.length,
+          maxPositions: rules.autoTradeMaxPositions,
+          lastErrors: recentErrors,
+          evaluatedAt: now,
+        },
+      };
+    }
+
+    if (currentPositions.length >= rules.autoTradeMaxPositions) {
+      if (dirty) {
+        store.save();
+        broadcastToUser(user.userId, 'workspace:sync', store.toPublicWorkspace(user));
+      }
+      return {
+        closedEvents,
+        openedEvents,
+        guardStatuses,
+        candidates,
+        autoTradeDiagnostics: {
+          blockedBy: 'MAX_POSITIONS',
+          message: `Límite máximo alcanzado: ${currentPositions.length}/${rules.autoTradeMaxPositions} posiciones abiertas simultáneas.`,
+          scheduleWindowLabel: schedule.windowLabel,
+          currentTimeLabel: schedule.currentTimeLabel,
+          openPositionsCount: currentPositions.length,
+          maxPositions: rules.autoTradeMaxPositions,
+          lastErrors: recentErrors,
+          evaluatedAt: now,
+        },
+      };
+    }
+
+    let skippedReason: string | null = null;
 
     for (const cand of candidates) {
       if (!cand.eligible) continue;
       if (cand.action !== 'COMPRAR' && cand.action !== 'VENDER') continue;
       const desiredSide: OrderSide = cand.action === 'COMPRAR' ? 'BUY' : 'SELL';
-      if (rules.autoTradeSideMode === 'BUY_ONLY' && desiredSide !== 'BUY') continue;
-      if (rules.autoTradeSideMode === 'SELL_ONLY' && desiredSide !== 'SELL') continue;
+      if (rules.autoTradeSideMode === 'BUY_ONLY' && desiredSide !== 'BUY') {
+        skippedReason = `${cand.symbol} dio señal VENDER ${cand.confidence}%, pero tienes seleccionado "Solo Comprar".`;
+        continue;
+      }
+      if (rules.autoTradeSideMode === 'SELL_ONLY' && desiredSide !== 'SELL') {
+        skippedReason = `${cand.symbol} dio señal COMPRAR ${cand.confidence}%, pero tienes seleccionado "Solo Vender".`;
+        continue;
+      }
 
       const cooldownAt = lastAutoTradeAtByUserSymbol.get(`${user.userId}:${cand.symbol}`) ?? 0;
-      if (now - cooldownAt < 4000) continue;
+      if (now - cooldownAt < 4000) {
+        skippedReason = `${cand.symbol} en enfriamiento de 4s tras operación reciente.`;
+        continue;
+      }
 
       const asset = market.getAsset(cand.symbol);
       if (!asset || asset.price <= 0) continue;
 
       const capEpic = mapSymbolToCapitalEpic(asset.symbol);
-      const alreadyOpenInCapital =
-        openCapitalEpics.has(asset.symbol) || (capEpic ? openCapitalEpics.has(capEpic) : false);
-
-      if (alreadyOpenInCapital) {
+      const sameDirectionOpen = currentPositions.some(
+        (p) =>
+          (p.epic === asset.symbol || (capEpic ? p.epic === capEpic : false)) &&
+          p.direction === desiredSide,
+      );
+      if (sameDirectionOpen) {
+        skippedReason = `${asset.symbol} ya tiene una posición abierta en ${desiredSide}.`;
         continue;
       }
 
-      const qty = computeQuantityForAutoAmount(asset.price, rules.autoTradeAmountUsd);
+      const anyDirectionOpen = currentPositions.some(
+        (p) => p.epic === asset.symbol || (capEpic ? p.epic === capEpic : false),
+      );
+      if (anyDirectionOpen) {
+        skippedReason = `${asset.symbol} ya tiene una posición contraria abierta (activa "Cerrar contrarias").`;
+        continue;
+      }
+
+      const qty = computeCapitalOrderQuantity(asset.symbol, asset.price, rules.autoTradeAmountUsd);
       if (qty <= 0) continue;
 
       const ruleNote = `Auto-Trade ${cand.confidence}% (${cand.alignedTimeframes}/${cand.totalTimeframes} gráficos · Hist ${cand.historicalWinRatePct}%) · SL/TP +$${rules.fixedDollarTakeProfitUsd}/-$${rules.fixedDollarStopLossUsd} · Trailing ${rules.tpActivationPct}%`;
@@ -767,16 +1217,52 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
           price: asset.price,
           reason: ruleNote,
         });
-        store.save();
-        broadcastToUser(user.userId, 'workspace:sync', store.toPublicWorkspace(user));
+        dirty = true;
         break;
-      } catch {
+      } catch (err: unknown) {
         lastAutoTradeAtByUserSymbol.set(`${user.userId}:${asset.symbol}`, now);
+        const errMsg =
+          err instanceof Error ? err.message : 'Error ejecutando orden automática en Capital.com.';
+        recordAutoTradeError(user, asset.symbol, errMsg);
+        skippedReason = `${asset.symbol}: ${errMsg}`;
         continue;
       }
     }
 
-    return { closedEvents, openedEvents, guardStatuses, candidates };
+    if (dirty) {
+      store.save();
+      broadcastToUser(user.userId, 'workspace:sync', store.toPublicWorkspace(user));
+    }
+
+    const updatedErrors = (autoTradeErrorsByUser.get(user.userId) ?? []).filter(
+      (e) => now - e.at < 15 * 60_000,
+    );
+    const readyCount = candidates.filter((c) => c.eligible).length;
+    const diagMessage =
+      openedEvents.length > 0
+        ? `Orden ejecutada automáticamente: ${openedEvents[0].side} ${openedEvents[0].symbol} (${openedEvents[0].confidence}%).`
+        : skippedReason
+          ? skippedReason
+          : readyCount > 0
+            ? `${readyCount} activo(s) listos >= ${rules.autoTradeMinConfidence}% listos para ejecutar.`
+            : `Vigilando en tiempo real: esperando señal >= ${rules.autoTradeMinConfidence}%.`;
+
+    return {
+      closedEvents,
+      openedEvents,
+      guardStatuses,
+      candidates,
+      autoTradeDiagnostics: {
+        blockedBy: 'NONE',
+        message: diagMessage,
+        scheduleWindowLabel: schedule.windowLabel,
+        currentTimeLabel: schedule.currentTimeLabel,
+        openPositionsCount: currentPositions.length + openedEvents.length,
+        maxPositions: rules.autoTradeMaxPositions,
+        lastErrors: updatedErrors,
+        evaluatedAt: now,
+      },
+    };
   }
 
   function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
@@ -1619,30 +2105,50 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     }
   });
 
-  // Live Risk Guard + Automated Buy/Sell (>=80%) evaluation endpoint
+  // Live Risk Guard + Automated Buy/Sell evaluation endpoint
   app.post('/api/risk/evaluate', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.auth!.user;
     if (mergeRequestTradingRules(user, req.body?.tradingRules)) {
       store.save();
     }
+    const rawTf = req.body?.timeframe as Timeframe | undefined;
+    const primaryTf: Timeframe =
+      rawTf && ALL_AUTO_TRADE_TIMEFRAMES.includes(rawTf) ? rawTf : '15m';
+
     if (user.vaultLocked) {
+      const rules = sanitizeTradingRules(user.tradingRules);
+      const schedule = evaluateTradingSchedule(rules);
       res.json({
         workspace: store.toPublicWorkspace(user),
         closedEvents: [],
         openedEvents: [],
         guardStatuses: {},
-        autoTradeCandidates: scanUserAutoTradeSignals(user),
+        autoTradeCandidates: scanUserAutoTradeSignals(user, primaryTf),
+        autoTradeDiagnostics: {
+          blockedBy: 'LOCKED',
+          message: 'La bóveda está bloqueada.',
+          scheduleWindowLabel: schedule.windowLabel,
+          currentTimeLabel: schedule.currentTimeLabel,
+          lastErrors: [],
+          evaluatedAt: Date.now(),
+        } satisfies AutoTradeDiagnostics,
       });
       return;
     }
-    const { closedEvents, openedEvents, guardStatuses, candidates } =
-      await executeAutomatedTradeCycle(user);
+    const {
+      closedEvents,
+      openedEvents,
+      guardStatuses,
+      candidates,
+      autoTradeDiagnostics,
+    } = await executeAutomatedTradeCycle(user, undefined, primaryTf);
     res.json({
       workspace: store.toPublicWorkspace(user),
       closedEvents,
       openedEvents,
       guardStatuses,
       autoTradeCandidates: candidates,
+      autoTradeDiagnostics,
     });
   });
 
@@ -1651,11 +2157,15 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     if (mergeRequestTradingRules(user, req.body?.tradingRules)) {
       store.save();
     }
+    const rawTf = req.body?.timeframe as Timeframe | undefined;
+    const primaryTf: Timeframe =
+      rawTf && ALL_AUTO_TRADE_TIMEFRAMES.includes(rawTf) ? rawTf : '15m';
+
     await syncMarketForUser(user);
     const rules = sanitizeTradingRules(user.tradingRules);
     const schedule = evaluateTradingSchedule(rules);
     if (user.vaultLocked || !rules.autoTradeEnabled) {
-      const candidates = scanUserAutoTradeSignals(user);
+      const candidates = scanUserAutoTradeSignals(user, primaryTf);
       res.json({
         workspace: store.toPublicWorkspace(user),
         candidates,
@@ -1663,11 +2173,26 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
         openedEvents: [],
         guardStatuses: {},
         schedule,
+        autoTradeDiagnostics: {
+          blockedBy: user.vaultLocked ? 'LOCKED' : 'DISABLED',
+          message: user.vaultLocked
+            ? 'La bóveda está bloqueada.'
+            : `Escaneo informativo (${candidates.filter((c) => c.eligible).length} señales >= ${rules.autoTradeMinConfidence}%). Activa "Automatizar Compra / Venta" para ejecutar.`,
+          scheduleWindowLabel: schedule.windowLabel,
+          currentTimeLabel: schedule.currentTimeLabel,
+          lastErrors: autoTradeErrorsByUser.get(user.userId) ?? [],
+          evaluatedAt: Date.now(),
+        } satisfies AutoTradeDiagnostics,
       });
       return;
     }
-    const { closedEvents, openedEvents, guardStatuses, candidates } =
-      await executeAutomatedTradeCycle(user);
+    const {
+      closedEvents,
+      openedEvents,
+      guardStatuses,
+      candidates,
+      autoTradeDiagnostics,
+    } = await executeAutomatedTradeCycle(user, undefined, primaryTf);
     res.json({
       workspace: store.toPublicWorkspace(user),
       candidates,
@@ -1675,6 +2200,7 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       openedEvents,
       guardStatuses,
       schedule,
+      autoTradeDiagnostics,
     });
   });
 
@@ -1857,6 +2383,7 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       let autoOpenedEvents: AutoOpenedEvent[] = [];
       let guardStatuses: Record<string, GuardStatusEntry> = {};
       let autoTradeCandidates: AutoTradeSignal[] = [];
+      let autoTradeDiagnostics: AutoTradeDiagnostics | undefined;
 
       if (req.query.autoGuard === '1' && !user.vaultLocked) {
         const evalResult = await executeAutomatedTradeCycle(user, {
@@ -1868,6 +2395,7 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
         autoOpenedEvents = evalResult.openedEvents;
         guardStatuses = evalResult.guardStatuses;
         autoTradeCandidates = evalResult.candidates;
+        autoTradeDiagnostics = evalResult.autoTradeDiagnostics;
         if (
           autoClosedEvents.some((ev) => ev.source === 'CAPITAL') ||
           autoOpenedEvents.some((ev) => ev.source === 'CAPITAL')
@@ -1896,6 +2424,7 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
         autoOpenedEvents,
         guardStatuses,
         autoTradeCandidates,
+        autoTradeDiagnostics,
         workspace:
           autoClosedEvents.length > 0 || autoOpenedEvents.length > 0
             ? store.toPublicWorkspace(user)
@@ -2399,6 +2928,16 @@ Responde EXCLUSIVAMENTE en español con un único objeto JSON válido (sin texto
         modeUsed: 'AI_WEB',
         generatedAt: Date.now(),
       };
+      upsertUserAiVerdict(user.userId, {
+        symbol: recommendation.symbol,
+        action: recommendation.action,
+        confidence: recommendation.confidence,
+        macroReason: recommendation.macroContext || recommendation.thesis,
+        stopLoss: recommendation.stopLoss,
+        takeProfit: recommendation.takeProfit,
+        sources: recommendation.sources,
+        updatedAt: recommendation.generatedAt,
+      });
       res.json({ recommendation });
     } catch (err: unknown) {
       const statusCode = (err as { statusCode?: number })?.statusCode;
@@ -2519,6 +3058,7 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con la clave "verdicts", dond
           sources,
           updatedAt: now,
         };
+        upsertUserAiVerdict(user.userId, verdicts[a.symbol]);
       }
 
       res.json({ verdicts, sources, providerUsed, modelUsed, latencyMs, generatedAt: now });
@@ -2729,6 +3269,16 @@ Responde EXCLUSIVAMENTE en español con un único objeto JSON válido (sin markd
         sources,
         generatedAt: Date.now(),
       };
+      upsertUserAiVerdict(user.userId, {
+        symbol: analysis.symbol,
+        action: analysis.action,
+        confidence: analysis.confidence,
+        macroReason: analysis.worldNewsSummary,
+        stopLoss: analysis.stopLoss,
+        takeProfit: analysis.takeProfit,
+        sources: analysis.sources,
+        updatedAt: analysis.generatedAt,
+      });
 
       res.json({ analysis });
     } catch (err: unknown) {

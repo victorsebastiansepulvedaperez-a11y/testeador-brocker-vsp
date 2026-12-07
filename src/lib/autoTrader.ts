@@ -5,17 +5,19 @@ import type { Asset, AutoTradeSignal, Candle, CardAIVerdict, Timeframe } from '.
 export const ALL_AUTO_TRADE_TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '1H', '1D'];
 
 const TIMEFRAME_WEIGHTS: Record<Timeframe, number> = {
-  '1m': 0.9,
-  '5m': 1.1,
-  '15m': 1.35,
-  '1H': 1.5,
-  '1D': 1.05,
+  '1m': 0.7,
+  '5m': 1.0,
+  '15m': 1.45,
+  '1H': 1.6,
+  '1D': 1.1,
 };
 
 export interface AnalyzeAllChartsParams {
   asset: Asset;
   candlesByTimeframe: Partial<Record<Timeframe, Candle[]>>;
   minConfidence?: number;
+  primaryTimeframe?: Timeframe;
+  signalSource?: 'HYBRID' | 'TECHNICAL' | 'AI_NEWS';
   aiVerdict?: CardAIVerdict;
   evaluatedAt?: number;
 }
@@ -44,6 +46,8 @@ export function analyzeAssetAllChartsForAutoTrade({
   asset,
   candlesByTimeframe,
   minConfidence = 80,
+  primaryTimeframe = '15m',
+  signalSource = 'HYBRID',
   aiVerdict,
   evaluatedAt = Date.now(),
 }: AnalyzeAllChartsParams): AutoTradeSignal {
@@ -63,31 +67,42 @@ export function analyzeAssetAllChartsForAutoTrade({
   let buyWeightTotal = 0;
   let sellWeightedConf = 0;
   let sellWeightTotal = 0;
-  let primarySnap = computeTechnicalSnapshot(candlesByTimeframe['15m'] ?? candlesByTimeframe['1H'] ?? []);
+  let primarySnap = computeTechnicalSnapshot(
+    candlesByTimeframe[primaryTimeframe] ??
+      candlesByTimeframe['15m'] ??
+      candlesByTimeframe['1H'] ??
+      [],
+  );
 
   for (const tf of ALL_AUTO_TRADE_TIMEFRAMES) {
     const tfCandles = candlesByTimeframe[tf] ?? [];
     if (tfCandles.length < 20) continue;
     const snap = computeTechnicalSnapshot(tfCandles);
-    if (tf === '15m' || (tf === '1H' && primarySnap.price === 0)) {
+    if (tf === primaryTimeframe || (tf === '1H' && primarySnap.price === 0)) {
       primarySnap = snap;
     }
 
-    // Determine effective timeframe direction combining snap.action + EMA structure + MACD momentum
+    // Combine snap.action + EMA structure + MACD momentum for honest timeframe reading
     let effectiveAction = snap.action;
     let effectiveConf = snap.confidence;
+
+    const emaSpreadRatio =
+      snap.price > 0 && snap.ema20 !== null && snap.ema50 !== null
+        ? Math.abs(snap.ema20 - snap.ema50) / snap.price
+        : 0;
 
     if (
       effectiveAction === 'MANTENER' &&
       snap.ema20 !== null &&
-      snap.ema50 !== null
+      snap.ema50 !== null &&
+      emaSpreadRatio >= 0.0002
     ) {
       if (snap.ema20 > snap.ema50 && snap.price > snap.ema20 && (snap.macdHistogram ?? 0) >= 0) {
         effectiveAction = 'COMPRAR';
-        effectiveConf = Math.max(effectiveConf, 72);
+        effectiveConf = Math.max(effectiveConf, 66);
       } else if (snap.ema20 < snap.ema50 && snap.price < snap.ema20 && (snap.macdHistogram ?? 0) <= 0) {
         effectiveAction = 'VENDER';
-        effectiveConf = Math.max(effectiveConf, 72);
+        effectiveConf = Math.max(effectiveConf, 66);
       }
     }
 
@@ -111,17 +126,23 @@ export function analyzeAssetAllChartsForAutoTrade({
   let action: AutoTradeSignal['action'] = 'ESPERAR';
   let alignedTimeframes = 0;
   let oppositeCount = 0;
+  let oppositeWeight = 0;
+  let alignedWeight = 0;
   let baseConfidence = 50;
 
-  if (buyCount > sellCount && weightedScore > 0.15 && buyWeightTotal > 0) {
+  if (buyWeightTotal > sellWeightTotal && weightedScore > 0.25 && buyWeightTotal > 0) {
     action = 'COMPRAR';
     alignedTimeframes = buyCount;
     oppositeCount = sellCount;
+    alignedWeight = buyWeightTotal;
+    oppositeWeight = sellWeightTotal;
     baseConfidence = buyWeightedConf / buyWeightTotal;
-  } else if (sellCount > buyCount && weightedScore < -0.15 && sellWeightTotal > 0) {
+  } else if (sellWeightTotal > buyWeightTotal && weightedScore < -0.25 && sellWeightTotal > 0) {
     action = 'VENDER';
     alignedTimeframes = sellCount;
     oppositeCount = buyCount;
+    alignedWeight = sellWeightTotal;
+    oppositeWeight = buyWeightTotal;
     baseConfidence = sellWeightedConf / sellWeightTotal;
   } else {
     baseConfidence = totalWeight > 0 ? 52 : 45;
@@ -129,6 +150,9 @@ export function analyzeAssetAllChartsForAutoTrade({
 
   // Historical chart evaluation (backtest on matching side + historical candle slope & consistency)
   const histCandles =
+    (candlesByTimeframe[primaryTimeframe] && candlesByTimeframe[primaryTimeframe]!.length >= 40
+      ? candlesByTimeframe[primaryTimeframe]
+      : undefined) ||
     (candlesByTimeframe['15m'] && candlesByTimeframe['15m'].length >= 40
       ? candlesByTimeframe['15m']
       : undefined) ||
@@ -198,31 +222,37 @@ export function analyzeAssetAllChartsForAutoTrade({
   }
 
   let confidence = baseConfidence;
+  let signalOrigin: AutoTradeSignal['signalOrigin'] = 'GRAFICOS';
   const reasons: string[] = [];
 
   if (action !== 'ESPERAR') {
     if (alignedTimeframes >= 5) {
-      confidence += 12;
+      confidence += 13;
       reasons.push('Confluencia total 5/5 gráficos (1m, 5m, 15m, 1H, 1D).');
     } else if (alignedTimeframes === 4) {
-      confidence += 7;
+      confidence += 8;
       reasons.push('Fuerte confluencia en 4/5 gráficos analizados.');
     } else if (alignedTimeframes === 3) {
-      confidence += 3;
-      reasons.push('Confluencia moderada en 3/5 gráficos.');
+      confidence += 4;
+      reasons.push('Confluencia sólida en 3/5 gráficos.');
+    } else if (alignedTimeframes === 2) {
+      reasons.push('Confluencia intradía en 2/5 gráficos (resto neutral).');
     } else {
-      confidence -= 12;
-      reasons.push(`Baja confluencia (${alignedTimeframes}/5 gráficos).`);
+      confidence -= 5;
+      reasons.push('Señal concentrada en 1 gráfico principal.');
     }
 
     if (oppositeCount > 0) {
-      confidence -= oppositeCount * 9;
+      const oppPenalty = Math.round(
+        oppositeCount * 5 + (oppositeWeight / Math.max(alignedWeight, 0.5)) * 10,
+      );
+      confidence -= oppPenalty;
       reasons.push(`${oppositeCount} gráfico(s) muestran señal contraria.`);
     }
 
     if (historicalTrades >= 2) {
       if (historicalWinRatePct >= 55 && profitFactor >= 1.2) {
-        confidence += 5;
+        confidence += 4;
         reasons.push(
           `Historial del gráfico favorable (${historicalWinRatePct}% aciertos · PF ${profitFactor}).`,
         );
@@ -238,49 +268,96 @@ export function analyzeAssetAllChartsForAutoTrade({
       (action === 'COMPRAR' && histReturnPct > 0.03) ||
       (action === 'VENDER' && histReturnPct < -0.03);
     const histOpposed =
-      (action === 'COMPRAR' && histReturnPct < -0.15) ||
-      (action === 'VENDER' && histReturnPct > 0.15);
+      (action === 'COMPRAR' && histReturnPct < -0.25) ||
+      (action === 'VENDER' && histReturnPct > 0.25);
 
     if (histAligned && recentDirectionalRatio >= 0.55) {
-      confidence += 4;
+      confidence += 3;
       reasons.push('Historial reciente de velas confirma la tendencia.');
     } else if (histOpposed) {
-      confidence -= 7;
-    }
-
-    if (aiVerdict) {
-      if (aiVerdict.action === action && aiVerdict.confidence >= 70) {
-        confidence += 4;
-        reasons.push(`IA + Noticias confirman ${action} (${aiVerdict.confidence}%).`);
-      } else if (aiVerdict.action !== 'ESPERAR' && aiVerdict.action !== action) {
-        confidence -= 12;
-        reasons.push(`IA + Noticias diverge (${aiVerdict.action} ${aiVerdict.confidence}%).`);
-      }
+      confidence -= 5;
     }
   } else {
-    reasons.push('Gráficos e historial sin dirección unificada todavía (esperando >= 80%).');
+    reasons.push(`Gráficos sin dirección unificada todavía (esperando >= ${minConfidence}%).`);
+  }
+
+  // Integrate AI + Live Internet News verdict cleanly when enabled (HYBRID or AI_NEWS)
+  if (signalSource !== 'TECHNICAL' && aiVerdict) {
+    if (aiVerdict.action !== 'ESPERAR') {
+      if (action === aiVerdict.action) {
+        signalOrigin = 'HIBRIDO';
+        const blended = Math.round(confidence * 0.58 + aiVerdict.confidence * 0.42) + 3;
+        confidence = Math.max(confidence + 3, blended);
+        reasons.unshift(
+          `IA + Noticias confirman ${action} (${aiVerdict.confidence}%): ${aiVerdict.macroReason}`,
+        );
+      } else if (action === 'ESPERAR') {
+        const heavyOpp =
+          (aiVerdict.action === 'COMPRAR' && sellWeightTotal > buyWeightTotal + 1.5) ||
+          (aiVerdict.action === 'VENDER' && buyWeightTotal > sellWeightTotal + 1.5);
+        if (!heavyOpp && (signalSource === 'AI_NEWS' || aiVerdict.confidence >= minConfidence)) {
+          action = aiVerdict.action;
+          signalOrigin = 'IA_NOTICIAS';
+          confidence =
+            signalSource === 'AI_NEWS'
+              ? aiVerdict.confidence
+              : Math.round(aiVerdict.confidence * 0.88 + 8);
+          alignedTimeframes = aiVerdict.action === 'COMPRAR' ? buyCount : sellCount;
+          reasons.unshift(
+            `IA + Noticias mundiales señalan ${action} (${aiVerdict.confidence}%): ${aiVerdict.macroReason}`,
+          );
+        }
+      } else {
+        confidence -= 12;
+        reasons.unshift(
+          `IA + Noticias diverge (${aiVerdict.action} ${aiVerdict.confidence}%): ${aiVerdict.macroReason}`,
+        );
+      }
+    } else if (signalSource === 'AI_NEWS') {
+      action = 'ESPERAR';
+      signalOrigin = 'IA_NOTICIAS';
+      confidence = Math.min(58, aiVerdict.confidence);
+      reasons.unshift(`IA + Noticias recomienda ESPERAR (${aiVerdict.confidence}%): ${aiVerdict.macroReason}`);
+    }
+  } else if (signalSource === 'AI_NEWS' && !aiVerdict) {
+    action = 'ESPERAR';
+    signalOrigin = 'IA_NOTICIAS';
+    confidence = 48;
+    reasons.unshift('Esperando evaluación de IA + Noticias Mundiales para autorizar entrada.');
   }
 
   const finalConfidence =
     action === 'ESPERAR'
       ? Math.max(35, Math.min(58, Math.round(confidence)))
-      : Math.max(35, Math.min(99, Math.round(confidence)));
+      : Math.max(40, Math.min(99, Math.round(confidence)));
 
   const price = asset.price || primarySnap.price;
   const riskUnit = Math.max(
     (primarySnap.atr14 ?? price * 0.008) * 1.5,
     price * 0.004,
   );
-  const stopLoss = Number(
-    (action === 'VENDER' ? price + riskUnit : Math.max(0.0001, price - riskUnit)).toFixed(
-      asset.decimals,
-    ),
-  );
-  const takeProfit = Number(
-    (action === 'VENDER' ? Math.max(0.0001, price - riskUnit * 2.2) : price + riskUnit * 2.2).toFixed(
-      asset.decimals,
-    ),
-  );
+  const stopLoss =
+    aiVerdict?.stopLoss &&
+    aiVerdict.stopLoss > 0 &&
+    ((action === 'VENDER' && aiVerdict.stopLoss > price) ||
+      (action === 'COMPRAR' && aiVerdict.stopLoss < price))
+      ? Number(aiVerdict.stopLoss.toFixed(asset.decimals))
+      : Number(
+          (action === 'VENDER' ? price + riskUnit : Math.max(0.0001, price - riskUnit)).toFixed(
+            asset.decimals,
+          ),
+        );
+  const takeProfit =
+    aiVerdict?.takeProfit &&
+    aiVerdict.takeProfit > 0 &&
+    ((action === 'VENDER' && aiVerdict.takeProfit < price) ||
+      (action === 'COMPRAR' && aiVerdict.takeProfit > price))
+      ? Number(aiVerdict.takeProfit.toFixed(asset.decimals))
+      : Number(
+          (
+            action === 'VENDER' ? Math.max(0.0001, price - riskUnit * 2.2) : price + riskUnit * 2.2
+          ).toFixed(asset.decimals),
+        );
 
   return {
     symbol: asset.symbol,
@@ -300,6 +377,9 @@ export function analyzeAssetAllChartsForAutoTrade({
     stopLoss,
     takeProfit,
     reasons,
+    signalOrigin,
+    aiAction: aiVerdict?.action,
+    aiConfidence: aiVerdict?.confidence,
     evaluatedAt,
   };
 }

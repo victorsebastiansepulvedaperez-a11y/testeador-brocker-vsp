@@ -32,6 +32,7 @@ import type {
   AIProvidersStatus,
   Asset,
   AssetSignal,
+  AutoTradeDiagnostics,
   AutoTradeSignal,
   Candle,
   CapitalLiveSnapshot,
@@ -83,6 +84,7 @@ interface TradingTerminalViewProps {
   cardAiVerdicts: Record<string, CardAIVerdict>;
   aiScanBusy: boolean;
   autoTradeCandidates?: AutoTradeSignal[];
+  autoTradeDiagnostics?: AutoTradeDiagnostics | null;
   autoScanBusy?: boolean;
   onToggleAutoSignals: (enabled: boolean) => Promise<void>;
   onToggleAiAnalysis: (enabled: boolean) => Promise<void>;
@@ -152,6 +154,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
   cardAiVerdicts,
   aiScanBusy,
   autoTradeCandidates = [],
+  autoTradeDiagnostics = null,
   autoScanBusy = false,
   onToggleAutoSignals,
   onToggleAiAnalysis,
@@ -205,10 +208,17 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
   const [quickAmountUsd, setQuickAmountUsd] = useState<number>(250);
   const [quickBusyKey, setQuickBusyKey] = useState<string | null>(null);
   const [quickFeedback, setQuickFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [draftMinConf, setDraftMinConf] = useState<string>(
+    String(tradingRules.autoTradeMinConfidence),
+  );
 
   const orderTicketRef = useRef<HTMLFormElement | null>(null);
   const pendingSignalRef = useRef<AssetSignal | null>(null);
   const manualLevelsRef = useRef(false);
+
+  useEffect(() => {
+    setDraftMinConf(String(tradingRules.autoTradeMinConfidence));
+  }, [tradingRules.autoTradeMinConfidence]);
 
   useEffect(() => {
     const t = setInterval(() => setNowClockMs(Date.now()), 1000);
@@ -624,11 +634,26 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
         setQuickFeedback((prev) => (prev?.type === 'err' ? null : prev));
         setOrderMessage((prev) => (prev?.type === 'err' ? null : prev));
       }
-      if (patch.autoTradeEnabled === true && onScanAutoTrade) {
+      const willBeAutoEnabled =
+        typeof patch.autoTradeEnabled === 'boolean'
+          ? patch.autoTradeEnabled
+          : tradingRules.autoTradeEnabled;
+      if (willBeAutoEnabled && onScanAutoTrade) {
         void onScanAutoTrade();
       }
     } finally {
       setRulesBusy(false);
+    }
+  };
+
+  const commitDraftMinConf = () => {
+    const parsed = Number(draftMinConf);
+    const clamped = Number.isFinite(parsed)
+      ? Math.min(99, Math.max(50, Math.round(parsed)))
+      : tradingRules.autoTradeMinConfidence;
+    setDraftMinConf(String(clamped));
+    if (clamped !== tradingRules.autoTradeMinConfidence) {
+      void handleRulePatch({ autoTradeMinConfidence: clamped });
     }
   };
 
@@ -983,7 +1008,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                   autoTradeEnabled: !tradingRules.autoTradeEnabled,
                 })
               }
-              title="Analiza todos los gráficos (1m, 5m, 15m, 1H, 1D) y su historial; cuando supera el 80% ejecuta Compra o Venta automática con tus límites y reingresa al cerrar"
+              title={`Analiza todos los gráficos (1m, 5m, 15m, 1H, 1D), su historial y/o IA + noticias; cuando supera ${tradingRules.autoTradeMinConfidence}% ejecuta Compra, Venta o cierre contrario automático y reingresa al cerrar`}
               className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-bold transition-colors whitespace-nowrap ${
                 tradingRules.autoTradeEnabled
                   ? 'border-emerald-500 bg-emerald-600 text-white shadow-sm'
@@ -1037,7 +1062,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
             ` · Auto-Trade ACTIVO: analiza 1m, 5m, 15m, 1H, 1D e historial; ejecuta órdenes de $${tradingRules.autoTradeAmountUsd} USD al superar ${tradingRules.autoTradeMinConfidence}% y vuelve a operar al cerrarse.`}
         </p>
 
-        {/* Automated Buy/Sell (>=80%) Authorized Limits & Multi-Chart Scanner */}
+        {/* Automated Buy/Sell Authorized Limits, Threshold Presets & Multi-Chart Scanner */}
         {(tradingRules.autoTradeEnabled || rulesEditOpen) && (
           <div
             data-testid="auto-trade-control-panel"
@@ -1047,25 +1072,48 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
               <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-white">
                 <Bot className="w-4 h-4 text-emerald-500 shrink-0" aria-hidden="true" />
                 <span>
-                  Motor Automático Multi-Gráfico e Historial (Umbral {'>='}
+                  Motor Automático Multi-Gráfico, IA y Noticias (Umbral {'>='}
                   {tradingRules.autoTradeMinConfidence}%)
                 </span>
               </div>
-              {onScanAutoTrade && (
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  data-testid="scan-autotrade-btn"
-                  disabled={autoScanBusy}
-                  onClick={() => void onScanAutoTrade()}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                  data-testid="toggle-close-opposite-btn"
+                  disabled={rulesBusy}
+                  onClick={() =>
+                    void handleRulePatch({
+                      autoTradeCloseOnOppositeSignal:
+                        tradingRules.autoTradeCloseOnOppositeSignal === false,
+                    })
+                  }
+                  title="Si tienes una posición abierta y aparece una señal contraria >= tu umbral, cierra la operación y abre la nueva dirección"
+                  className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                    tradingRules.autoTradeCloseOnOppositeSignal !== false
+                      ? 'border-sky-500/50 bg-sky-50 dark:bg-sky-950/35 text-sky-700 dark:text-sky-300'
+                      : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
                 >
-                  <RefreshCw className={`w-3 h-3 ${autoScanBusy ? 'animate-spin' : ''}`} />
-                  {autoScanBusy ? 'Analizando 5 gráficos...' : 'Escanear Gráficos e Historial'}
+                  Cerrar contrarias al invertir:{' '}
+                  {tradingRules.autoTradeCloseOnOppositeSignal !== false ? 'Activo' : 'Desactivado'}
                 </button>
-              )}
+
+                {onScanAutoTrade && (
+                  <button
+                    type="button"
+                    data-testid="scan-autotrade-btn"
+                    disabled={autoScanBusy}
+                    onClick={() => void onScanAutoTrade()}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${autoScanBusy ? 'animate-spin' : ''}`} />
+                    {autoScanBusy ? 'Analizando 5 gráficos...' : 'Escanear Gráficos e Historial'}
+                  </button>
+                )}
+              </div>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2.5 text-xs">
               <div>
                 <label htmlFor="auto-amount-usd" className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
                   Monto autorizado ($ USD)
@@ -1083,25 +1131,52 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                   className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-mono text-slate-900 dark:text-white"
                 />
               </div>
-              <div>
+
+              <div className="col-span-2 sm:col-span-2 lg:col-span-2">
                 <label htmlFor="auto-min-conf" className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                  Confianza mínima (%)
+                  Señal mínima para ejecutar (%)
                 </label>
-                <input
-                  id="auto-min-conf"
-                  type="number"
-                  min="60"
-                  max="99"
-                  step="1"
-                  value={tradingRules.autoTradeMinConfidence}
-                  onChange={(e) =>
-                    void handleRulePatch({
-                      autoTradeMinConfidence: Math.min(99, Math.max(60, Number(e.target.value) || 80)),
-                    })
-                  }
-                  className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-mono text-slate-900 dark:text-white"
-                />
+                <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1 flex-wrap" role="group" aria-label="Atajos de confianza mínima">
+                    {[50, 60, 70, 80, 90].map((pct) => (
+                      <button
+                        key={pct}
+                        type="button"
+                        data-testid={`min-conf-preset-${pct}`}
+                        disabled={rulesBusy}
+                        onClick={() => {
+                          setDraftMinConf(String(pct));
+                          void handleRulePatch({ autoTradeMinConfidence: pct });
+                        }}
+                        className={`rounded-md border px-2 py-1.5 text-[11px] font-mono font-bold transition-colors ${
+                          tradingRules.autoTradeMinConfidence === pct
+                            ? 'border-emerald-500 bg-emerald-600 text-white'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-emerald-500/60'
+                        }`}
+                      >
+                        {pct}%
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    id="auto-min-conf"
+                    type="number"
+                    min="50"
+                    max="99"
+                    step="1"
+                    value={draftMinConf}
+                    onChange={(e) => setDraftMinConf(e.target.value)}
+                    onBlur={commitDraftMinConf}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.currentTarget.blur();
+                      }
+                    }}
+                    className="w-16 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 font-mono text-center text-slate-900 dark:text-white"
+                  />
+                </div>
               </div>
+
               <div>
                 <label htmlFor="auto-side-mode" className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
                   Operaciones
@@ -1116,11 +1191,33 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                   }
                   className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-slate-900 dark:text-white"
                 >
-                  <option value="BOTH">Comprar y Vender</option>
+                  <option value="BOTH">Comprar, Vender o Cerrar ambas</option>
                   <option value="BUY_ONLY">Solo Comprar</option>
                   <option value="SELL_ONLY">Solo Vender</option>
                 </select>
               </div>
+
+              <div>
+                <label htmlFor="auto-signal-source" className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                  Fuente de señal
+                </label>
+                <select
+                  id="auto-signal-source"
+                  data-testid="auto-signal-source-select"
+                  value={tradingRules.autoTradeSignalSource || 'HYBRID'}
+                  onChange={(e) =>
+                    void handleRulePatch({
+                      autoTradeSignalSource: e.target.value as TradingRulesConfig['autoTradeSignalSource'],
+                    })
+                  }
+                  className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-slate-900 dark:text-white"
+                >
+                  <option value="HYBRID">Gráficos + IA/Noticias</option>
+                  <option value="TECHNICAL">Solo Gráficos (5 velas)</option>
+                  <option value="AI_NEWS">IA + Noticias Mundiales</option>
+                </select>
+              </div>
+
               <div>
                 <label htmlFor="auto-scope" className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
                   Activos a vigilar
@@ -1139,46 +1236,85 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                   <option value="ALL">Todo el mercado</option>
                 </select>
               </div>
+
               <div>
                 <label htmlFor="auto-max-pos" className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                  Máx. simultáneas
+                  Máx. simultáneas / Cuenta
                 </label>
-                <input
-                  id="auto-max-pos"
-                  type="number"
-                  min="1"
-                  max="10"
-                  step="1"
-                  value={tradingRules.autoTradeMaxPositions}
-                  onChange={(e) =>
-                    void handleRulePatch({
-                      autoTradeMaxPositions: Math.min(10, Math.max(1, Number(e.target.value) || 3)),
-                    })
-                  }
-                  className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-mono text-slate-900 dark:text-white"
-                />
-              </div>
-              <div>
-                <label htmlFor="auto-broker" className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
-                  Cuenta destino
-                </label>
-                <select
-                  id="auto-broker"
-                  value={tradingRules.autoTradeTargetExchangeId}
-                  onChange={(e) =>
-                    void handleRulePatch({ autoTradeTargetExchangeId: e.target.value })
-                  }
-                  className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-slate-900 dark:text-white"
-                >
-                  <option value="AUTO">Automático (Capital.com)</option>
-                  {exchanges.map((ex) => (
-                    <option key={ex.id} value={ex.id}>
-                      {ex.label} ({ex.mode === 'Paper' ? 'Demo' : 'Real'})
-                    </option>
-                  ))}
-                </select>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    id="auto-max-pos"
+                    type="number"
+                    min="1"
+                    max="10"
+                    step="1"
+                    value={tradingRules.autoTradeMaxPositions}
+                    onChange={(e) =>
+                      void handleRulePatch({
+                        autoTradeMaxPositions: Math.min(10, Math.max(1, Number(e.target.value) || 3)),
+                      })
+                    }
+                    className="w-14 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 font-mono text-slate-900 dark:text-white"
+                  />
+                  <select
+                    id="auto-broker"
+                    aria-label="Cuenta destino"
+                    value={tradingRules.autoTradeTargetExchangeId}
+                    onChange={(e) =>
+                      void handleRulePatch({ autoTradeTargetExchangeId: e.target.value })
+                    }
+                    className="flex-1 min-w-0 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-slate-900 dark:text-white"
+                  >
+                    <option value="AUTO">Capital.com Auto</option>
+                    {exchanges.map((ex) => (
+                      <option key={ex.id} value={ex.id}>
+                        {ex.label} ({ex.mode === 'Paper' ? 'Demo' : 'Real'})
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
             </div>
+
+            {autoTradeDiagnostics && (tradingRules.autoTradeEnabled || autoTradeDiagnostics.lastErrors.length > 0) && (
+              <div
+                data-testid="autotrade-diagnostics-banner"
+                className={`rounded-md border px-3 py-2 text-[11px] flex flex-wrap items-center justify-between gap-2 ${
+                  autoTradeDiagnostics.blockedBy === 'NONE' && autoTradeDiagnostics.lastErrors.length === 0
+                    ? 'border-emerald-500/35 bg-emerald-50/50 dark:bg-emerald-950/20 text-emerald-800 dark:text-emerald-200'
+                    : 'border-amber-500/45 bg-amber-50/70 dark:bg-amber-950/25 text-amber-800 dark:text-amber-200'
+                }`}
+              >
+                <div className="space-y-0.5">
+                  <div className="font-semibold">{autoTradeDiagnostics.message}</div>
+                  {autoTradeDiagnostics.lastErrors.length > 0 && (
+                    <div className="text-[10px] text-rose-700 dark:text-rose-300">
+                      Último rechazo Capital.com ({autoTradeDiagnostics.lastErrors[0].symbol}):{' '}
+                      {autoTradeDiagnostics.lastErrors[0].error}
+                    </div>
+                  )}
+                </div>
+                {autoTradeDiagnostics.blockedBy === 'SCHEDULE' && (
+                  <button
+                    type="button"
+                    disabled={rulesBusy}
+                    onClick={() => void handleRulePatch({ scheduleEnabled: false })}
+                    className="rounded bg-amber-600 hover:bg-amber-700 px-2.5 py-1 text-[10px] font-semibold text-white whitespace-nowrap"
+                  >
+                    Desactivar horario ahora
+                  </button>
+                )}
+                {autoTradeDiagnostics.blockedBy === 'NO_CAPITAL' && (
+                  <button
+                    type="button"
+                    onClick={onOpenSecurity}
+                    className="rounded bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1 text-[10px] font-semibold text-white whitespace-nowrap"
+                  >
+                    Ir a Seguridad y APIs
+                  </button>
+                )}
+              </div>
+            )}
 
             {autoTradeCandidates.length > 0 && (
               <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2 pt-1">
@@ -1197,6 +1333,15 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-bold text-slate-900 dark:text-white">
                           {cand.symbol}
+                          {cand.signalOrigin && (
+                            <span className="ml-1.5 rounded bg-slate-200/80 dark:bg-slate-800 px-1 py-0.5 text-[9px] font-mono font-normal text-slate-600 dark:text-slate-300">
+                              {cand.signalOrigin === 'HIBRIDO'
+                                ? 'GRÁF+IA'
+                                : cand.signalOrigin === 'IA_NOTICIAS'
+                                  ? 'IA+WEB'
+                                  : 'GRÁF'}
+                            </span>
+                          )}
                         </span>
                         <span
                           className={`font-mono font-bold ${
@@ -1241,7 +1386,9 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                           );
                         })}
                         <span className="ml-auto text-[10px] font-semibold text-slate-600 dark:text-slate-300">
-                          {cand.eligible ? 'LISTO >= 80%' : 'Esperando'}
+                          {cand.eligible
+                            ? `LISTO >= ${tradingRules.autoTradeMinConfidence}%`
+                            : 'Esperando'}
                         </span>
                       </div>
                     </div>
@@ -2081,6 +2228,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
             aiProvidersStatus={aiProvidersStatus}
             favoriteSymbols={favoriteSymbols}
             capitalConnected={capitalConnected}
+            autoTradeMinConfidence={tradingRules.autoTradeMinConfidence}
             onAnalyzeCurrencyRoom={onAnalyzeCurrencyRoom}
             onQuickTrade={async (targetAsset, targetSide, slOverride, tpOverride) => {
               const baseSig = signalBySymbol.get(targetAsset.symbol);

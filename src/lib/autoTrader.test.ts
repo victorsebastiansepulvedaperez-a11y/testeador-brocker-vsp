@@ -98,3 +98,106 @@ test('analyzeAssetAllChartsForAutoTrade stays below 80% and ineligible when time
   assert.ok(result.confidence < 80, `Expected confidence < 80, got ${result.confidence}`);
   assert.equal(result.eligible, false);
 });
+
+test('analyzeAssetAllChartsForAutoTrade respects 60% and 70% thresholds when 2-3 timeframes align without opposition', () => {
+  const upCandles = buildTrendingCandles('UP', 90);
+  const chopCandles = buildTrendingCandles('CHOP', 90);
+  const byTf: Partial<Record<Timeframe, Candle[]>> = {
+    '1m': chopCandles,
+    '5m': upCandles,
+    '15m': upCandles,
+    '1H': upCandles,
+    '1D': chopCandles,
+  };
+  const at60 = analyzeAssetAllChartsForAutoTrade({
+    asset: { ...SAMPLE_ASSET, price: upCandles[89].close },
+    candlesByTimeframe: byTf,
+    minConfidence: 60,
+  });
+  const at70 = analyzeAssetAllChartsForAutoTrade({
+    asset: { ...SAMPLE_ASSET, price: upCandles[89].close },
+    candlesByTimeframe: byTf,
+    minConfidence: 70,
+  });
+
+  assert.equal(at60.action, 'COMPRAR');
+  assert.ok(at60.confidence >= 70, `Expected >= 70 with 3/5 aligned charts, got ${at60.confidence}`);
+  assert.equal(at60.eligible, true);
+  assert.equal(at70.eligible, true);
+});
+
+test('analyzeAssetAllChartsForAutoTrade blends AI verdict in HYBRID mode and ignores it in TECHNICAL mode', () => {
+  const upCandles = buildTrendingCandles('UP', 90);
+  const chopCandles = buildTrendingCandles('CHOP', 90);
+  const byTf: Partial<Record<Timeframe, Candle[]>> = {
+    '1m': chopCandles,
+    '5m': upCandles,
+    '15m': upCandles,
+    '1H': chopCandles,
+    '1D': chopCandles,
+  };
+
+  const hybridRes = analyzeAssetAllChartsForAutoTrade({
+    asset: { ...SAMPLE_ASSET, price: upCandles[89].close },
+    candlesByTimeframe: byTf,
+    minConfidence: 70,
+    signalSource: 'HYBRID',
+    aiVerdict: {
+      symbol: 'EUR/USD',
+      action: 'COMPRAR',
+      confidence: 82,
+      macroReason: 'BCE mantiene tono restrictivo frente a datos de EE.UU.',
+      updatedAt: Date.now(),
+    },
+  });
+  assert.equal(hybridRes.action, 'COMPRAR');
+  assert.equal(hybridRes.signalOrigin, 'HIBRIDO');
+  assert.equal(hybridRes.eligible, true);
+
+  const techRes = analyzeAssetAllChartsForAutoTrade({
+    asset: { ...SAMPLE_ASSET, price: upCandles[89].close },
+    candlesByTimeframe: byTf,
+    minConfidence: 60,
+    signalSource: 'TECHNICAL',
+    aiVerdict: {
+      symbol: 'EUR/USD',
+      action: 'VENDER',
+      confidence: 90,
+      macroReason: 'Should be ignored in TECHNICAL mode',
+      updatedAt: Date.now(),
+    },
+  });
+  assert.equal(techRes.action, 'COMPRAR');
+  assert.equal(techRes.signalOrigin, 'GRAFICOS');
+});
+
+test('analyzeAssetAllChartsForAutoTrade follows AI_NEWS verdict directly when signalSource is AI_NEWS', () => {
+  const chopCandles = buildTrendingCandles('CHOP', 90);
+  const byTf: Partial<Record<Timeframe, Candle[]>> = {
+    '1m': chopCandles,
+    '5m': chopCandles,
+    '15m': chopCandles,
+    '1H': chopCandles,
+    '1D': chopCandles,
+  };
+
+  const aiBuy = analyzeAssetAllChartsForAutoTrade({
+    asset: SAMPLE_ASSET,
+    candlesByTimeframe: byTf,
+    minConfidence: 60,
+    signalSource: 'AI_NEWS',
+    aiVerdict: {
+      symbol: 'EUR/USD',
+      action: 'VENDER',
+      confidence: 68,
+      macroReason: 'Noticia macro bajista confirmada.',
+      updatedAt: Date.now(),
+    },
+  });
+
+  assert.equal(aiBuy.action, 'VENDER');
+  assert.equal(aiBuy.confidence, 68);
+  assert.equal(aiBuy.eligible, true);
+  assert.equal(aiBuy.signalOrigin, 'IA_NOTICIAS');
+});
+

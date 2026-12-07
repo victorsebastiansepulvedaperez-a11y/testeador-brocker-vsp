@@ -302,6 +302,8 @@ export interface TradingRulesConfig {
   autoTradeSideMode: 'BOTH' | 'BUY_ONLY' | 'SELL_ONLY';
   autoTradeScope: 'FAVORITES' | 'ALL';
   autoTradeTargetExchangeId: string;
+  autoTradeCloseOnOppositeSignal?: boolean;
+  autoTradeSignalSource?: 'HYBRID' | 'TECHNICAL' | 'AI_NEWS';
 }
 
 export interface AutoTradeSignal {
@@ -322,6 +324,20 @@ export interface AutoTradeSignal {
   stopLoss: number;
   takeProfit: number;
   reasons: string[];
+  signalOrigin?: 'GRAFICOS' | 'IA_NOTICIAS' | 'HIBRIDO';
+  aiAction?: 'COMPRAR' | 'VENDER' | 'ESPERAR';
+  aiConfidence?: number;
+  evaluatedAt: number;
+}
+
+export interface AutoTradeDiagnostics {
+  blockedBy: 'NONE' | 'DISABLED' | 'LOCKED' | 'NO_CAPITAL' | 'SCHEDULE' | 'MAX_POSITIONS';
+  message: string;
+  scheduleWindowLabel?: string;
+  currentTimeLabel?: string;
+  openPositionsCount?: number;
+  maxPositions?: number;
+  lastErrors: Array<{ symbol: string; error: string; at: number }>;
   evaluatedAt: number;
 }
 
