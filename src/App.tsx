@@ -43,7 +43,7 @@ import type {
   TradingRulesConfig,
   WorkspaceState,
 } from './lib/types';
-import { DEFAULT_FAVORITE_SYMBOLS, DEFAULT_TRADING_RULES } from './lib/riskEngine';
+import { DEFAULT_FAVORITE_SYMBOLS, DEFAULT_TRADING_RULES, sanitizeTradingRules } from './lib/riskEngine';
 import { computeTechnicalSnapshot } from './lib/indicators';
 import { detectDeviceMeta } from './utils/format';
 import { TradingTerminalView } from './components/TradingTerminalView';
@@ -117,7 +117,12 @@ function readLocalPrefs(email?: string): StoredUserPrefs | null {
   if (typeof window === 'undefined' || !email) return null;
   try {
     const raw = window.localStorage.getItem(`${PREFS_KEY_PREFIX}${email.toLowerCase()}`);
-    return raw ? (JSON.parse(raw) as StoredUserPrefs) : null;
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as StoredUserPrefs;
+    if (parsed.tradingRules) {
+      parsed.tradingRules = sanitizeTradingRules(parsed.tradingRules);
+    }
+    return parsed;
   } catch {
     return null;
   }
@@ -195,7 +200,7 @@ export default function App() {
         ...ws.user,
         favoriteSymbols: active.prefs.favoriteSymbols ?? ws.user.favoriteSymbols,
         refreshIntervalSec: active.prefs.refreshIntervalSec ?? ws.user.refreshIntervalSec,
-        tradingRules: active.prefs.tradingRules ?? ws.user.tradingRules,
+        tradingRules: sanitizeTradingRules(active.prefs.tradingRules ?? ws.user.tradingRules),
         aiAnalysisEnabled:
           typeof active.prefs.aiAnalysisEnabled === 'boolean'
             ? active.prefs.aiAnalysisEnabled
@@ -1746,7 +1751,7 @@ export default function App() {
                   aiAnalysisEnabled={workspace.user.aiAnalysisEnabled ?? true}
                   favoriteSymbols={workspace.user.favoriteSymbols ?? DEFAULT_FAVORITE_SYMBOLS}
                   refreshIntervalSec={refreshIntervalSec}
-                  tradingRules={workspace.user.tradingRules ?? DEFAULT_TRADING_RULES}
+                  tradingRules={sanitizeTradingRules(workspace.user.tradingRules ?? DEFAULT_TRADING_RULES)}
                   guardStatuses={guardStatuses}
                   closeAllBusy={closeAllBusy}
                   soundAlerts={soundAlerts}

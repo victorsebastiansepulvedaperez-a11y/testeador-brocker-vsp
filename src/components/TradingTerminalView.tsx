@@ -1276,18 +1276,18 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
               </div>
             </div>
 
-            {autoTradeDiagnostics && (tradingRules.autoTradeEnabled || autoTradeDiagnostics.lastErrors.length > 0) && (
+            {autoTradeDiagnostics && (tradingRules.autoTradeEnabled || (autoTradeDiagnostics.lastErrors?.length ?? 0) > 0) && (
               <div
                 data-testid="autotrade-diagnostics-banner"
                 className={`rounded-md border px-3 py-2 text-[11px] flex flex-wrap items-center justify-between gap-2 ${
-                  autoTradeDiagnostics.blockedBy === 'NONE' && autoTradeDiagnostics.lastErrors.length === 0
+                  autoTradeDiagnostics.blockedBy === 'NONE' && (autoTradeDiagnostics.lastErrors?.length ?? 0) === 0
                     ? 'border-emerald-500/35 bg-emerald-50/50 dark:bg-emerald-950/20 text-emerald-800 dark:text-emerald-200'
                     : 'border-amber-500/45 bg-amber-50/70 dark:bg-amber-950/25 text-amber-800 dark:text-amber-200'
                 }`}
               >
                 <div className="space-y-0.5">
                   <div className="font-semibold">{autoTradeDiagnostics.message}</div>
-                  {autoTradeDiagnostics.lastErrors.length > 0 && (
+                  {(autoTradeDiagnostics.lastErrors?.length ?? 0) > 0 && (
                     <div className="text-[10px] text-rose-700 dark:text-rose-300">
                       Último rechazo Capital.com ({autoTradeDiagnostics.lastErrors[0].symbol}):{' '}
                       {autoTradeDiagnostics.lastErrors[0].error}
@@ -1369,7 +1369,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                       </div>
                       <div className="flex items-center gap-1 flex-wrap">
                         {(['1m', '5m', '15m', '1H', '1D'] as Timeframe[]).map((tf) => {
-                          const tfAct = cand.timeframeActions[tf];
+                          const tfAct = cand.timeframeActions?.[tf];
                           return (
                             <span
                               key={tf}

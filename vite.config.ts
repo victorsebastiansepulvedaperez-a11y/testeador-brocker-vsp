@@ -75,6 +75,19 @@ export default defineConfig(() => {
         },
       },
     ],
+    optimizeDeps: {
+      include: [
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'react/jsx-runtime',
+        'react/jsx-dev-runtime',
+        'lucide-react',
+        'workbox-window',
+        'workbox-core',
+        'workbox-precaching',
+      ],
+    },
     resolve: {
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),
