@@ -97,6 +97,7 @@ export interface PortfolioPosition {
   symbol: string;
   name: string;
   category: AssetCategory;
+  side?: OrderSide;
   quantity: number;
   avgEntryPrice: number;
   stopLoss?: number;
@@ -294,6 +295,34 @@ export interface TradingRulesConfig {
   secondStopLossEnabled: boolean;
   tpActivationPct: number;
   tpTrailingDropPct: number;
+  autoTradeEnabled: boolean;
+  autoTradeMinConfidence: number;
+  autoTradeAmountUsd: number;
+  autoTradeMaxPositions: number;
+  autoTradeSideMode: 'BOTH' | 'BUY_ONLY' | 'SELL_ONLY';
+  autoTradeScope: 'FAVORITES' | 'ALL';
+  autoTradeTargetExchangeId: string;
+}
+
+export interface AutoTradeSignal {
+  symbol: string;
+  name: string;
+  category: AssetCategory;
+  price: number;
+  decimals: number;
+  action: 'COMPRAR' | 'VENDER' | 'ESPERAR';
+  confidence: number;
+  eligible: boolean;
+  alignedTimeframes: number;
+  totalTimeframes: number;
+  timeframeActions: Record<Timeframe, 'COMPRAR' | 'VENDER' | 'MANTENER'>;
+  historicalWinRatePct: number;
+  historicalTrades: number;
+  profitFactor: number;
+  stopLoss: number;
+  takeProfit: number;
+  reasons: string[];
+  evaluatedAt: number;
 }
 
 export interface PositionPeakState {
@@ -352,6 +381,43 @@ export interface CardAIVerdict {
   takeProfit?: number;
   sources?: GroundingSourceLink[];
   updatedAt: number;
+}
+
+export interface CurrencyRoomAnalysis {
+  symbol: string;
+  timeframe: Timeframe;
+  action: 'COMPRAR' | 'VENDER' | 'ESPERAR';
+  confidence: number;
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  riskReward: string;
+  worldNewsSummary: string;
+  conversationalReply: string;
+  spokenSummary: string;
+  multiTimeframe: {
+    alignedTimeframes: number;
+    totalTimeframes: number;
+    timeframeActions: Record<Timeframe, 'COMPRAR' | 'VENDER' | 'MANTENER'>;
+    historicalWinRatePct: number;
+    historicalTrades: number;
+    profitFactor: number;
+    eligible: boolean;
+  };
+  sources?: GroundingSourceLink[];
+  generatedAt: number;
+}
+
+export interface CurrencyRoomMessage {
+  id: string;
+  role: 'assistant' | 'user' | 'signal';
+  symbol: string;
+  text: string;
+  action?: 'COMPRAR' | 'VENDER' | 'ESPERAR';
+  confidence?: number;
+  worldNewsSummary?: string;
+  sources?: GroundingSourceLink[];
+  timestamp: number;
 }
 
 export interface WorkspaceState {

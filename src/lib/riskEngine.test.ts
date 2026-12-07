@@ -138,3 +138,92 @@ test('evaluatePositionRiskGuard arms 2nd Stop-Loss at 50% of TP and closes on 10
   assert.equal(step3.shouldClose, true);
   assert.equal(step3.triggerType, 'SECOND_SL_TP');
 });
+
+test('evaluatePositionRiskGuard arms 50% Trailing Stop at +$0.50 AND cuts at +$1.00 when fixedDollarRuleEnabled is true', () => {
+  const rules = sanitizeTradingRules({
+    fixedDollarRuleEnabled: true,
+    fixedDollarTakeProfitUsd: 1,
+    fixedDollarStopLossUsd: 1,
+    secondStopLossEnabled: true,
+    tpActivationPct: 50,
+    tpTrailingDropPct: 10,
+  });
+
+  // Position has a distant chart TP (+$20), current UPL is +$0.52 (52% of $1 target) -> 50% Trailing Stop arms!
+  const step1 = evaluatePositionRiskGuard(
+    {
+      id: 'deal-1usd-trail',
+      symbol: 'BTC-USD',
+      side: 'BUY',
+      entryPrice: 90000,
+      currentPrice: 90052,
+      quantity: 0.01,
+      uplUsd: 0.52,
+      stopLoss: 88000,
+      takeProfit: 92000,
+      prevPeakUsd: 0,
+      prevPeakProgressPct: 0,
+    },
+    rules,
+  );
+  assert.equal(step1.shouldClose, false);
+  assert.equal(step1.secondSlArmed, true);
+  assert.equal(step1.secondSlFloorUsd, 0.47);
+
+  // Pulls back 10%+ to +$0.45 -> Trailing stop cuts immediately locking profit!
+  const stepPullback = evaluatePositionRiskGuard(
+    {
+      id: 'deal-1usd-trail',
+      symbol: 'BTC-USD',
+      side: 'BUY',
+      entryPrice: 90000,
+      currentPrice: 90045,
+      quantity: 0.01,
+      uplUsd: 0.45,
+      stopLoss: 88000,
+      takeProfit: 92000,
+      prevPeakUsd: step1.nextPeakUsd,
+      prevPeakProgressPct: step1.nextPeakProgressPct,
+    },
+    rules,
+  );
+  assert.equal(stepPullback.shouldClose, true);
+  assert.equal(stepPullback.triggerType, 'SECOND_SL_TP');
+
+  // Or keeps rising above $1.00 -> Fixed $1 TP cuts immediately!
+  const stepDollarCap = evaluatePositionRiskGuard(
+    {
+      id: 'deal-1usd-trail',
+      symbol: 'BTC-USD',
+      side: 'BUY',
+      entryPrice: 90000,
+      currentPrice: 90105,
+      quantity: 0.01,
+      uplUsd: 1.05,
+      stopLoss: 88000,
+      takeProfit: 92000,
+      prevPeakUsd: step1.nextPeakUsd,
+      prevPeakProgressPct: step1.nextPeakProgressPct,
+    },
+    rules,
+  );
+  assert.equal(stepDollarCap.shouldClose, true);
+  assert.equal(stepDollarCap.triggerType, 'FIXED_DOLLAR_TP');
+});
+
+test('sanitizeTradingRules clamps autoTrade parameters safely', () => {
+  const sanitized = sanitizeTradingRules({
+    autoTradeEnabled: true,
+    autoTradeMinConfidence: 85,
+    autoTradeAmountUsd: 150,
+    autoTradeMaxPositions: 4,
+    autoTradeSideMode: 'BUY_ONLY',
+    autoTradeScope: 'ALL',
+  });
+  assert.equal(sanitized.autoTradeEnabled, true);
+  assert.equal(sanitized.autoTradeMinConfidence, 85);
+  assert.equal(sanitized.autoTradeAmountUsd, 150);
+  assert.equal(sanitized.autoTradeMaxPositions, 4);
+  assert.equal(sanitized.autoTradeSideMode, 'BUY_ONLY');
+  assert.equal(sanitized.autoTradeScope, 'ALL');
+});

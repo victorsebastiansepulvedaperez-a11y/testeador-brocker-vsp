@@ -1,22 +1,15 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowDownLeft, ArrowUpRight, Plus, RefreshCw, ShieldCheck, Trash2, Wallet } from 'lucide-react';
+import { ArrowDownLeft, ArrowUpRight, RefreshCw, ShieldCheck, Trash2, Wallet } from 'lucide-react';
 import type {
-  Asset,
   CapitalAccountSummary,
   CapitalLiveSnapshot,
   CapitalPosition,
   CapitalWorkingOrder,
   ExchangeConnection,
-  OrderSide,
-  OrderType,
-  PortfolioPosition,
 } from '../lib/types';
-import { formatCurrency, formatPct, formatPrice, formatTimeOnly } from '../utils/format';
+import { formatTimeOnly } from '../utils/format';
 
 interface PortfolioViewProps {
-  assets: Asset[];
-  cashBalance: number;
-  positions: PortfolioPosition[];
   exchanges: ExchangeConnection[];
   capitalSnapshot: CapitalLiveSnapshot | null;
   capitalSyncError: string | null;
@@ -24,14 +17,6 @@ interface PortfolioViewProps {
   refreshIntervalSec?: 2 | 5;
   closeAllBusy?: boolean;
   onOpenAssetInTerminal: (symbol: string) => void;
-  onExecuteOrder: (payload: {
-    symbol: string;
-    side: OrderSide;
-    orderType: OrderType;
-    quantity: number;
-    exchange?: string;
-  }) => Promise<void>;
-  onFundsMove: (action: 'DEPOSIT' | 'WITHDRAW', amount: number, notes: string) => Promise<void>;
   onFetchCapitalAccount: (exchangeId?: string) => Promise<{
     exchange: {
       id: string;
@@ -49,10 +34,21 @@ interface PortfolioViewProps {
   onOpenSecurity: () => void;
 }
 
+function epicToAppSymbol(epic: string): string {
+  const upper = epic.toUpperCase();
+  if (upper === 'EURUSD') return 'EUR/USD';
+  if (upper === 'GBPUSD') return 'GBP/USD';
+  if (upper === 'USDJPY') return 'USD/JPY';
+  if (upper === 'GOLD' || upper === 'XAUUSD') return 'XAU/USD';
+  if (upper === 'BTCUSD') return 'BTC-USD';
+  if (upper === 'ETHUSD') return 'ETH-USD';
+  if (upper === 'SOLUSD') return 'SOL-USD';
+  if (upper === 'US100') return 'QQQ';
+  if (upper === 'US500') return 'SPY';
+  return epic;
+}
+
 export const PortfolioView: React.FC<PortfolioViewProps> = ({
-  assets,
-  cashBalance,
-  positions,
   exchanges,
   capitalSnapshot,
   capitalSyncError,
@@ -60,20 +56,12 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({
   refreshIntervalSec = 2,
   closeAllBusy = false,
   onOpenAssetInTerminal,
-  onExecuteOrder,
-  onFundsMove,
   onFetchCapitalAccount,
   onCloseCapitalPosition,
   onCloseAllPositions,
   onOpenSecurity,
 }) => {
-  const [fundsMode, setFundsMode] = useState<'DEPOSIT' | 'WITHDRAW' | null>(null);
-  const [amount, setAmount] = useState('2500');
-  const [notes, setNotes] = useState('');
-  const [fundsError, setFundsError] = useState<string | null>(null);
-  const [busySymbol, setBusySymbol] = useState<string | null>(null);
   const [closeAllFeedback, setCloseAllFeedback] = useState<string | null>(null);
-
   const capitalExchanges = useMemo(
     () => exchanges.filter((e) => e.provider === 'Capital.com'),
     [exchanges],
@@ -98,6 +86,18 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({
         : null;
   const effectiveCapitalError = capitalError || capitalSyncError;
   const effectiveCapitalBusy = capitalBusy || capitalSyncing;
+
+  const preferredAccount = useMemo(
+    () =>
+      capitalData?.accounts.find((a) => a.preferred) || capitalData?.accounts[0] || null,
+    [capitalData],
+  );
+
+  const capitalEquity = preferredAccount
+    ? preferredAccount.balance + preferredAccount.profitLoss
+    : 0;
+  const totalOpenCount =
+    (capitalData?.positions.length ?? 0) + (capitalData?.workingOrders.length ?? 0);
 
   const handleSyncCapital = async () => {
     if (!activeCapital) return;
@@ -128,34 +128,6 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({
     }
   };
 
-  const enriched = useMemo(() => {
-    return positions.map((pos) => {
-      const live = assets.find((a) => a.symbol === pos.symbol);
-      const currentPrice = live?.price ?? pos.avgEntryPrice;
-      const decimals = live?.decimals ?? 2;
-      const marketValue = pos.quantity * currentPrice;
-      const costBasis = pos.quantity * pos.avgEntryPrice;
-      const unrealizedPnl = marketValue - costBasis;
-      const unrealizedPct = costBasis > 0 ? (unrealizedPnl / costBasis) * 100 : 0;
-      return {
-        ...pos,
-        currentPrice,
-        decimals,
-        marketValue,
-        unrealizedPnl,
-        unrealizedPct,
-      };
-    });
-  }, [positions, assets]);
-
-  const totalMarketValue = enriched.reduce((acc, p) => acc + p.marketValue, 0);
-  const totalEquity = cashBalance + totalMarketValue;
-  const totalUnrealized = enriched.reduce((acc, p) => acc + p.unrealizedPnl, 0);
-  const totalOpenCount =
-    enriched.length +
-    (capitalData?.positions.length ?? 0) +
-    (capitalData?.workingOrders.length ?? 0);
-
   const handleCloseAllNow = async () => {
     setCloseAllFeedback(null);
     try {
@@ -172,284 +144,82 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({
     }
   };
 
-  const handleClosePosition = async (symbol: string, quantity: number, exchangeSource: string) => {
-    setBusySymbol(symbol);
-    try {
-      await onExecuteOrder({
-        symbol,
-        side: 'SELL',
-        orderType: 'MARKET',
-        quantity,
-        exchange: exchangeSource,
-      });
-    } finally {
-      setBusySymbol(null);
-    }
-  };
-
-  const handleSubmitFunds = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!fundsMode) return;
-    setFundsError(null);
-    const val = Number(amount);
-    if (!Number.isFinite(val) || val <= 0) {
-      setFundsError('Ingresa un monto válido.');
-      return;
-    }
-    try {
-      await onFundsMove(fundsMode, val, notes);
-      setFundsMode(null);
-      setNotes('');
-    } catch (err: unknown) {
-      setFundsError(err instanceof Error ? err.message : 'Error al mover fondos.');
-    }
-  };
-
-  const allocationColors = ['bg-emerald-500', 'bg-sky-500', 'bg-amber-500', 'bg-indigo-500', 'bg-rose-500'];
-
   return (
     <div className="space-y-6">
-      {/* Portfolio KPI Summary */}
+      {/* Capital.com Live Account KPIs ONLY (Zero fake simulator balances) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Patrimonio Total</div>
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Balance Total Capital.com
+          </div>
           <div
             data-testid="portfolio-total-equity"
             className="mt-1.5 text-2xl font-mono tabular-nums font-bold text-slate-900 dark:text-white"
           >
-            {formatCurrency(totalEquity)}
+            {preferredAccount
+              ? `${preferredAccount.currency} ${capitalEquity.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+              : 'Sin conectar'}
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Valor invertido + efectivo
+            {capitalData
+              ? `Cuenta ${capitalData.exchange.mode === 'Paper' ? 'Demo' : 'Live (Real)'} oficial`
+              : 'Conecta Capital.com para ver tu saldo'}
           </div>
         </div>
 
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Efectivo Disponible</div>
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Disponible para Operar
+          </div>
           <div
             data-testid="portfolio-cash-balance"
-            className="mt-1.5 text-2xl font-mono tabular-nums font-bold text-slate-900 dark:text-white"
+            className="mt-1.5 text-2xl font-mono tabular-nums font-bold text-emerald-600 dark:text-emerald-400"
           >
-            {formatCurrency(cashBalance)}
+            {preferredAccount
+              ? `${preferredAccount.currency} ${preferredAccount.available.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+              : '—'}
           </div>
-          <div className="mt-2 flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setFundsMode('DEPOSIT')}
-              className="inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1 text-xs font-medium text-white transition-colors"
-            >
-              <Plus className="w-3 h-3" aria-hidden="true" />
-              Depositar
-            </button>
-            <button
-              type="button"
-              onClick={() => setFundsMode('WITHDRAW')}
-              className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
-            >
-              Retirar
-            </button>
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            Margen libre real en Capital.com
           </div>
         </div>
 
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">P&amp;L No Realizado</div>
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            P&amp;L en Vivo Capital.com
+          </div>
           <div
             className={`mt-1.5 text-2xl font-mono tabular-nums font-bold flex items-center gap-1 ${
-              totalUnrealized >= 0
+              (preferredAccount?.profitLoss ?? 0) >= 0
                 ? 'text-emerald-600 dark:text-emerald-400'
                 : 'text-rose-600 dark:text-rose-400'
             }`}
           >
-            {totalUnrealized >= 0 ? <ArrowUpRight className="w-5 h-5" /> : <ArrowDownLeft className="w-5 h-5" />}
-            {formatCurrency(totalUnrealized)}
+            {(preferredAccount?.profitLoss ?? 0) >= 0 ? (
+              <ArrowUpRight className="w-5 h-5" />
+            ) : (
+              <ArrowDownLeft className="w-5 h-5" />
+            )}
+            {preferredAccount
+              ? `${preferredAccount.profitLoss >= 0 ? '+' : ''}${preferredAccount.profitLoss.toFixed(2)} ${preferredAccount.currency}`
+              : '—'}
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            En tiempo real vs precio promedio
+            Sincronización cada {refreshIntervalSec}s
           </div>
         </div>
 
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Posiciones Abiertas</div>
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Posiciones y Órdenes Abiertas
+          </div>
           <div className="mt-1.5 text-2xl font-mono tabular-nums font-bold text-slate-900 dark:text-white">
-            {enriched.length}
+            {totalOpenCount}
           </div>
           <div className="mt-1 text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-            Exposición: {totalEquity > 0 ? ((totalMarketValue / totalEquity) * 100).toFixed(1) : '0.0'}%
+            {capitalData?.positions.length ?? 0} posiciones · {capitalData?.workingOrders.length ?? 0} órdenes
           </div>
         </div>
-      </div>
-
-      {/* Allocation Breakdown Bar */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5">
-        <div className="flex items-center justify-between gap-4 mb-3">
-          <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-            Distribución del Capital
-          </h3>
-          <span className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            100% asignado
-          </span>
-        </div>
-        <div className="h-3 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800 flex">
-          {enriched.map((p, idx) => {
-            const pct = totalEquity > 0 ? (p.marketValue / totalEquity) * 100 : 0;
-            return (
-              <div
-                key={p.symbol}
-                style={{ width: `${pct}%` }}
-                className={allocationColors[idx % allocationColors.length]}
-                title={`${p.symbol}: ${pct.toFixed(1)}%`}
-              />
-            );
-          })}
-        </div>
-        <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-slate-600 dark:text-slate-300 font-mono tabular-nums">
-          {enriched.map((p, idx) => {
-            const pct = totalEquity > 0 ? (p.marketValue / totalEquity) * 100 : 0;
-            return (
-              <span key={p.symbol} className="inline-flex items-center gap-1.5">
-                <span className={`w-2.5 h-2.5 rounded-sm ${allocationColors[idx % allocationColors.length]}`} />
-                <span>
-                  {p.symbol} {pct.toFixed(1)}%
-                </span>
-              </span>
-            );
-          })}
-          <span className="inline-flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-sm bg-slate-400 dark:bg-slate-600" />
-            <span>
-              Efectivo USD {totalEquity > 0 ? ((cashBalance / totalEquity) * 100).toFixed(1) : '100.0'}%
-            </span>
-          </span>
-        </div>
-      </div>
-
-      {/* Open Positions Table */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-              Cartera en Tiempo Real
-            </h3>
-            <span className="text-xs text-slate-500 dark:text-slate-400">
-              Actualización automática cada {refreshIntervalSec}s
-            </span>
-          </div>
-          <button
-            type="button"
-            disabled={closeAllBusy || totalOpenCount === 0}
-            onClick={() => void handleCloseAllNow()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-50 px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors"
-          >
-            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-            {closeAllBusy
-              ? 'Cerrando todo...'
-              : `Cerrar / Cancelar Todas (${totalOpenCount})`}
-          </button>
-        </div>
-
-        {closeAllFeedback && (
-          <div className="px-5 py-2.5 text-xs font-medium text-emerald-600 dark:text-emerald-400 border-b border-slate-200 dark:border-slate-800 bg-emerald-50/50 dark:bg-emerald-950/20">
-            {closeAllFeedback}
-          </div>
-        )}
-
-        {enriched.length === 0 ? (
-          <div className="p-10 text-center space-y-3">
-            <Wallet className="w-8 h-8 mx-auto text-slate-400" aria-hidden="true" />
-            <p className="text-sm text-slate-600 dark:text-slate-400">
-              No tienes posiciones abiertas actualmente en el simulador local.
-            </p>
-            <button
-              type="button"
-              onClick={() => onOpenAssetInTerminal('EUR/USD')}
-              className="rounded-lg bg-emerald-600 hover:bg-emerald-700 px-4 py-2 text-xs font-semibold text-white transition-colors"
-            >
-              Explorar Terminal de Divisas
-            </button>
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
-                  <th className="py-3 px-4">Activo</th>
-                  <th className="py-3 px-4 text-right">Cantidad</th>
-                  <th className="py-3 px-4 text-right">Entrada Prom.</th>
-                  <th className="py-3 px-4 text-right">Precio Vivo</th>
-                  <th className="py-3 px-4 text-right">Valor Actual</th>
-                  <th className="py-3 px-4 text-right">P&amp;L Neto</th>
-                  <th className="py-3 px-4 text-right">Acciones</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
-                {enriched.map((pos) => (
-                  <tr
-                    key={pos.symbol}
-                    className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
-                  >
-                    <td className="py-3 px-4">
-                      <button
-                        type="button"
-                        onClick={() => onOpenAssetInTerminal(pos.symbol)}
-                        className="text-left group"
-                      >
-                        <div className="font-semibold text-slate-900 dark:text-white group-hover:text-emerald-500">
-                          {pos.symbol}
-                        </div>
-                        <div className="text-xs text-slate-500 dark:text-slate-400">
-                          {pos.exchangeSource} · {pos.category}
-                        </div>
-                      </button>
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
-                      {pos.quantity}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                      ${formatPrice(pos.avgEntryPrice, pos.decimals)}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums font-medium text-slate-900 dark:text-white">
-                      ${formatPrice(pos.currentPrice, pos.decimals)}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-900 dark:text-white">
-                      {formatCurrency(pos.marketValue)}
-                    </td>
-                    <td
-                      className={`py-3 px-4 text-right font-mono tabular-nums font-semibold ${
-                        pos.unrealizedPnl >= 0
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : 'text-rose-600 dark:text-rose-400'
-                      }`}
-                    >
-                      <div>{formatCurrency(pos.unrealizedPnl)}</div>
-                      <div className="text-xs font-normal">{formatPct(pos.unrealizedPct)}</div>
-                    </td>
-                    <td className="py-3 px-4 text-right">
-                      <div className="inline-flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => onOpenAssetInTerminal(pos.symbol)}
-                          className="rounded-md border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
-                        >
-                          Analizar
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busySymbol === pos.symbol}
-                          onClick={() =>
-                            void handleClosePosition(pos.symbol, pos.quantity, pos.exchangeSource)
-                          }
-                          className="rounded-md bg-rose-600 hover:bg-rose-700 disabled:opacity-50 px-2.5 py-1 text-xs font-medium text-white whitespace-nowrap"
-                        >
-                          {busySymbol === pos.symbol ? 'Cerrando...' : 'Cerrar'}
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
       </div>
 
       {/* Capital.com Connected Account (Demo / Real Live) */}
@@ -462,7 +232,7 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {activeCapital
                 ? `${activeCapital.label} · ${activeCapital.mode === 'Paper' ? 'Capital.com Demo' : 'Capital.com Live (Real)'} · ${activeCapital.maskedKey}`
-                : 'Vincula tu cuenta Demo de Capital.com para operar acciones, índices, divisas, oro y cripto con capital virtual y luego pasar a Real.'}
+                : 'Vincula tu cuenta Capital.com para ver aquí tu balance real, posiciones y ejecutar operaciones en vivo.'}
             </p>
           </div>
 
@@ -481,6 +251,17 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({
                 ))}
               </select>
             )}
+            <button
+              type="button"
+              disabled={closeAllBusy || totalOpenCount === 0}
+              onClick={() => void handleCloseAllNow()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-45 px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors"
+            >
+              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+              {closeAllBusy
+                ? 'Cerrando todo...'
+                : `Cerrar / Cancelar Todas (${totalOpenCount})`}
+            </button>
             {activeCapital ? (
               <button
                 type="button"
@@ -498,15 +279,37 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0"
               >
                 <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
-                Conectar Capital.com Demo
+                Conectar Capital.com
               </button>
             )}
           </div>
         </div>
 
+        {closeAllFeedback && (
+          <div className="px-5 py-2.5 text-xs font-medium text-emerald-600 dark:text-emerald-400 border-b border-slate-200 dark:border-slate-800 bg-emerald-50/50 dark:bg-emerald-950/20">
+            {closeAllFeedback}
+          </div>
+        )}
+
         {effectiveCapitalError && (
           <div className="px-5 py-3 text-xs text-rose-500 border-b border-slate-200 dark:border-slate-800">
             {effectiveCapitalError}
+          </div>
+        )}
+
+        {!activeCapital && (
+          <div className="p-10 text-center space-y-3">
+            <Wallet className="w-8 h-8 mx-auto text-slate-400" aria-hidden="true" />
+            <p className="text-sm text-slate-600 dark:text-slate-400">
+              No hay cuentas simuladas locales activas. Conecta tu cuenta Capital.com para operar y visualizar tu saldo real.
+            </p>
+            <button
+              type="button"
+              onClick={onOpenSecurity}
+              className="rounded-lg bg-emerald-600 hover:bg-emerald-700 px-4 py-2 text-xs font-semibold text-white transition-colors"
+            >
+              Ir a Seguridad y APIs
+            </button>
           </div>
         )}
 
@@ -521,7 +324,7 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({
           <div className="p-5 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-700 dark:text-emerald-300">
               <span className="font-semibold">
-                Sincronización automática activa (cada {refreshIntervalSec}s) — compara este balance directo con tu app oficial de Capital.com
+                Sincronización automática activa (cada {refreshIntervalSec}s) — valores 100% directos de tu cuenta Capital.com
               </span>
               {capitalSnapshot && (
                 <span className="font-mono text-slate-500 dark:text-slate-400">
@@ -529,6 +332,7 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({
                 </span>
               )}
             </div>
+
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               {capitalData.accounts.map((acc) => (
                 <div
@@ -567,7 +371,7 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({
                         <th className="py-2 px-3 text-right">Tamaño</th>
                         <th className="py-2 px-3 text-right">Entrada</th>
                         <th className="py-2 px-3 text-right">P&amp;L</th>
-                        <th className="py-2 pl-3 text-right">Acción</th>
+                        <th className="py-2 pl-3 text-right">Acciones</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200 dark:divide-slate-800 font-mono tabular-nums">
@@ -593,14 +397,23 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({
                             {pos.upl.toFixed(2)} {pos.currency}
                           </td>
                           <td className="py-2 pl-3 text-right">
-                            <button
-                              type="button"
-                              onClick={() => void handleCloseCapitalTrade(pos.dealId)}
-                              className="inline-flex items-center gap-1 rounded border border-rose-300 dark:border-rose-800 px-2 py-1 text-[11px] font-sans text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30"
-                            >
-                              <Trash2 className="w-3 h-3" aria-hidden="true" />
-                              Cerrar
-                            </button>
+                            <div className="inline-flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => onOpenAssetInTerminal(epicToAppSymbol(pos.epic))}
+                                className="rounded border border-slate-200 dark:border-slate-700 px-2 py-1 text-[11px] font-sans text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                              >
+                                Sala en Vivo
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleCloseCapitalTrade(pos.dealId)}
+                                className="inline-flex items-center gap-1 rounded border border-rose-300 dark:border-rose-800 px-2 py-1 text-[11px] font-sans text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                              >
+                                <Trash2 className="w-3 h-3" aria-hidden="true" />
+                                Cerrar
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       ))}
@@ -609,6 +422,7 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({
                 </div>
               )}
             </div>
+
             {capitalData.workingOrders.length > 0 && (
               <div>
                 <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mb-2">
@@ -643,74 +457,6 @@ export const PortfolioView: React.FC<PortfolioViewProps> = ({
           </div>
         )}
       </div>
-
-      {/* Deposit / Withdraw Modal */}
-      {fundsMode && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label={fundsMode === 'DEPOSIT' ? 'Depositar capital' : 'Retirar capital'}
-        >
-          <form
-            onSubmit={(e) => void handleSubmitFunds(e)}
-            className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-6 space-y-4 shadow-xl"
-          >
-            <h3 className="text-lg font-semibold text-slate-900 dark:text-white">
-              {fundsMode === 'DEPOSIT' ? 'Depositar fondos en bóveda' : 'Retirar fondos de bóveda'}
-            </h3>
-            <div>
-              <label
-                htmlFor="funds-amount"
-                className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-              >
-                Monto en USD
-              </label>
-              <input
-                id="funds-amount"
-                type="number"
-                step="any"
-                min="1"
-                value={amount}
-                onChange={(e) => setAmount(e.target.value)}
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm font-mono tabular-nums text-slate-900 dark:text-white"
-              />
-            </div>
-            <div>
-              <label
-                htmlFor="funds-notes"
-                className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-              >
-                Referencia / Nota (opcional)
-              </label>
-              <input
-                id="funds-notes"
-                type="text"
-                value={notes}
-                onChange={(e) => setNotes(e.target.value)}
-                placeholder="Transferencia SPEI / ACH"
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm text-slate-900 dark:text-white"
-              />
-            </div>
-            {fundsError && <p className="text-xs text-rose-500">{fundsError}</p>}
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setFundsMode(null)}
-                className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-300"
-              >
-                Cancelar
-              </button>
-              <button
-                type="submit"
-                className="rounded-lg bg-emerald-600 hover:bg-emerald-700 px-4 py-2 text-xs font-semibold text-white"
-              >
-                Confirmar
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
     </div>
   );
 };

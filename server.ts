@@ -59,6 +59,7 @@ async function startServer() {
     syncCapitalQuotesSafe,
     dispatchNativePushToUser,
     evaluateUserRiskGuards,
+    executeAutomatedTradeCycle,
   } = createApiApp({
     broadcastToUser,
     broadcastMarketTicks,
@@ -212,8 +213,12 @@ async function startServer() {
           storeDirty = true;
         }
       }
-      if (!user.vaultLocked && user.positions.length > 0) {
-        void evaluateUserRiskGuards(user);
+      if (!user.vaultLocked) {
+        if (user.tradingRules?.autoTradeEnabled) {
+          void executeAutomatedTradeCycle(user);
+        } else if (user.positions.length > 0) {
+          void evaluateUserRiskGuards(user);
+        }
       }
       if (userChanged) {
         broadcastToUser(user.userId, 'workspace:sync', store.toPublicWorkspace(user));

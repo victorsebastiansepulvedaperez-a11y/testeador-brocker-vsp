@@ -16,12 +16,12 @@ import {
   X,
 } from 'lucide-react';
 import type {
-  AIRecommendation,
   AlertIndicator,
   AlertOperator,
   AppNotification,
   Asset,
   AssetSignal,
+  AutoTradeSignal,
   BacktestConfig,
   BacktestResult,
   Candle,
@@ -30,6 +30,7 @@ import type {
   CapitalPosition,
   CapitalWorkingOrder,
   CardAIVerdict,
+  CurrencyRoomAnalysis,
   ExchangeConnection,
   NewsItem,
   OrderSide,
@@ -41,7 +42,7 @@ import type {
 } from './lib/types';
 import { DEFAULT_FAVORITE_SYMBOLS, DEFAULT_TRADING_RULES } from './lib/riskEngine';
 import { computeTechnicalSnapshot } from './lib/indicators';
-import { detectDeviceMeta, formatCurrency } from './utils/format';
+import { detectDeviceMeta } from './utils/format';
 import { TradingTerminalView } from './components/TradingTerminalView';
 import { PortfolioView } from './components/PortfolioView';
 import { AlertsView } from './components/AlertsView';
@@ -174,6 +175,8 @@ export default function App() {
   const [closeAllBusy, setCloseAllBusy] = useState(false);
   const [cardAiVerdicts, setCardAiVerdicts] = useState<Record<string, CardAIVerdict>>({});
   const [aiScanBusy, setAiScanBusy] = useState(false);
+  const [autoTradeCandidates, setAutoTradeCandidates] = useState<AutoTradeSignal[]>([]);
+  const [autoScanBusy, setAutoScanBusy] = useState(false);
 
   const latestPrefsRef = useRef<{ email: string; prefs: StoredUserPrefs } | null>(null);
   const preserveClientPrefs = useCallback((ws: WorkspaceState): WorkspaceState => {
@@ -525,38 +528,12 @@ export default function App() {
     [workspace?.notifications],
   );
 
-  const portfolioSummary = useMemo(() => {
-    const cashBalance = workspace?.cashBalance ?? 0;
-    let investedValue = 0;
-    let costBasis = 0;
-    for (const pos of workspace?.positions ?? []) {
-      const live = assets.find((a) => a.symbol === pos.symbol);
-      const marketPrice = live?.price ?? pos.avgEntryPrice;
-      investedValue += pos.quantity * marketPrice;
-      costBasis += pos.quantity * pos.avgEntryPrice;
-    }
-    return {
-      cashBalance,
-      investedValue,
-      totalEquity: cashBalance + investedValue,
-      unrealizedPnl: investedValue - costBasis,
-    };
-  }, [workspace?.cashBalance, workspace?.positions, assets]);
-
   // Action Handlers
   const handleToggleTheme = async () => {
     const nextTheme = theme === 'dark' ? 'light' : 'dark';
     const res = await apiFetch<{ workspace: WorkspaceState }>('/api/user/preferences', {
       method: 'POST',
       body: JSON.stringify({ theme: nextTheme }),
-    });
-    setWorkspace(res.workspace);
-  };
-
-  const handleChangeRiskProfile = async (riskProfile: 'Conservador' | 'Moderado' | 'Agresivo') => {
-    const res = await apiFetch<{ workspace: WorkspaceState }>('/api/user/preferences', {
-      method: 'POST',
-      body: JSON.stringify({ riskProfile }),
     });
     setWorkspace(res.workspace);
   };
@@ -664,6 +641,16 @@ export default function App() {
                 reason: string;
                 pnl: number;
               }>;
+              autoOpenedEvents?: Array<{
+                source: string;
+                symbol: string;
+                side: OrderSide;
+                confidence: number;
+                quantity: number;
+                price: number;
+                reason: string;
+              }>;
+              autoTradeCandidates?: AutoTradeSignal[];
             })
           | { needsReconnect: true; error: string }
         >(`/api/capital/account${query}`, {
@@ -695,6 +682,16 @@ export default function App() {
             reason: string;
             pnl: number;
           }>;
+          autoOpenedEvents?: Array<{
+            source: string;
+            symbol: string;
+            side: OrderSide;
+            confidence: number;
+            quantity: number;
+            price: number;
+            reason: string;
+          }>;
+          autoTradeCandidates?: AutoTradeSignal[];
         };
 
         if (typedRes.workspace) {
@@ -702,6 +699,9 @@ export default function App() {
         }
         if (typedRes.guardStatuses) {
           setGuardStatuses(typedRes.guardStatuses);
+        }
+        if (typedRes.autoTradeCandidates && typedRes.autoTradeCandidates.length > 0) {
+          setAutoTradeCandidates(typedRes.autoTradeCandidates);
         }
         if (typedRes.autoClosedEvents && typedRes.autoClosedEvents.length > 0) {
           const ev = typedRes.autoClosedEvents[0];
@@ -711,6 +711,19 @@ export default function App() {
             message: ev.reason,
             symbol: ev.symbol,
             severity: ev.pnl >= 0 ? 'success' : 'warning',
+            createdAt: Date.now(),
+            read: false,
+          };
+          setLiveToast(notif);
+          playSignalChime();
+        } else if (typedRes.autoOpenedEvents && typedRes.autoOpenedEvents.length > 0) {
+          const ev = typedRes.autoOpenedEvents[0];
+          const notif: AppNotification = {
+            id: `AUTO-OPEN-${Date.now()}`,
+            title: `Auto-Trade ${ev.side === 'BUY' ? 'Compra' : 'Venta'}: ${ev.symbol} (${ev.confidence}%)`,
+            message: ev.reason,
+            symbol: ev.symbol,
+            severity: 'success',
             createdAt: Date.now(),
             read: false,
           };
@@ -766,10 +779,19 @@ export default function App() {
     refreshCapitalSnapshot,
   ]);
 
-  // Automatic 2s / 5s risk guard polling for local simulator positions (when Capital is not connected or has local positions)
+  // Automatic 2s / 5s risk guard & Auto-Trade fallback polling if Capital.com isn't polling actively
   const localPositionsCount = workspace?.positions.length ?? 0;
+  const autoTradeEnabled = Boolean(workspace?.user.tradingRules?.autoTradeEnabled);
+  const capitalHandlesAutoLoop = Boolean(
+    capitalConnector && capitalConnector.status !== 'Error',
+  );
+  const shouldPollRiskOrAuto =
+    Boolean(token) &&
+    !workspace?.user.vaultLocked &&
+    (localPositionsCount > 0 || (autoTradeEnabled && !capitalHandlesAutoLoop));
+
   useEffect(() => {
-    if (!token || workspace?.user.vaultLocked || localPositionsCount === 0) {
+    if (!shouldPollRiskOrAuto) {
       return;
     }
     const runEval = () => {
@@ -782,6 +804,15 @@ export default function App() {
           reason: string;
           pnl: number;
         }>;
+        openedEvents?: Array<{
+          source: string;
+          symbol: string;
+          side: OrderSide;
+          confidence: number;
+          quantity: number;
+          price: number;
+          reason: string;
+        }>;
         guardStatuses: Record<
           string,
           {
@@ -792,6 +823,7 @@ export default function App() {
             peakUsd: number;
           }
         >;
+        autoTradeCandidates?: AutoTradeSignal[];
       }>('/api/risk/evaluate', {
         method: 'POST',
         body: JSON.stringify({
@@ -801,6 +833,9 @@ export default function App() {
         .then((res) => {
           setWorkspace(preserveClientPrefs(res.workspace));
           setGuardStatuses((prev) => ({ ...prev, ...res.guardStatuses }));
+          if (res.autoTradeCandidates && res.autoTradeCandidates.length > 0) {
+            setAutoTradeCandidates(res.autoTradeCandidates);
+          }
           if (res.closedEvents.length > 0) {
             const ev = res.closedEvents[0];
             setLiveToast({
@@ -813,17 +848,31 @@ export default function App() {
               read: false,
             });
             playSignalChime();
+          } else if (res.openedEvents && res.openedEvents.length > 0) {
+            const ev = res.openedEvents[0];
+            setLiveToast({
+              id: `AUTO-OPEN-${Date.now()}`,
+              title: `Auto-Trade ${ev.side === 'BUY' ? 'Compra' : 'Venta'}: ${ev.symbol} (${ev.confidence}%)`,
+              message: ev.reason,
+              symbol: ev.symbol,
+              severity: 'success',
+              createdAt: Date.now(),
+              read: false,
+            });
+            playSignalChime();
           }
         })
         .catch(() => {});
     };
 
+    if (autoTradeEnabled) {
+      runEval();
+    }
     const timer = setInterval(runEval, refreshIntervalSec * 1000);
     return () => clearInterval(timer);
   }, [
-    token,
-    workspace?.user.vaultLocked,
-    localPositionsCount,
+    shouldPollRiskOrAuto,
+    autoTradeEnabled,
     refreshIntervalSec,
     apiFetch,
     playSignalChime,
@@ -856,14 +905,6 @@ export default function App() {
     if (capitalConnectorId) {
       void refreshCapitalSnapshot(capitalConnectorId);
     }
-  };
-
-  const handleFundsMove = async (action: 'DEPOSIT' | 'WITHDRAW', amount: number, notes: string) => {
-    const res = await apiFetch<{ workspace: WorkspaceState }>('/api/portfolio/funds', {
-      method: 'POST',
-      body: JSON.stringify({ action, amount, notes }),
-    });
-    setWorkspace(res.workspace);
   };
 
   const handleCreateAlert = async (payload: {
@@ -909,12 +950,17 @@ export default function App() {
     return res.result;
   };
 
-  const handleRequestAI = async (symbol: string, tf: Timeframe, marketScope?: string) => {
-    const res = await apiFetch<{ recommendation: AIRecommendation }>('/api/ai/recommend', {
+  const handleAnalyzeCurrencyRoom = async (payload: {
+    symbol: string;
+    timeframe: Timeframe;
+    question?: string;
+    history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+  }) => {
+    const res = await apiFetch<{ analysis: CurrencyRoomAnalysis }>('/api/ai/currency-room', {
       method: 'POST',
-      body: JSON.stringify({ symbol, timeframe: tf, marketScope }),
+      body: JSON.stringify(payload),
     });
-    return res.recommendation;
+    return res.analysis;
   };
 
   const handleScanFavoritesWithAI = async (symbols: string[], tf: Timeframe) => {
@@ -932,6 +978,53 @@ export default function App() {
       setAiScanBusy(false);
     }
   };
+
+  const handleScanAutoTrade = useCallback(async () => {
+    if (!tokenRef.current) return;
+    setAutoScanBusy(true);
+    try {
+      const res = await apiFetch<{
+        workspace: WorkspaceState;
+        candidates: AutoTradeSignal[];
+        openedEvents?: Array<{
+          source: string;
+          symbol: string;
+          side: OrderSide;
+          confidence: number;
+          quantity: number;
+          price: number;
+          reason: string;
+        }>;
+      }>('/api/autotrade/scan', {
+        method: 'POST',
+        body: JSON.stringify({
+          tradingRules: latestPrefsRef.current?.prefs.tradingRules,
+        }),
+      });
+      setWorkspace(preserveClientPrefs(res.workspace));
+      setAutoTradeCandidates(res.candidates);
+      if (res.openedEvents && res.openedEvents.length > 0) {
+        const ev = res.openedEvents[0];
+        setLiveToast({
+          id: `AUTO-SCAN-OPEN-${Date.now()}`,
+          title: `Auto-Trade ${ev.side === 'BUY' ? 'Compra' : 'Venta'}: ${ev.symbol} (${ev.confidence}%)`,
+          message: ev.reason,
+          symbol: ev.symbol,
+          severity: 'success',
+          createdAt: Date.now(),
+          read: false,
+        });
+        playSignalChime();
+      }
+    } finally {
+      setAutoScanBusy(false);
+    }
+  }, [apiFetch, playSignalChime, preserveClientPrefs]);
+
+  useEffect(() => {
+    if (!token || !workspace || workspace.user.vaultLocked) return;
+    void handleScanAutoTrade().catch(() => {});
+  }, [token, Boolean(workspace), workspace?.user.vaultLocked, handleScanAutoTrade]);
 
   const handleSetup2FA = async () => {
     return apiFetch<{ secret: string; otpauthUri: string; qrDataUrl: string }>(
@@ -1517,31 +1610,27 @@ export default function App() {
               return (
                 <button
                   type="button"
-                  onClick={() => setActiveTab('portfolio')}
-                  title="Ver detalle de tu cartera y fondos"
-                  className="hidden md:flex items-center gap-4 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3 py-1.5 text-left hover:border-emerald-500/60 transition-colors"
+                  onClick={() => setActiveTab(capitalConnector ? 'portfolio' : 'security')}
+                  title={
+                    capitalConnector
+                      ? 'Sincronizando cuenta Capital.com'
+                      : 'Conecta tu cuenta Capital.com en Seguridad y APIs'
+                  }
+                  className="hidden md:flex items-center gap-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3 py-1.5 text-left hover:border-emerald-500/60 transition-colors"
                 >
                   <div>
                     <span className="block text-[10px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                      Patrimonio
+                      Capital.com
                     </span>
                     <span
                       data-testid="header-total-equity"
-                      className="text-xs font-mono tabular-nums font-bold text-slate-900 dark:text-white whitespace-nowrap"
+                      className="text-xs font-semibold text-slate-900 dark:text-white whitespace-nowrap"
                     >
-                      {formatCurrency(portfolioSummary.totalEquity)}
-                    </span>
-                  </div>
-                  <div className="h-6 w-px bg-slate-200 dark:bg-slate-700" />
-                  <div>
-                    <span className="block text-[10px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                      Disponible
-                    </span>
-                    <span
-                      data-testid="header-cash-balance"
-                      className="text-xs font-mono tabular-nums font-bold text-emerald-600 dark:text-emerald-400 whitespace-nowrap"
-                    >
-                      {formatCurrency(portfolioSummary.cashBalance)}
+                      {capitalConnector
+                        ? capitalSyncing
+                          ? 'Sincronizando...'
+                          : 'Cuenta conectada'
+                        : 'Sin conectar'}
                     </span>
                   </div>
                 </button>
@@ -1610,15 +1699,11 @@ export default function App() {
                   candles={candles}
                   chartsBySymbol={chartsBySymbol}
                   snapshot={snapshot}
-                  cashBalance={workspace.cashBalance}
-                  portfolioSummary={portfolioSummary}
                   capitalSnapshot={capitalSnapshot}
                   capitalSyncError={capitalSyncError}
                   capitalSyncing={capitalSyncing}
                   onRefreshCapital={() => void refreshCapitalSnapshot()}
-                  positions={workspace.positions}
                   exchanges={workspace.exchanges}
-                  riskProfile={workspace.user.riskProfile}
                   autoSignalsEnabled={workspace.user.autoSignalsEnabled ?? true}
                   aiAnalysisEnabled={workspace.user.aiAnalysisEnabled ?? true}
                   favoriteSymbols={workspace.user.favoriteSymbols ?? DEFAULT_FAVORITE_SYMBOLS}
@@ -1629,6 +1714,8 @@ export default function App() {
                   soundAlerts={soundAlerts}
                   cardAiVerdicts={cardAiVerdicts}
                   aiScanBusy={aiScanBusy}
+                  autoTradeCandidates={autoTradeCandidates}
+                  autoScanBusy={autoScanBusy}
                   onToggleAutoSignals={handleToggleAutoSignals}
                   onToggleAiAnalysis={handleToggleAiAnalysis}
                   onToggleSoundAlerts={() => setSoundAlerts((v) => !v)}
@@ -1637,13 +1724,13 @@ export default function App() {
                   onUpdateTradingRules={handleUpdateTradingRules}
                   onCloseAllPositions={handleCloseAllPositions}
                   onScanFavoritesWithAI={handleScanFavoritesWithAI}
+                  onScanAutoTrade={handleScanAutoTrade}
                   pushPermission={pushNotifications.permission}
                   swState={pushNotifications.swState}
                   pushBusy={pushNotifications.busy}
                   onEnablePush={() => pushNotifications.enablePush()}
-                  onChangeRiskProfile={handleChangeRiskProfile}
                   onExecuteOrder={handleExecuteOrder}
-                  onRequestAIRecommendation={handleRequestAI}
+                  onAnalyzeCurrencyRoom={handleAnalyzeCurrencyRoom}
                   onOpenPortfolio={() => setActiveTab('portfolio')}
                   onOpenSecurity={() => setActiveTab('security')}
                   onOpenManual={() => setManualOpen(true)}
@@ -1652,9 +1739,6 @@ export default function App() {
 
               {activeTab === 'portfolio' && (
                 <PortfolioView
-                  assets={assets}
-                  cashBalance={workspace.cashBalance}
-                  positions={workspace.positions}
                   exchanges={workspace.exchanges}
                   capitalSnapshot={capitalSnapshot}
                   capitalSyncError={capitalSyncError}
@@ -1662,8 +1746,6 @@ export default function App() {
                   refreshIntervalSec={refreshIntervalSec}
                   closeAllBusy={closeAllBusy}
                   onOpenAssetInTerminal={openAssetInTerminal}
-                  onExecuteOrder={handleExecuteOrder}
-                  onFundsMove={handleFundsMove}
                   onFetchCapitalAccount={handleFetchCapitalAccount}
                   onCloseCapitalPosition={handleCloseCapitalPosition}
                   onCloseAllPositions={handleCloseAllPositions}

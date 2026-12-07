@@ -11,6 +11,13 @@ export const DEFAULT_TRADING_RULES: TradingRulesConfig = {
   secondStopLossEnabled: true,
   tpActivationPct: 50,
   tpTrailingDropPct: 10,
+  autoTradeEnabled: false,
+  autoTradeMinConfidence: 80,
+  autoTradeAmountUsd: 100,
+  autoTradeMaxPositions: 3,
+  autoTradeSideMode: 'BOTH',
+  autoTradeScope: 'FAVORITES',
+  autoTradeTargetExchangeId: 'AUTO',
 };
 
 export const DEFAULT_FAVORITE_SYMBOLS = ['EUR/USD', 'GBP/USD', 'USD/JPY', 'XAU/USD'];
@@ -45,6 +52,27 @@ export function sanitizeTradingRules(
   const fixedSl = Number(partial.fixedDollarStopLossUsd);
   const tpAct = Number(partial.tpActivationPct);
   const tpDrop = Number(partial.tpTrailingDropPct);
+  const autoMinConf = Number(partial.autoTradeMinConfidence);
+  const autoAmt = Number(partial.autoTradeAmountUsd);
+  const autoMaxPos = Number(partial.autoTradeMaxPositions);
+
+  const sideMode =
+    partial.autoTradeSideMode === 'BUY_ONLY' ||
+    partial.autoTradeSideMode === 'SELL_ONLY' ||
+    partial.autoTradeSideMode === 'BOTH'
+      ? partial.autoTradeSideMode
+      : base.autoTradeSideMode;
+
+  const scope =
+    partial.autoTradeScope === 'ALL' || partial.autoTradeScope === 'FAVORITES'
+      ? partial.autoTradeScope
+      : base.autoTradeScope;
+
+  const rawTarget =
+    typeof partial.autoTradeTargetExchangeId === 'string' && partial.autoTradeTargetExchangeId.trim()
+      ? partial.autoTradeTargetExchangeId.trim().slice(0, 64)
+      : base.autoTradeTargetExchangeId;
+  const targetExchangeId = rawTarget === 'SIMULATOR' ? 'AUTO' : rawTarget;
 
   return {
     scheduleEnabled:
@@ -76,6 +104,25 @@ export function sanitizeTradingRules(
       Number.isFinite(tpDrop) && tpDrop >= 1 && tpDrop <= 80
         ? Number(tpDrop.toFixed(1))
         : base.tpTrailingDropPct,
+    autoTradeEnabled:
+      typeof partial.autoTradeEnabled === 'boolean'
+        ? partial.autoTradeEnabled
+        : base.autoTradeEnabled,
+    autoTradeMinConfidence:
+      Number.isFinite(autoMinConf) && autoMinConf >= 60 && autoMinConf <= 99
+        ? Math.round(autoMinConf)
+        : base.autoTradeMinConfidence,
+    autoTradeAmountUsd:
+      Number.isFinite(autoAmt) && autoAmt >= 1 && autoAmt <= 100_000
+        ? Number(autoAmt.toFixed(2))
+        : base.autoTradeAmountUsd,
+    autoTradeMaxPositions:
+      Number.isFinite(autoMaxPos) && autoMaxPos >= 1 && autoMaxPos <= 10
+        ? Math.round(autoMaxPos)
+        : base.autoTradeMaxPositions,
+    autoTradeSideMode: sideMode,
+    autoTradeScope: scope,
+    autoTradeTargetExchangeId: targetExchangeId,
   };
 }
 
@@ -187,7 +234,7 @@ export function evaluatePositionRiskGuard(
   let hasPriceTp = false;
   let tpDistance = 0;
   let currentMove = 0;
-  let progressPct = 0;
+  let priceProgressPct = 0;
 
   if (pos.takeProfit && pos.takeProfit > 0 && pos.entryPrice > 0) {
     if (pos.side === 'BUY' && pos.takeProfit > pos.entryPrice) {
@@ -202,10 +249,22 @@ export function evaluatePositionRiskGuard(
   }
 
   if (hasPriceTp && tpDistance > 0) {
-    progressPct = (currentMove / tpDistance) * 100;
-  } else if (tpTargetUsdFallback > 0) {
-    progressPct = (pos.uplUsd / tpTargetUsdFallback) * 100;
+    priceProgressPct = (currentMove / tpDistance) * 100;
   }
+
+  const dollarProgressPct =
+    rules.fixedDollarRuleEnabled && rules.fixedDollarTakeProfitUsd > 0
+      ? (pos.uplUsd / rules.fixedDollarTakeProfitUsd) * 100
+      : 0;
+
+  // When $1 TP rule is active, reaching 50% of the $1 target (+$0.50) also arms the 50% Trailing Stop!
+  const progressPct = rules.fixedDollarRuleEnabled
+    ? Math.max(priceProgressPct, dollarProgressPct)
+    : hasPriceTp && tpDistance > 0
+      ? priceProgressPct
+      : tpTargetUsdFallback > 0
+        ? (pos.uplUsd / tpTargetUsdFallback) * 100
+        : 0;
 
   const nextPeakUsd = Math.max(pos.prevPeakUsd ?? 0, pos.uplUsd, 0);
   const nextPeakProgressPct = Math.max(pos.prevPeakProgressPct ?? 0, progressPct, 0);
@@ -274,8 +333,8 @@ export function evaluatePositionRiskGuard(
     }
   }
 
-  // 3. Full Take-Profit reached (100%)
-  if (hasPriceTp && progressPct >= 100) {
+  // 3. Full Take-Profit reached (100% of chart TP)
+  if (hasPriceTp && priceProgressPct >= 100) {
     return {
       shouldClose: true,
       triggerType: 'PRIMARY_TP',
@@ -289,17 +348,18 @@ export function evaluatePositionRiskGuard(
     };
   }
 
-  // 4. Second Stop-Loss inside Take-Profit (armed at >= 50% TP, closes if profit drops >= 10% from peak)
+  // 4. Trailing Stop at 50% of position/TP (armed at >= 50%, closes if profit drops >= tpTrailingDropPct from peak)
   if (secondSlArmed) {
     const lockedProgressPct = nextPeakProgressPct * dropFactor;
     const hitByUsd = secondSlFloorUsd !== null && nextPeakUsd > 0 && pos.uplUsd <= secondSlFloorUsd;
-    const hitByPrice = hasPriceTp && progressPct <= lockedProgressPct;
+    const hitByPrice =
+      hasPriceTp && !rules.fixedDollarRuleEnabled && priceProgressPct <= lockedProgressPct;
 
     if (hitByUsd || hitByPrice) {
       return {
         shouldClose: true,
         triggerType: 'SECOND_SL_TP',
-        reason: `2º Stop-Loss en Take-Profit ejecutado en ${pos.symbol}: aseguró +$${pos.uplUsd.toFixed(2)} USD tras llegar a ${nextPeakProgressPct.toFixed(0)}% del TP y retroceder ${rules.tpTrailingDropPct}%.`,
+        reason: `Trailing Stop 50% ejecutado en ${pos.symbol}: aseguró +$${pos.uplUsd.toFixed(2)} USD tras alcanzar ${nextPeakProgressPct.toFixed(0)}% y retroceder ${rules.tpTrailingDropPct}%.`,
         nextPeakUsd,
         nextPeakProgressPct,
         progressPct,

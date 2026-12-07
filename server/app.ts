@@ -23,6 +23,7 @@ import {
   fetchCapitalAccountSnapshot,
   fetchCapitalMarketsQuotes,
   fetchCapitalPrices,
+  mapSymbolToCapitalEpic,
   placeCapitalOrder,
   type CapitalCredentials,
 } from './capital';
@@ -35,6 +36,10 @@ import {
 import { computeTechnicalSnapshot } from '../src/lib/indicators';
 import { runBacktest } from '../src/lib/backtest';
 import {
+  ALL_AUTO_TRADE_TIMEFRAMES,
+  analyzeAssetAllChartsForAutoTrade,
+} from '../src/lib/autoTrader';
+import {
   evaluatePositionRiskGuard,
   evaluateTradingSchedule,
   sanitizeTradingRules,
@@ -44,10 +49,12 @@ import type {
   AlertIndicator,
   AlertOperator,
   AssetSignal,
+  AutoTradeSignal,
   BacktestConfig,
   Candle,
   CapitalPosition,
   CardAIVerdict,
+  CurrencyRoomAnalysis,
   ExchangeConnection,
   GroundingSourceLink,
   MarketAlert,
@@ -85,6 +92,16 @@ export interface AutoClosedEvent {
   pnl: number;
 }
 
+export interface AutoOpenedEvent {
+  source: 'LOCAL' | 'CAPITAL';
+  symbol: string;
+  side: OrderSide;
+  confidence: number;
+  quantity: number;
+  price: number;
+  reason: string;
+}
+
 export interface ApiAppContext {
   app: express.Express;
   market: MarketEngine;
@@ -100,6 +117,19 @@ export interface ApiAppContext {
   ) => Promise<{
     closedEvents: AutoClosedEvent[];
     guardStatuses: Record<string, GuardStatusEntry>;
+  }>;
+  executeAutomatedTradeCycle: (
+    user: StoredUser,
+    capitalSnap?: {
+      creds: CapitalCredentials;
+      positions: CapitalPosition[];
+      exchangeLabel?: string;
+    },
+  ) => Promise<{
+    closedEvents: AutoClosedEvent[];
+    openedEvents: AutoOpenedEvent[];
+    guardStatuses: Record<string, GuardStatusEntry>;
+    candidates: AutoTradeSignal[];
   }>;
 }
 
@@ -269,7 +299,14 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       const asset = market.getAsset(pos.symbol);
       const currentPrice = asset?.price ?? pos.avgEntryPrice;
       const decimals = asset?.decimals ?? 2;
-      const uplUsd = Number(((currentPrice - pos.avgEntryPrice) * pos.quantity).toFixed(2));
+      const posSide: OrderSide = pos.side === 'SELL' ? 'SELL' : 'BUY';
+      const uplUsd = Number(
+        (
+          (posSide === 'SELL'
+            ? pos.avgEntryPrice - currentPrice
+            : currentPrice - pos.avgEntryPrice) * pos.quantity
+        ).toFixed(2),
+      );
       const peakKey = `LOCAL:${pos.symbol}`;
       activeLocalKeys.add(peakKey);
 
@@ -278,7 +315,7 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
         {
           id: peakKey,
           symbol: pos.symbol,
-          side: 'BUY',
+          side: posSide,
           entryPrice: pos.avgEntryPrice,
           currentPrice,
           quantity: pos.quantity,
@@ -295,18 +332,22 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       if (decision.shouldClose && decision.reason) {
         const gross = pos.quantity * currentPrice;
         const fee = Number((gross * 0.0008).toFixed(2));
-        const netProceeds = gross - fee;
+        const returnedCash =
+          posSide === 'SELL'
+            ? Math.max(0, pos.quantity * pos.avgEntryPrice + uplUsd - fee)
+            : Math.max(0, gross - fee);
         const realizedPnl = Number((uplUsd - fee).toFixed(2));
 
-        user.cashBalance += netProceeds;
+        user.cashBalance += returnedCash;
         user.positions = user.positions.filter((p) => p.symbol !== pos.symbol);
         delete user.positionPeaks[peakKey];
+        lastAutoTradeAtByUserSymbol.set(`${user.userId}:${pos.symbol}`, now);
 
         user.transactions.unshift({
           id: `TX-${Math.floor(1000 + Math.random() * 9000)}`,
           timestamp: now,
           symbol: pos.symbol,
-          type: 'VENTA',
+          type: posSide === 'SELL' ? 'COMPRA' : 'VENTA',
           orderType: 'MARKET',
           quantity: pos.quantity,
           price: Number(currentPrice.toFixed(decimals)),
@@ -488,6 +529,236 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     }
 
     return { closedEvents, guardStatuses };
+  }
+
+  const lastAutoTradeAtByUserSymbol = new Map<string, number>();
+
+  function scanUserAutoTradeSignals(user: StoredUser): AutoTradeSignal[] {
+    const rules = sanitizeTradingRules(user.tradingRules);
+    const favSet = new Set(user.favoriteSymbols ?? []);
+    const allAssets = market.getAssets();
+    const scopedAssets =
+      rules.autoTradeScope === 'FAVORITES' && favSet.size > 0
+        ? allAssets.filter((a) => favSet.has(a.symbol))
+        : allAssets;
+    const pool = scopedAssets.length > 0 ? scopedAssets : allAssets;
+    const now = Date.now();
+
+    const evaluated = pool.map((asset) => {
+      const byTf: Partial<Record<Timeframe, Candle[]>> = {};
+      for (const tf of ALL_AUTO_TRADE_TIMEFRAMES) {
+        byTf[tf] = market.getCandles(asset.symbol, tf, 90);
+      }
+      return analyzeAssetAllChartsForAutoTrade({
+        asset,
+        candlesByTimeframe: byTf,
+        minConfidence: rules.autoTradeMinConfidence,
+        evaluatedAt: now,
+      });
+    });
+
+    evaluated.sort((a, b) => {
+      if (a.eligible !== b.eligible) return a.eligible ? -1 : 1;
+      return b.confidence - a.confidence;
+    });
+    return evaluated;
+  }
+
+  function computeQuantityForAutoAmount(price: number, amountUsd: number): number {
+    if (!Number.isFinite(price) || price <= 0) return 0;
+    const raw = amountUsd / price;
+    if (price >= 2000) return Math.max(0.0005, Number(raw.toFixed(4)));
+    if (price >= 20) return Math.max(0.005, Number(raw.toFixed(3)));
+    return Math.max(0.5, Number(raw.toFixed(2)));
+  }
+
+  async function executeAutomatedTradeCycle(
+    user: StoredUser,
+    capitalSnap?: {
+      creds: CapitalCredentials;
+      positions: CapitalPosition[];
+      exchangeLabel?: string;
+    },
+  ): Promise<{
+    closedEvents: AutoClosedEvent[];
+    openedEvents: AutoOpenedEvent[];
+    guardStatuses: Record<string, GuardStatusEntry>;
+    candidates: AutoTradeSignal[];
+  }> {
+    const rules = sanitizeTradingRules(user.tradingRules);
+
+    // Resolve target Capital.com execution venue strictly (no fake local simulator fallback)
+    let targetCapitalCreds: CapitalCredentials | null = null;
+    let targetCapitalLabel = 'Capital.com';
+    let resolvedCapitalSnap = capitalSnap;
+
+    if (resolvedCapitalSnap) {
+      targetCapitalCreds = resolvedCapitalSnap.creds;
+      targetCapitalLabel =
+        resolvedCapitalSnap.exchangeLabel ||
+        (resolvedCapitalSnap.creds.mode === 'Live' ? 'Capital.com Live' : 'Capital.com Demo');
+    } else if (rules.autoTradeTargetExchangeId && rules.autoTradeTargetExchangeId !== 'AUTO' && rules.autoTradeTargetExchangeId !== 'SIMULATOR') {
+      const cap = user.exchanges.find(
+        (e) => e.id === rules.autoTradeTargetExchangeId && e.provider === 'Capital.com',
+      );
+      if (cap) {
+        const creds = store.getDecryptedExchangeCredentials(user.userId, cap.id);
+        if (creds?.identifier) {
+          targetCapitalCreds = {
+            apiKey: creds.apiKey,
+            identifier: creds.identifier,
+            apiPassword: creds.apiSecret,
+            mode: cap.mode,
+          };
+          targetCapitalLabel = `${cap.label} (${cap.mode === 'Paper' ? 'Demo' : 'Live'})`;
+        }
+      }
+    } else {
+      const cap =
+        user.exchanges.find((e) => e.provider === 'Capital.com' && e.status === 'Verificado') ||
+        user.exchanges.find((e) => e.provider === 'Capital.com');
+      if (cap) {
+        const creds = store.getDecryptedExchangeCredentials(user.userId, cap.id);
+        if (creds?.identifier) {
+          targetCapitalCreds = {
+            apiKey: creds.apiKey,
+            identifier: creds.identifier,
+            apiPassword: creds.apiSecret,
+            mode: cap.mode,
+          };
+          targetCapitalLabel = `${cap.label} (${cap.mode === 'Paper' ? 'Demo' : 'Live'})`;
+        }
+      }
+    }
+
+    if (targetCapitalCreds && !resolvedCapitalSnap && rules.autoTradeEnabled && !user.vaultLocked) {
+      try {
+        const liveSnap = await fetchCapitalAccountSnapshot(targetCapitalCreds);
+        resolvedCapitalSnap = {
+          creds: targetCapitalCreds,
+          positions: liveSnap.positions,
+          exchangeLabel: targetCapitalLabel,
+        };
+      } catch {
+        targetCapitalCreds = null;
+      }
+    }
+
+    const { closedEvents, guardStatuses } = await evaluateUserRiskGuards(
+      user,
+      resolvedCapitalSnap
+        ? { creds: resolvedCapitalSnap.creds, positions: resolvedCapitalSnap.positions }
+        : undefined,
+    );
+
+    const candidates = scanUserAutoTradeSignals(user);
+    const openedEvents: AutoOpenedEvent[] = [];
+
+    if (!rules.autoTradeEnabled || user.vaultLocked || !targetCapitalCreds) {
+      return { closedEvents, openedEvents, guardStatuses, candidates };
+    }
+
+    const schedule = evaluateTradingSchedule(rules);
+    if (!schedule.canOpenNewTrades) {
+      return { closedEvents, openedEvents, guardStatuses, candidates };
+    }
+
+    const now = Date.now();
+    for (const closed of closedEvents) {
+      lastAutoTradeAtByUserSymbol.set(`${user.userId}:${closed.symbol}`, now);
+    }
+
+    const openCapitalEpics = new Set((resolvedCapitalSnap?.positions ?? []).map((p) => p.epic));
+    const currentOpenCount = resolvedCapitalSnap?.positions.length ?? 0;
+
+    if (currentOpenCount >= rules.autoTradeMaxPositions) {
+      return { closedEvents, openedEvents, guardStatuses, candidates };
+    }
+
+    for (const cand of candidates) {
+      if (!cand.eligible) continue;
+      if (cand.action !== 'COMPRAR' && cand.action !== 'VENDER') continue;
+      const desiredSide: OrderSide = cand.action === 'COMPRAR' ? 'BUY' : 'SELL';
+      if (rules.autoTradeSideMode === 'BUY_ONLY' && desiredSide !== 'BUY') continue;
+      if (rules.autoTradeSideMode === 'SELL_ONLY' && desiredSide !== 'SELL') continue;
+
+      const cooldownAt = lastAutoTradeAtByUserSymbol.get(`${user.userId}:${cand.symbol}`) ?? 0;
+      if (now - cooldownAt < 4000) continue;
+
+      const asset = market.getAsset(cand.symbol);
+      if (!asset || asset.price <= 0) continue;
+
+      const capEpic = mapSymbolToCapitalEpic(asset.symbol);
+      const alreadyOpenInCapital =
+        openCapitalEpics.has(asset.symbol) || (capEpic ? openCapitalEpics.has(capEpic) : false);
+
+      if (alreadyOpenInCapital) {
+        continue;
+      }
+
+      const qty = computeQuantityForAutoAmount(asset.price, rules.autoTradeAmountUsd);
+      if (qty <= 0) continue;
+
+      const ruleNote = `Auto-Trade ${cand.confidence}% (${cand.alignedTimeframes}/${cand.totalTimeframes} gráficos · Hist ${cand.historicalWinRatePct}%) · SL/TP +$${rules.fixedDollarTakeProfitUsd}/-$${rules.fixedDollarStopLossUsd} · Trailing ${rules.tpActivationPct}%`;
+
+      try {
+        const capOrder = await placeCapitalOrder(targetCapitalCreds, {
+          appSymbol: asset.symbol,
+          side: desiredSide,
+          orderType: 'MARKET',
+          quantity: qty,
+          stopLoss: cand.stopLoss,
+          takeProfit: cand.takeProfit,
+        });
+        lastAutoTradeAtByUserSymbol.set(`${user.userId}:${asset.symbol}`, now);
+
+        user.transactions.unshift({
+          id: `AUTO-${capOrder.dealReference.slice(0, 7)}`,
+          timestamp: now,
+          symbol: asset.symbol,
+          type: desiredSide === 'BUY' ? 'COMPRA' : 'VENTA',
+          orderType: 'MARKET',
+          quantity: capOrder.size,
+          price: Number(asset.price.toFixed(asset.decimals)),
+          total: Number((capOrder.size * asset.price).toFixed(2)),
+          fee: 0,
+          exchange: targetCapitalLabel,
+          notes: `${ruleNote} · Ref ${capOrder.dealReference}`,
+        });
+
+        const notif = {
+          id: `NOTIF-${crypto.randomUUID().slice(0, 6)}`,
+          title: `Auto-Trade ${desiredSide === 'BUY' ? 'Compra' : 'Venta'}: ${asset.symbol} (${cand.confidence}%)`,
+          message: `${ruleNote}`,
+          symbol: asset.symbol,
+          severity: 'success' as const,
+          createdAt: now,
+          read: false,
+        };
+        user.notifications.unshift(notif);
+        if (user.notifications.length > 40) user.notifications.pop();
+        broadcastToUser(user.userId, 'notification:new', notif);
+        dispatchNativePushToUser(user, notif);
+
+        openedEvents.push({
+          source: 'CAPITAL',
+          symbol: asset.symbol,
+          side: desiredSide,
+          confidence: cand.confidence,
+          quantity: capOrder.size,
+          price: asset.price,
+          reason: ruleNote,
+        });
+        store.save();
+        broadcastToUser(user.userId, 'workspace:sync', store.toPublicWorkspace(user));
+        break;
+      } catch {
+        lastAutoTradeAtByUserSymbol.set(`${user.userId}:${asset.symbol}`, now);
+        continue;
+      }
+    }
+
+    return { closedEvents, openedEvents, guardStatuses, candidates };
   }
 
   function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
@@ -873,51 +1144,11 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     res.json({ workspace });
   });
 
-  app.post('/api/portfolio/funds', requireAuth, requireUnlocked, (req: AuthedRequest, res) => {
-    const user = req.auth!.user;
-    const { action, amount, notes } = req.body as {
-      action?: 'DEPOSIT' | 'WITHDRAW';
-      amount?: number;
-      notes?: string;
-    };
-
-    const parsedAmount = Number(amount);
-    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > 5_000_000) {
-      res.status(400).json({ error: 'Monto inválido para movimiento de fondos.' });
-      return;
-    }
-
-    if (action === 'WITHDRAW' && parsedAmount > user.cashBalance) {
-      res.status(400).json({ error: 'Saldo en efectivo insuficiente para retiro.' });
-      return;
-    }
-
-    if (action === 'WITHDRAW') {
-      user.cashBalance -= parsedAmount;
-    } else {
-      user.cashBalance += parsedAmount;
-    }
-
-    user.transactions.unshift({
-      id: `TX-${Math.floor(1000 + Math.random() * 9000)}`,
-      timestamp: Date.now(),
-      symbol: 'USD',
-      type: action === 'WITHDRAW' ? 'RETIRO' : 'DEPÓSITO',
-      orderType: 'TRANSFER',
-      quantity: 1,
-      price: parsedAmount,
-      total: parsedAmount,
-      fee: 0,
-      exchange: 'Bóveda Bancaria',
-      notes:
-        notes?.trim().slice(0, 140) ||
-        (action === 'WITHDRAW' ? 'Retiro verificado a cuenta destino' : 'Depósito verificado en bóveda'),
+  app.post('/api/portfolio/funds', requireAuth, requireUnlocked, (_req: AuthedRequest, res) => {
+    res.status(400).json({
+      error:
+        'Los depósitos, retiros y saldo disponible se gestionan directamente en tu cuenta oficial de Capital.com.',
     });
-
-    store.save();
-    const workspace = store.toPublicWorkspace(user);
-    broadcastToUser(user.userId, 'workspace:sync', workspace);
-    res.json({ workspace });
   });
 
   app.post('/api/orders', requireAuth, requireUnlocked, async (req: AuthedRequest, res) => {
@@ -930,7 +1161,6 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       limitPrice,
       stopLoss,
       takeProfit,
-      exchange,
       exchangeId,
       tradingRules,
     } = req.body as {
@@ -966,213 +1196,98 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       return;
     }
 
+    const rules = sanitizeTradingRules(user.tradingRules);
+    const schedule = evaluateTradingSchedule(rules);
+    if (!schedule.canOpenNewTrades) {
+      res.status(403).json({
+        error: `Fuera de horario de operación (${schedule.windowLabel} ${schedule.timezone}). Hora actual: ${schedule.currentTimeLabel}. Desactiva el horario en la barra de control si necesitas operar en modo prueba.`,
+      });
+      return;
+    }
+
+    const targetConnector =
+      (exchangeId && exchangeId !== 'SIMULATOR'
+        ? user.exchanges.find((ex) => ex.id === exchangeId && ex.provider === 'Capital.com')
+        : undefined) ||
+      user.exchanges.find((ex) => ex.provider === 'Capital.com' && ex.status === 'Verificado') ||
+      user.exchanges.find((ex) => ex.provider === 'Capital.com');
+
+    if (!targetConnector) {
+      res.status(400).json({
+        error: 'Conecta tu cuenta de Capital.com (Demo o Real) en Seguridad y APIs para enviar órdenes.',
+      });
+      return;
+    }
+
+    const creds = store.getDecryptedExchangeCredentials(user.userId, targetConnector.id);
+    if (!creds || !creds.identifier) {
+      res.status(400).json({
+        error:
+          'No se pudieron descifrar las credenciales de Capital.com. Vuelve a vincular tu cuenta en Seguridad y APIs.',
+      });
+      return;
+    }
+
     const execPrice =
       orderType === 'LIMIT' && Number(limitPrice) > 0 ? Number(limitPrice) : asset.price;
-    const gross = qty * execPrice;
-    const fee = Number((gross * 0.0008).toFixed(2));
-    const exchangeName = exchange?.trim().slice(0, 40) || asset.exchange;
 
-    const isClosingLocalPosition =
-      (!exchangeId || exchangeId === 'SIMULATOR') &&
-      side === 'SELL' &&
-      user.positions.some((p) => p.symbol === asset.symbol);
-
-    if (!isClosingLocalPosition) {
-      const rules = sanitizeTradingRules(user.tradingRules);
-      const schedule = evaluateTradingSchedule(rules);
-      if (!schedule.canOpenNewTrades) {
-        res.status(403).json({
-          error: `Fuera de horario de operación (${schedule.windowLabel} ${schedule.timezone}). Hora actual: ${schedule.currentTimeLabel}. Activa o ajusta el horario en la barra de control si necesitas probar.`,
-        });
-        return;
-      }
-    }
-
-    // Real Capital.com execution (Demo Paper or Real Live)
-    if (exchangeId && exchangeId !== 'SIMULATOR') {
-      const creds = store.getDecryptedExchangeCredentials(user.userId, exchangeId);
-      if (!creds) {
-        res.status(400).json({
-          error:
-            'No se pudieron descifrar las claves de Capital.com. Elimina y vuelve a conectar tu API en Seguridad y APIs.',
-        });
-        return;
-      }
-
-      if (creds.connection.provider === 'Capital.com') {
-        if (!creds.identifier) {
-          res.status(400).json({
-            error: 'Falta el correo de inicio de sesión (identifier) de Capital.com. Revoca y vuelve a conectar el broker.',
-          });
-          return;
-        }
-
-        try {
-          const capitalOrder = await placeCapitalOrder(
-            {
-              apiKey: creds.apiKey,
-              identifier: creds.identifier,
-              apiPassword: creds.apiSecret,
-              mode: creds.connection.mode,
-            },
-            {
-              appSymbol: asset.symbol,
-              side,
-              orderType: orderType || 'MARKET',
-              quantity: qty,
-              limitPrice: orderType !== 'MARKET' ? Number(limitPrice) : undefined,
-              stopLoss: Number(stopLoss) > 0 ? Number(stopLoss) : undefined,
-              takeProfit: Number(takeProfit) > 0 ? Number(takeProfit) : undefined,
-            },
-          );
-
-          const envLabel = creds.connection.mode === 'Paper' ? 'Capital.com Demo' : 'Capital.com Live';
-
-          user.transactions.unshift({
-            id: `CAP-${capitalOrder.dealReference.slice(0, 8)}`,
-            timestamp: Date.now(),
-            symbol: asset.symbol,
-            type: side === 'BUY' ? 'COMPRA' : 'VENTA',
-            orderType: orderType || 'MARKET',
-            quantity: capitalOrder.size,
-            price: Number(execPrice.toFixed(asset.decimals)),
-            total: Number((capitalOrder.size * execPrice).toFixed(2)),
-            fee: 0,
-            exchange: `${creds.connection.label} (${envLabel})`,
-            notes: `Capital.com Ref: ${capitalOrder.dealReference} · Epic: ${capitalOrder.epic}`,
-          });
-
-          user.notifications.unshift({
-            id: `NOTIF-${crypto.randomUUID().slice(0, 6)}`,
-            title: `${envLabel}: ${side === 'BUY' ? 'Compra' : 'Venta'} ${asset.symbol}`,
-            message: `Posición enviada (${capitalOrder.size} ${capitalOrder.epic}) · Ref ${capitalOrder.dealReference}.`,
-            symbol: asset.symbol,
-            severity: 'success',
-            createdAt: Date.now(),
-            read: false,
-          });
-          if (user.notifications.length > 40) user.notifications.pop();
-
-          creds.connection.status = 'Verificado';
-          creds.connection.lastSyncAt = Date.now();
-          store.save();
-          const workspace = store.toPublicWorkspace(user);
-          broadcastToUser(user.userId, 'workspace:sync', workspace);
-          res.json({ workspace, capitalOrder });
-          return;
-        } catch (err: unknown) {
-          const message =
-            err instanceof Error ? err.message : 'Error ejecutando la operación en Capital.com.';
-          res.status(400).json({ error: message });
-          return;
-        }
-      }
-    }
-
-    if (side === 'BUY') {
-      const totalCost = gross + fee;
-      if (totalCost > user.cashBalance) {
-        res.status(400).json({
-          error: `Efectivo insuficiente. Requieres $${totalCost.toFixed(2)} USD y dispones de $${user.cashBalance.toFixed(2)} USD.`,
-        });
-        return;
-      }
-
-      user.cashBalance -= totalCost;
-      const existing = user.positions.find((p) => p.symbol === asset.symbol);
-      if (existing) {
-        const newQty = existing.quantity + qty;
-        existing.avgEntryPrice = Number(
-          ((existing.avgEntryPrice * existing.quantity + gross) / newQty).toFixed(asset.decimals),
-        );
-        existing.quantity = Number(newQty.toFixed(6));
-        if (Number(stopLoss) > 0) existing.stopLoss = Number(stopLoss);
-        if (Number(takeProfit) > 0) existing.takeProfit = Number(takeProfit);
-        existing.updatedAt = Date.now();
-      } else {
-        user.positions.unshift({
-          symbol: asset.symbol,
-          name: asset.name,
-          category: asset.category,
-          quantity: Number(qty.toFixed(6)),
-          avgEntryPrice: execPrice,
+    try {
+      const capitalOrder = await placeCapitalOrder(
+        {
+          apiKey: creds.apiKey,
+          identifier: creds.identifier,
+          apiPassword: creds.apiSecret,
+          mode: creds.connection.mode,
+        },
+        {
+          appSymbol: asset.symbol,
+          side,
+          orderType: orderType || 'MARKET',
+          quantity: qty,
+          limitPrice: orderType !== 'MARKET' ? Number(limitPrice) : undefined,
           stopLoss: Number(stopLoss) > 0 ? Number(stopLoss) : undefined,
           takeProfit: Number(takeProfit) > 0 ? Number(takeProfit) : undefined,
-          exchangeSource: exchangeName,
-          updatedAt: Date.now(),
-        });
-      }
+        },
+      );
+
+      const envLabel = creds.connection.mode === 'Paper' ? 'Capital.com Demo' : 'Capital.com Live';
 
       user.transactions.unshift({
-        id: `TX-${Math.floor(1000 + Math.random() * 9000)}`,
+        id: `CAP-${capitalOrder.dealReference.slice(0, 8)}`,
         timestamp: Date.now(),
         symbol: asset.symbol,
-        type: 'COMPRA',
+        type: side === 'BUY' ? 'COMPRA' : 'VENTA',
         orderType: orderType || 'MARKET',
-        quantity: Number(qty.toFixed(6)),
-        price: execPrice,
-        total: Number(gross.toFixed(2)),
-        fee,
-        exchange: exchangeName,
-        notes: `Orden ${orderType || 'MARKET'} ejecutada`,
+        quantity: capitalOrder.size,
+        price: Number(execPrice.toFixed(asset.decimals)),
+        total: Number((capitalOrder.size * execPrice).toFixed(2)),
+        fee: 0,
+        exchange: `${creds.connection.label} (${envLabel})`,
+        notes: `Capital.com Ref: ${capitalOrder.dealReference} · Epic: ${capitalOrder.epic}`,
       });
-    } else {
-      const existingIdx = user.positions.findIndex((p) => p.symbol === asset.symbol);
-      if (existingIdx < 0) {
-        res.status(400).json({ error: `No tienes posición abierta en ${asset.symbol} para vender.` });
-        return;
-      }
-      const pos = user.positions[existingIdx];
-      if (qty > pos.quantity + 1e-8) {
-        res.status(400).json({
-          error: `Cantidad supera tu tenencia actual (${pos.quantity} ${asset.symbol}).`,
-        });
-        return;
-      }
 
-      const netProceeds = gross - fee;
-      const realizedPnl = Number(((execPrice - pos.avgEntryPrice) * qty - fee).toFixed(2));
-      user.cashBalance += netProceeds;
-
-      const remaining = Number((pos.quantity - qty).toFixed(6));
-      if (remaining <= 0.000001) {
-        user.positions.splice(existingIdx, 1);
-      } else {
-        pos.quantity = remaining;
-        pos.updatedAt = Date.now();
-      }
-
-      user.transactions.unshift({
-        id: `TX-${Math.floor(1000 + Math.random() * 9000)}`,
-        timestamp: Date.now(),
+      user.notifications.unshift({
+        id: `NOTIF-${crypto.randomUUID().slice(0, 6)}`,
+        title: `${envLabel}: ${side === 'BUY' ? 'Compra' : 'Venta'} ${asset.symbol}`,
+        message: `Posición enviada (${capitalOrder.size} ${capitalOrder.epic}) · Ref ${capitalOrder.dealReference}.`,
         symbol: asset.symbol,
-        type: 'VENTA',
-        orderType: orderType || 'MARKET',
-        quantity: Number(qty.toFixed(6)),
-        price: execPrice,
-        total: Number(gross.toFixed(2)),
-        fee,
-        pnl: realizedPnl,
-        exchange: exchangeName,
-        notes: `Venta ${orderType || 'MARKET'} ejecutada`,
+        severity: 'success',
+        createdAt: Date.now(),
+        read: false,
       });
+      if (user.notifications.length > 40) user.notifications.pop();
+
+      creds.connection.status = 'Verificado';
+      creds.connection.lastSyncAt = Date.now();
+      store.save();
+      const workspace = store.toPublicWorkspace(user);
+      broadcastToUser(user.userId, 'workspace:sync', workspace);
+      res.json({ workspace, capitalOrder });
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error ? err.message : 'Error ejecutando la operación en Capital.com.';
+      res.status(400).json({ error: message });
     }
-
-    user.notifications.unshift({
-      id: `NOTIF-${crypto.randomUUID().slice(0, 6)}`,
-      title: `Orden ejecutada: ${side === 'BUY' ? 'Compra' : 'Venta'} ${asset.symbol}`,
-      message: `${qty} ${asset.symbol} a $${execPrice.toFixed(asset.decimals)} vía ${exchangeName}.`,
-      symbol: asset.symbol,
-      severity: 'success',
-      createdAt: Date.now(),
-      read: false,
-    });
-    if (user.notifications.length > 40) user.notifications.pop();
-
-    store.save();
-    const workspace = store.toPublicWorkspace(user);
-    broadcastToUser(user.userId, 'workspace:sync', workspace);
-    res.json({ workspace });
   });
 
   // Market Alerts Routes
@@ -1479,7 +1594,7 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     }
   });
 
-  // Live Risk Guard evaluation endpoint (enforces $1 TP/SL & 2nd Stop-Loss inside TP)
+  // Live Risk Guard + Automated Buy/Sell (>=80%) evaluation endpoint
   app.post('/api/risk/evaluate', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.auth!.user;
     if (mergeRequestTradingRules(user, req.body?.tradingRules)) {
@@ -1489,15 +1604,52 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       res.json({
         workspace: store.toPublicWorkspace(user),
         closedEvents: [],
+        openedEvents: [],
         guardStatuses: {},
+        autoTradeCandidates: scanUserAutoTradeSignals(user),
       });
       return;
     }
-    const { closedEvents, guardStatuses } = await evaluateUserRiskGuards(user);
+    const { closedEvents, openedEvents, guardStatuses, candidates } =
+      await executeAutomatedTradeCycle(user);
     res.json({
       workspace: store.toPublicWorkspace(user),
       closedEvents,
+      openedEvents,
       guardStatuses,
+      autoTradeCandidates: candidates,
+    });
+  });
+
+  app.post('/api/autotrade/scan', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.auth!.user;
+    if (mergeRequestTradingRules(user, req.body?.tradingRules)) {
+      store.save();
+    }
+    await syncMarketForUser(user);
+    const rules = sanitizeTradingRules(user.tradingRules);
+    const schedule = evaluateTradingSchedule(rules);
+    if (user.vaultLocked || !rules.autoTradeEnabled) {
+      const candidates = scanUserAutoTradeSignals(user);
+      res.json({
+        workspace: store.toPublicWorkspace(user),
+        candidates,
+        closedEvents: [],
+        openedEvents: [],
+        guardStatuses: {},
+        schedule,
+      });
+      return;
+    }
+    const { closedEvents, openedEvents, guardStatuses, candidates } =
+      await executeAutomatedTradeCycle(user);
+    res.json({
+      workspace: store.toPublicWorkspace(user),
+      candidates,
+      closedEvents,
+      openedEvents,
+      guardStatuses,
+      schedule,
     });
   });
 
@@ -1510,22 +1662,31 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     let cancelledCapitalOrders = 0;
     const errors: string[] = [];
 
-    // 1. Close all local simulator positions
+    // 1. Close all local simulator positions (Long & Short)
     const localPositions = [...user.positions];
     for (const pos of localPositions) {
       const asset = market.getAsset(pos.symbol);
       const execPrice = asset?.price ?? pos.avgEntryPrice;
       const decimals = asset?.decimals ?? 2;
+      const posSide: OrderSide = pos.side === 'SELL' ? 'SELL' : 'BUY';
       const gross = pos.quantity * execPrice;
       const fee = Number((gross * 0.0008).toFixed(2));
-      const realizedPnl = Number(((execPrice - pos.avgEntryPrice) * pos.quantity - fee).toFixed(2));
-      user.cashBalance += gross - fee;
+      const uplUsd =
+        posSide === 'SELL'
+          ? (pos.avgEntryPrice - execPrice) * pos.quantity
+          : (execPrice - pos.avgEntryPrice) * pos.quantity;
+      const realizedPnl = Number((uplUsd - fee).toFixed(2));
+      const returnedCash =
+        posSide === 'SELL'
+          ? Math.max(0, pos.quantity * pos.avgEntryPrice + uplUsd - fee)
+          : Math.max(0, gross - fee);
+      user.cashBalance += returnedCash;
 
       user.transactions.unshift({
         id: `TX-${Math.floor(1000 + Math.random() * 9000)}`,
         timestamp: now,
         symbol: pos.symbol,
-        type: 'VENTA',
+        type: posSide === 'SELL' ? 'COMPRA' : 'VENTA',
         orderType: 'MARKET',
         quantity: pos.quantity,
         price: Number(execPrice.toFixed(decimals)),
@@ -1668,16 +1829,24 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       ]);
 
       let autoClosedEvents: AutoClosedEvent[] = [];
+      let autoOpenedEvents: AutoOpenedEvent[] = [];
       let guardStatuses: Record<string, GuardStatusEntry> = {};
+      let autoTradeCandidates: AutoTradeSignal[] = [];
 
       if (req.query.autoGuard === '1' && !user.vaultLocked) {
-        const evalResult = await evaluateUserRiskGuards(user, {
+        const evalResult = await executeAutomatedTradeCycle(user, {
           creds: credsPayload,
           positions: snap.positions,
+          exchangeLabel: `${target.label} (${target.mode === 'Paper' ? 'Demo' : 'Live'})`,
         });
         autoClosedEvents = evalResult.closedEvents;
+        autoOpenedEvents = evalResult.openedEvents;
         guardStatuses = evalResult.guardStatuses;
-        if (autoClosedEvents.some((ev) => ev.source === 'CAPITAL')) {
+        autoTradeCandidates = evalResult.candidates;
+        if (
+          autoClosedEvents.some((ev) => ev.source === 'CAPITAL') ||
+          autoOpenedEvents.some((ev) => ev.source === 'CAPITAL')
+        ) {
           try {
             snap = await fetchCapitalAccountSnapshot(credsPayload);
           } catch {
@@ -1699,8 +1868,13 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
         },
         ...snap,
         autoClosedEvents,
+        autoOpenedEvents,
         guardStatuses,
-        workspace: autoClosedEvents.length > 0 ? store.toPublicWorkspace(user) : undefined,
+        autoTradeCandidates,
+        workspace:
+          autoClosedEvents.length > 0 || autoOpenedEvents.length > 0
+            ? store.toPublicWorkspace(user)
+            : undefined,
       });
     } catch (err: unknown) {
       target.status = 'Error';
@@ -2026,8 +2200,8 @@ IMPORTANTE: Evalúa de forma verídica y objetiva si conviene COMPRAR, VENDER o 
   * RSI (14): ${snap.rsi14?.toFixed(2) ?? 'N/D'} | MACD Hist: ${snap.macdHistogram?.toFixed(4) ?? 'N/D'}
   * Bollinger: Sup ${snap.bollingerUpper?.toFixed(asset.decimals) ?? 'N/D'} / Inf ${snap.bollingerLower?.toFixed(asset.decimals) ?? 'N/D'}
   * Soporte: ${snap.support.toFixed(asset.decimals)} | Resistencia: ${snap.resistance.toFixed(asset.decimals)} | ATR(14): ${snap.atr14?.toFixed(asset.decimals) ?? 'N/D'}
-- Perfil de riesgo: ${user.riskProfile} | Efectivo libre: $${user.cashBalance.toFixed(2)} USD
-- Posición actual: ${position ? `${position.quantity} uds a $${position.avgEntryPrice}` : 'Ninguna'}
+- Perfil de riesgo: ${user.riskProfile} | Broker conectado: Capital.com
+- Posición local heredada: Ninguna (solo Capital.com)
 
 Responde EXCLUSIVAMENTE en español con un único objeto JSON válido (sin texto adicional fuera del JSON) con esta estructura exacta:
 {
@@ -2241,6 +2415,225 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con la clave "verdicts", dond
     }
   });
 
+  // Dedicated Live Single-Currency AI Workstation + World News + Conversational Q&A + Voice Summary
+  app.post('/api/ai/currency-room', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.auth!.user;
+    const { symbol, timeframe, question, history } = req.body as {
+      symbol?: string;
+      timeframe?: Timeframe;
+      question?: string;
+      history?: Array<{ role?: string; text?: string }>;
+    };
+
+    const targetSymbol = (symbol || 'EUR/USD').trim();
+    const tf: Timeframe =
+      timeframe && ['1m', '5m', '15m', '1H', '1D'].includes(timeframe) ? timeframe : '15m';
+
+    await syncMarketForUser(user);
+
+    const asset = market.getAsset(targetSymbol);
+    if (!asset) {
+      res.status(404).json({ error: 'Divisa o activo no encontrado.' });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error:
+          'Clave GEMINI_API_KEY no configurada en el servidor. Configúrala para activar la Sala en Vivo con IA y noticias mundiales.',
+      });
+      return;
+    }
+
+    const byTf: Partial<Record<Timeframe, Candle[]>> = {};
+    for (const frame of ALL_AUTO_TRADE_TIMEFRAMES) {
+      byTf[frame] = market.getCandles(asset.symbol, frame, 90);
+    }
+
+    const snap = computeTechnicalSnapshot(byTf[tf] || []);
+    const multiTf = analyzeAssetAllChartsForAutoTrade({
+      asset,
+      candlesByTimeframe: byTf,
+      minConfidence: user.tradingRules?.autoTradeMinConfidence ?? 80,
+    });
+
+    // Optional live Capital.com position/account context for this specific currency
+    let capitalContextLine = 'Cuenta Capital.com sincronizada en el terminal.';
+    const capConnector =
+      user.exchanges.find((e) => e.provider === 'Capital.com' && e.status === 'Verificado') ||
+      user.exchanges.find((e) => e.provider === 'Capital.com');
+    if (capConnector) {
+      const creds = store.getDecryptedExchangeCredentials(user.userId, capConnector.id);
+      if (creds?.identifier) {
+        try {
+          const capSnap = await fetchCapitalAccountSnapshot({
+            apiKey: creds.apiKey,
+            identifier: creds.identifier,
+            apiPassword: creds.apiSecret,
+            mode: creds.connection.mode,
+          });
+          const acc = capSnap.accounts.find((a) => a.preferred) || capSnap.accounts[0];
+          const capEpic = mapSymbolToCapitalEpic(asset.symbol);
+          const matchingPos = capSnap.positions.filter(
+            (p) => p.epic === asset.symbol || (capEpic && p.epic === capEpic),
+          );
+          if (acc) {
+            capitalContextLine = `Capital.com (${capConnector.mode === 'Paper' ? 'Demo' : 'Live'}): Disponible ${acc.available.toFixed(2)} ${acc.currency} | Balance ${acc.balance.toFixed(2)} ${acc.currency} | P&L vivo ${acc.profitLoss.toFixed(2)} | Posiciones en ${asset.symbol}: ${matchingPos.length > 0 ? matchingPos.map((p) => `${p.direction} ${p.size} uds (UPL ${p.upl.toFixed(2)})`).join(', ') : 'Ninguna'}.`;
+          }
+        } catch {
+          // Keep clean fallback text if broker API momentarily times out
+        }
+      }
+    }
+
+    const tfSummary = ALL_AUTO_TRADE_TIMEFRAMES.map(
+      (f) => `${f}: ${multiTf.timeframeActions[f] === 'MANTENER' ? 'ESPERAR' : multiTf.timeframeActions[f]}`,
+    ).join(' | ');
+
+    const recentHistory = Array.isArray(history)
+      ? history
+          .slice(-6)
+          .filter((h) => h && typeof h.text === 'string' && h.text.trim())
+          .map((h) => `${h.role === 'user' ? 'Operador' : 'Analista IA'}: ${String(h.text).trim().slice(0, 260)}`)
+          .join('\n')
+      : '';
+
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const spread =
+      typeof asset.bid === 'number' && typeof asset.offer === 'number'
+        ? (asset.offer - asset.bid).toFixed(asset.decimals)
+        : 'N/D';
+
+    const userQuestionBlock =
+      typeof question === 'string' && question.trim()
+        ? `PREGUNTA DIRECTA DEL OPERADOR SOBRE ${asset.symbol}: "${question.trim().slice(0, 400)}"`
+        : `El operador está observando la sala en vivo de ${asset.symbol} y necesita saber con total claridad si ESTE es el momento de COMPRAR, VENDER o ESPERAR, qué noticias mundiales mueven específicamente a ${asset.symbol} hoy y qué muestran todos sus indicadores.`;
+
+    const prompt = `Fecha actual: ${todayStr}.
+Trabajas EN VIVO como analista cuantitativo y macroeconómico conversacional EXCLUSIVAMENTE para el instrumento/divisa: ${asset.symbol} (${asset.name}).
+
+PASO 1 — NOTICIAS MUNDIALES EN INTERNET SOLO DE ${asset.symbol}:
+Usa Google Search para buscar noticias económicas, decisiones de bancos centrales, inflación, empleo, geopolítica o eventos de última hora que estén afectando ESPECÍFICAMENTE a ${asset.symbol} (${asset.name}) HOY. No incluyas noticias de otras empresas o divisas que no muevan directamente a ${asset.symbol}.
+
+PASO 2 — MEDICIÓN COMPLETA EN VIVO DEL GRÁFICO (${asset.dataSource}):
+- Precio actual: ${asset.price.toFixed(asset.decimals)} ${asset.currency} | Bid: ${asset.bid?.toFixed(asset.decimals) ?? 'N/D'} | Ask: ${asset.offer?.toFixed(asset.decimals) ?? 'N/D'} | Spread: ${spread} | Variación 24h: ${asset.changePct}%
+- Temporalidad principal observada: ${tf}
+- EMA 20: ${snap.ema20?.toFixed(asset.decimals) ?? 'N/D'} | EMA 50: ${snap.ema50?.toFixed(asset.decimals) ?? 'N/D'} | Tendencia: ${snap.trend}
+- RSI (14): ${snap.rsi14?.toFixed(2) ?? 'N/D'}
+- MACD: ${snap.macd?.toFixed(5) ?? 'N/D'} | Señal: ${snap.macdSignal?.toFixed(5) ?? 'N/D'} | Histograma: ${snap.macdHistogram?.toFixed(5) ?? 'N/D'}
+- Bandas de Bollinger: Sup ${snap.bollingerUpper?.toFixed(asset.decimals) ?? 'N/D'} | Media ${snap.bollingerMiddle?.toFixed(asset.decimals) ?? 'N/D'} | Inf ${snap.bollingerLower?.toFixed(asset.decimals) ?? 'N/D'}
+- ATR (14): ${snap.atr14?.toFixed(asset.decimals) ?? 'N/D'} | Soporte: ${snap.support.toFixed(asset.decimals)} | Resistencia: ${snap.resistance.toFixed(asset.decimals)}
+- Lectura simultánea de los 5 gráficos: ${tfSummary} (Alineados: ${multiTf.alignedTimeframes}/${multiTf.totalTimeframes})
+- Historial real del gráfico (${asset.symbol}): ${multiTf.historicalWinRatePct}% de acierto en ${multiTf.historicalTrades} operaciones simuladas (Factor ganancia: ${multiTf.profitFactor})
+- Cuenta real del operador: ${capitalContextLine}
+
+${recentHistory ? `CONVERSACIÓN RECIENTE:\n${recentHistory}\n` : ''}
+${userQuestionBlock}
+
+Responde EXCLUSIVAMENTE en español con un único objeto JSON válido (sin markdown ni texto fuera del JSON) con esta estructura exacta:
+{
+  "action": "COMPRAR" | "VENDER" | "ESPERAR",
+  "confidence": número entre 10 y 99,
+  "entryPrice": número cercano al precio actual (${asset.price}),
+  "stopLoss": número técnico realista,
+  "takeProfit": número técnico realista,
+  "riskReward": "1:X.X",
+  "worldNewsSummary": "Resumen claro de 2 a 3 frases sobre las noticias mundiales REALES encontradas hoy que afectan directamente a ${asset.symbol}.",
+  "conversationalReply": "Respuesta directa en tono conversacional cercano y claro hablando con el operador sobre ${asset.symbol}: explica por qué SÍ o NO es el momento de comprar o vender combinando RSI/EMA/MACD/Bollinger/5 temporalidades y las noticias mundiales.",
+  "spokenSummary": "Frase corta y natural de máximo 2 oraciones lista para ser leída en voz alta, comenzando con el veredicto claro (ejemplo: 'Atención en Euro Dólar: ahora es momento de comprar con 84 por ciento de confianza porque...')."
+}`;
+
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          systemInstruction:
+            'Eres un copiloto financiero en vivo especializado en una única divisa/activo a la vez. Busca noticias mundiales reales con Google Search, evalúa todos los indicadores del gráfico con honestidad y responde SOLO JSON válido en español.',
+          tools: [{ googleSearch: {} }],
+        },
+      });
+
+      const sources = extractGroundingSources(response);
+      const parsed = extractJsonObject(response.text ?? '');
+      if (!parsed) {
+        throw new Error('La IA no devolvió un JSON válido para la sala en vivo.');
+      }
+
+      const rawAction = String(parsed.action || '').toUpperCase();
+      const action: CurrencyRoomAnalysis['action'] =
+        rawAction === 'COMPRAR' || rawAction === 'VENDER' ? rawAction : 'ESPERAR';
+
+      const confidence = Math.min(99, Math.max(10, Number(parsed.confidence) || multiTf.confidence));
+      const entryPrice = Number(parsed.entryPrice) > 0 ? Number(parsed.entryPrice) : asset.price;
+      const stopLoss =
+        Number(parsed.stopLoss) > 0 ? Number(parsed.stopLoss) : multiTf.stopLoss;
+      const takeProfit =
+        Number(parsed.takeProfit) > 0 ? Number(parsed.takeProfit) : multiTf.takeProfit;
+
+      const worldNewsSummary =
+        typeof parsed.worldNewsSummary === 'string' && parsed.worldNewsSummary.trim()
+          ? parsed.worldNewsSummary.trim()
+          : `Sin eventos macro disruptivos adicionales reportados para ${asset.symbol}; el movimiento sigue dominado por flujo técnico en ${tf}.`;
+
+      const conversationalReply =
+        typeof parsed.conversationalReply === 'string' && parsed.conversationalReply.trim()
+          ? parsed.conversationalReply.trim()
+          : `Revisando ${asset.symbol} en vivo: la señal actual es ${action} (${confidence}%). ${snap.reasons.join(' ')}`;
+
+      const spokenSummary =
+        typeof parsed.spokenSummary === 'string' && parsed.spokenSummary.trim()
+          ? parsed.spokenSummary.trim()
+          : action === 'COMPRAR'
+            ? `En ${asset.name}, ahora es momento de comprar con ${confidence} por ciento de confianza.`
+            : action === 'VENDER'
+              ? `En ${asset.name}, ahora es momento de vender con ${confidence} por ciento de confianza.`
+              : `En ${asset.name}, conviene esperar antes de entrar; la confianza actual es de ${confidence} por ciento.`;
+
+      const analysis: CurrencyRoomAnalysis = {
+        symbol: asset.symbol,
+        timeframe: tf,
+        action,
+        confidence,
+        entryPrice,
+        stopLoss,
+        takeProfit,
+        riskReward:
+          typeof parsed.riskReward === 'string' && parsed.riskReward.trim()
+            ? parsed.riskReward.trim()
+            : `1:${snap.riskRewardRatio}`,
+        worldNewsSummary,
+        conversationalReply,
+        spokenSummary,
+        multiTimeframe: {
+          alignedTimeframes: multiTf.alignedTimeframes,
+          totalTimeframes: multiTf.totalTimeframes,
+          timeframeActions: multiTf.timeframeActions,
+          historicalWinRatePct: multiTf.historicalWinRatePct,
+          historicalTrades: multiTf.historicalTrades,
+          profitFactor: multiTf.profitFactor,
+          eligible: multiTf.eligible,
+        },
+        sources,
+        generatedAt: Date.now(),
+      };
+
+      res.json({ analysis });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Error consultando la Sala en Vivo IA.';
+      const status =
+        msg.includes('403') || msg.includes('PERMISSION_DENIED')
+          ? 403
+          : msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')
+            ? 429
+            : 502;
+      res.status(status).json({
+        error: `Error en Sala en Vivo IA (${asset.symbol}): ${msg}`,
+      });
+    }
+  });
+
   return {
     app,
     market,
@@ -2248,6 +2641,7 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con la clave "verdicts", dond
     syncCapitalQuotesSafe,
     dispatchNativePushToUser,
     evaluateUserRiskGuards,
+    executeAutomatedTradeCycle,
   };
 }
 

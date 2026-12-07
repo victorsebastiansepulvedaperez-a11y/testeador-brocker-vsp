@@ -118,6 +118,27 @@ export class VaultStore {
       user.positionPeaks = {};
       dirty = true;
     }
+    if (user.cashBalance !== 0) {
+      user.cashBalance = 0;
+      dirty = true;
+    }
+    if (Array.isArray(user.positions) && user.positions.length > 0) {
+      user.positions = [];
+      dirty = true;
+    }
+    if (Array.isArray(user.transactions)) {
+      const cleanedTx = user.transactions.filter(
+        (tx) =>
+          tx.id !== 'TX-9041' &&
+          tx.id !== 'TX-9042' &&
+          !tx.exchange.includes('Simulador') &&
+          !tx.exchange.includes('Bóveda'),
+      );
+      if (cleanedTx.length !== user.transactions.length) {
+        user.transactions = cleanedTx;
+        dirty = true;
+      }
+    }
     return dirty;
   }
 
@@ -266,59 +287,9 @@ export class VaultStore {
       refreshIntervalSec: 2,
       tradingRules: { ...DEFAULT_TRADING_RULES },
       positionPeaks: {},
-      cashBalance: 28450.0,
-      positions: [
-        {
-          symbol: 'EUR/USD',
-          name: 'Euro / Dólar estadounidense',
-          category: 'Divisas',
-          quantity: 1000,
-          avgEntryPrice: 1.084,
-          stopLoss: 1.078,
-          takeProfit: 1.096,
-          exchangeSource: 'Capital.com Demo',
-          updatedAt: now - 86_400_000 * 2,
-        },
-        {
-          symbol: 'XAU/USD',
-          name: 'Oro Spot / USD',
-          category: 'Materias Primas',
-          quantity: 1,
-          avgEntryPrice: 2710.0,
-          stopLoss: 2680.0,
-          takeProfit: 2765.0,
-          exchangeSource: 'Capital.com Demo',
-          updatedAt: now - 86_400_000 * 3,
-        },
-      ],
-      transactions: [
-        {
-          id: 'TX-9041',
-          timestamp: now - 86_400_000 * 5,
-          symbol: 'USD',
-          type: 'DEPÓSITO',
-          orderType: 'TRANSFER',
-          quantity: 1,
-          price: 55000,
-          total: 55000,
-          fee: 0,
-          exchange: 'Bóveda Capital.com',
-          notes: 'Fondeo inicial verificado en bóveda',
-        },
-        {
-          id: 'TX-9042',
-          timestamp: now - 86_400_000 * 3,
-          symbol: 'XAU/USD',
-          type: 'COMPRA',
-          orderType: 'LIMIT',
-          quantity: 1,
-          price: 2710,
-          total: 2710,
-          fee: 2.1,
-          exchange: 'Capital.com Demo',
-          notes: 'Entrada estratégica en Oro Spot',
-        },
-      ],
+      cashBalance: 0,
+      positions: [],
+      transactions: [],
       alerts: [
         {
           id: 'ALT-101',
@@ -458,46 +429,9 @@ export class VaultStore {
       refreshIntervalSec: 2,
       tradingRules: { ...DEFAULT_TRADING_RULES },
       positionPeaks: {},
-      cashBalance: 28450.0,
-      positions: [
-        {
-          symbol: 'EUR/USD',
-          name: 'Euro / Dólar estadounidense',
-          category: 'Divisas',
-          quantity: 1000,
-          avgEntryPrice: 1.084,
-          stopLoss: 1.078,
-          takeProfit: 1.096,
-          exchangeSource: 'Simulador Local',
-          updatedAt: now - 86_400_000 * 3,
-        },
-        {
-          symbol: 'XAU/USD',
-          name: 'Oro Spot / USD',
-          category: 'Materias Primas',
-          quantity: 1,
-          avgEntryPrice: 2710.0,
-          stopLoss: 2680.0,
-          takeProfit: 2765.0,
-          exchangeSource: 'Simulador Local',
-          updatedAt: now - 86_400_000 * 2,
-        },
-      ],
-      transactions: [
-        {
-          id: 'TX-9041',
-          timestamp: now - 86_400_000 * 5,
-          symbol: 'USD',
-          type: 'DEPÓSITO',
-          orderType: 'TRANSFER',
-          quantity: 1,
-          price: 55000,
-          total: 55000,
-          fee: 0,
-          exchange: 'Bóveda Principal',
-          notes: 'Fondeo inicial de cuenta privada',
-        },
-      ],
+      cashBalance: 0,
+      positions: [],
+      transactions: [],
       alerts: [
         {
           id: 'ALT-101',
@@ -678,23 +612,9 @@ export class VaultStore {
       refreshIntervalSec: 2,
       tradingRules: { ...DEFAULT_TRADING_RULES },
       positionPeaks: {},
-      cashBalance: 10000.0,
+      cashBalance: 0,
       positions: [],
-      transactions: [
-        {
-          id: `TX-${Math.floor(1000 + Math.random() * 9000)}`,
-          timestamp: now,
-          symbol: 'USD',
-          type: 'DEPÓSITO',
-          orderType: 'TRANSFER',
-          quantity: 1,
-          price: 10000,
-          total: 10000,
-          fee: 0,
-          exchange: 'Bóveda Inicial',
-          notes: 'Capital inicial de cuenta personal',
-        },
-      ],
+      transactions: [],
       alerts: [],
       notifications: [
         {

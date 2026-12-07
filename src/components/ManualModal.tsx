@@ -64,10 +64,12 @@ export const ManualModal: React.FC<ManualModalProps> = ({
                 <strong>Capital.com Demo/Real</strong> con tu <strong>Patrimonio</strong> y <strong>P&amp;L en vivo</strong>.
               </li>
               <li>
-                <strong>En Terminal en Vivo → &ldquo;Tu Dinero Hoy&rdquo;:</strong> Aparece la tarjeta{' '}
-                <strong>Cuenta Capital.com Sincronizada en Vivo</strong> mostrando exactamente tu <em>Balance</em>,{' '}
-                <em>Disponible</em>, <em>Ganancia/Pérdida abierta (P&amp;L)</em>, tus protecciones activas y el botón{' '}
-                <strong>Cerrar / Cancelar Todas al Toque</strong>.
+                <strong>En Terminal en Vivo → &ldquo;Cuenta Capital.com (Saldo Real Sincronizado)&rdquo;:</strong> Muestra exactamente tu <em>Balance Capital.com</em>,{' '}
+                <em>Disponible para operar</em>, <em>Ganancia/Pérdida en vivo</em>, protecciones activas y el botón{' '}
+                <strong>Cerrar / Cancelar Todas al Toque</strong> (sin balances ficticios ni simuladores paralelos).
+              </li>
+              <li>
+                <strong>En Sala en Vivo · Una Divisa:</strong> Elige cualquier divisa para ver en directo su gráfico con zoom, todas sus mediciones técnicas (EMA, RSI, MACD, Bollinger, ATR, 5 temporalidades), noticias mundiales exclusivas de esa divisa, voz hablada en español y conversación en vivo sobre por qué comprar, vender o esperar.
               </li>
               <li>
                 <strong>En Portafolio:</strong> Ves tus posiciones abiertas y órdenes pendientes reales de Capital.com (epic, tamaño, precio de entrada y P&amp;L) con botón individual y global para cerrarlas al instante.
@@ -126,10 +128,10 @@ export const ManualModal: React.FC<ManualModalProps> = ({
           <section className="space-y-2.5">
             <h3 className="font-bold text-slate-900 dark:text-white flex items-center gap-2">
               <Wallet className="w-4 h-4 text-emerald-500 shrink-0" aria-hidden="true" />
-              4. Cómo ves crecer tu dinero
+              4. Cómo ves crecer tu dinero en Capital.com
             </h3>
             <p className="text-slate-600 dark:text-slate-300">
-              Cada movimiento del precio cambia tu <strong>P&amp;L abierto</strong> en tiempo real tanto en el panel <strong>Tu Dinero Hoy</strong> como en <strong>Portafolio</strong>. Al cerrar una posición con ganancia (manualmente, por corte de $1, por 2º Stop-Loss o por Take-Profit en Capital.com), ese resultado pasa directo a tu <strong>Balance</strong> y <strong>Efectivo Disponible</strong>, quedando registrado en <strong>Historial</strong>.
+              Cada movimiento del precio cambia tu <strong>P&amp;L abierto</strong> en tiempo real tanto en el panel <strong>Cuenta Capital.com</strong> como en <strong>Portafolio</strong>. Al cerrar una posición con ganancia (manualmente, por corte de $1, por Trailing Stop 50% o por Take-Profit en Capital.com), ese resultado pasa directo a tu <strong>Balance</strong> y <strong>Disponible</strong> en Capital.com, quedando registrado en <strong>Historial</strong>.
             </p>
           </section>
         </div>
