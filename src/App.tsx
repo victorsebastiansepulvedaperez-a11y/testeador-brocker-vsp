@@ -16,6 +16,8 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AIProviderPreference,
+  AIProvidersStatus,
   AlertIndicator,
   AlertOperator,
   AppNotification,
@@ -175,6 +177,7 @@ export default function App() {
   const [closeAllBusy, setCloseAllBusy] = useState(false);
   const [cardAiVerdicts, setCardAiVerdicts] = useState<Record<string, CardAIVerdict>>({});
   const [aiScanBusy, setAiScanBusy] = useState(false);
+  const [aiProvidersStatus, setAiProvidersStatus] = useState<AIProvidersStatus | null>(null);
   const [autoTradeCandidates, setAutoTradeCandidates] = useState<AutoTradeSignal[]>([]);
   const [autoScanBusy, setAutoScanBusy] = useState(false);
 
@@ -303,18 +306,22 @@ export default function App() {
   }, [apiFetch]);
 
   const loadAuthenticatedMarketData = useCallback(async () => {
-    const [assetsRes, signalsRes, chartsRes, newsRes] = await Promise.all([
+    const [assetsRes, signalsRes, chartsRes, newsRes, aiStatusRes] = await Promise.all([
       apiFetch<{ assets: Asset[] }>('/api/market/assets'),
       apiFetch<{ signals: AssetSignal[] }>(`/api/market/signals?timeframe=${timeframeRef.current}`),
       apiFetch<{ charts: Record<string, Candle[]> }>(
         `/api/market/charts?timeframe=${timeframeRef.current}&limit=120`,
       ),
       apiFetch<{ news: NewsItem[] }>('/api/news'),
+      apiFetch<AIProvidersStatus>('/api/ai/status').catch(() => null),
     ]);
     setAssets(assetsRes.assets);
     setSignals(signalsRes.signals);
     setChartsBySymbol(chartsRes.charts || {});
     setNews(newsRes.news);
+    if (aiStatusRes) {
+      setAiProvidersStatus(aiStatusRes);
+    }
     const paramSymbol =
       typeof window !== 'undefined'
         ? new URLSearchParams(window.location.search).get('symbol')
@@ -955,6 +962,7 @@ export default function App() {
     timeframe: Timeframe;
     question?: string;
     history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+    aiProvider?: AIProviderPreference;
   }) => {
     const res = await apiFetch<{ analysis: CurrencyRoomAnalysis }>('/api/ai/currency-room', {
       method: 'POST',
@@ -1730,6 +1738,7 @@ export default function App() {
                   pushBusy={pushNotifications.busy}
                   onEnablePush={() => pushNotifications.enablePush()}
                   onExecuteOrder={handleExecuteOrder}
+                  aiProvidersStatus={aiProvidersStatus}
                   onAnalyzeCurrencyRoom={handleAnalyzeCurrencyRoom}
                   onOpenPortfolio={() => setActiveTab('portfolio')}
                   onOpenSecurity={() => setActiveTab('security')}

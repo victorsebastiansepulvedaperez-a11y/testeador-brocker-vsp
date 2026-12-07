@@ -16,6 +16,8 @@ import {
   VolumeX,
 } from 'lucide-react';
 import type {
+  AIProviderPreference,
+  AIProvidersStatus,
   Asset,
   AssetSignal,
   Candle,
@@ -41,6 +43,7 @@ interface CurrencyLiveRoomProps {
   snapshot: TechnicalSnapshot;
   signal?: AssetSignal;
   aiAnalysisEnabled: boolean;
+  aiProvidersStatus?: AIProvidersStatus | null;
   favoriteSymbols: string[];
   capitalConnected: boolean;
   onAnalyzeCurrencyRoom: (payload: {
@@ -48,6 +51,7 @@ interface CurrencyLiveRoomProps {
     timeframe: Timeframe;
     question?: string;
     history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+    aiProvider?: AIProviderPreference;
   }) => Promise<CurrencyRoomAnalysis>;
   onQuickTrade: (asset: Asset, side: OrderSide, sl?: number, tp?: number) => Promise<void>;
   onLoadIntoTicket: (params: {
@@ -85,6 +89,7 @@ export const CurrencyLiveRoom: React.FC<CurrencyLiveRoomProps> = ({
   snapshot,
   signal,
   aiAnalysisEnabled,
+  aiProvidersStatus,
   favoriteSymbols,
   capitalConnected,
   onAnalyzeCurrencyRoom,
@@ -93,6 +98,8 @@ export const CurrencyLiveRoom: React.FC<CurrencyLiveRoomProps> = ({
 }) => {
   const [voiceEnabled, setVoiceEnabled] = useState<boolean>(true);
   const [autoLiveAi, setAutoLiveAi] = useState<boolean>(false);
+  const [liveAiIntervalSec, setLiveAiIntervalSec] = useState<5 | 10 | 30>(10);
+  const [aiProvider, setAiProvider] = useState<AIProviderPreference>('AUTO');
   const [speakingNow, setSpeakingNow] = useState<boolean>(false);
 
   const [analysis, setAnalysis] = useState<CurrencyRoomAnalysis | null>(null);
@@ -103,6 +110,7 @@ export const CurrencyLiveRoom: React.FC<CurrencyLiveRoomProps> = ({
   const [tradeBusy, setTradeBusy] = useState<OrderSide | null>(null);
 
   const feedContainerRef = useRef<HTMLDivElement | null>(null);
+  const aiBusyRef = useRef<boolean>(false);
   const lastSignalVerdictRef = useRef<string>('');
   const lastSpokenTextRef = useRef<string>('');
 
@@ -259,6 +267,7 @@ export const CurrencyLiveRoom: React.FC<CurrencyLiveRoomProps> = ({
         );
         return;
       }
+      if (aiBusyRef.current) return;
       const trimmedQ = customQuestion?.trim();
       if (trimmedQ) {
         setMessages((prev) => [
@@ -273,6 +282,7 @@ export const CurrencyLiveRoom: React.FC<CurrencyLiveRoomProps> = ({
         ]);
       }
 
+      aiBusyRef.current = true;
       setAiBusy(true);
       setAiError(null);
       try {
@@ -289,6 +299,7 @@ export const CurrencyLiveRoom: React.FC<CurrencyLiveRoomProps> = ({
           timeframe,
           question: trimmedQ || undefined,
           history: recentHistory,
+          aiProvider,
         });
 
         setAnalysis(res);
@@ -303,6 +314,8 @@ export const CurrencyLiveRoom: React.FC<CurrencyLiveRoomProps> = ({
             text: res.conversationalReply,
             worldNewsSummary: res.worldNewsSummary,
             sources: res.sources,
+            providerUsed: res.providerUsed,
+            latencyMs: res.latencyMs,
             timestamp: res.generatedAt,
           },
         ]);
@@ -317,6 +330,7 @@ export const CurrencyLiveRoom: React.FC<CurrencyLiveRoomProps> = ({
             : `No se pudo obtener el análisis en vivo de ${selectedAsset.symbol}.`,
         );
       } finally {
+        aiBusyRef.current = false;
         setAiBusy(false);
       }
     },
@@ -326,20 +340,21 @@ export const CurrencyLiveRoom: React.FC<CurrencyLiveRoomProps> = ({
       timeframe,
       messages,
       onAnalyzeCurrencyRoom,
+      aiProvider,
       voiceEnabled,
       speakText,
     ],
   );
 
-  // Live auto-refresh loop when user turns on "Auto-IA en Vivo"
+  // Live auto-refresh loop when user turns on "Auto-IA en Vivo" (5s / 10s / 30s)
   useEffect(() => {
     if (!autoLiveAi || !aiAnalysisEnabled) return;
     void runLiveRoomAI();
     const timer = setInterval(() => {
       void runLiveRoomAI();
-    }, 35_000);
+    }, liveAiIntervalSec * 1000);
     return () => clearInterval(timer);
-  }, [autoLiveAi, aiAnalysisEnabled, selectedAsset.symbol, timeframe]);
+  }, [autoLiveAi, aiAnalysisEnabled, liveAiIntervalSec, selectedAsset.symbol, timeframe, aiProvider]);
 
   const effectiveAnalysis = aiAnalysisEnabled ? analysis : null;
   const displayAction: 'COMPRAR' | 'VENDER' | 'ESPERAR' =
@@ -520,8 +535,52 @@ export const CurrencyLiveRoom: React.FC<CurrencyLiveRoomProps> = ({
             }`}
           >
             <Activity className="w-3.5 h-3.5" />
-            {autoLiveAi && aiAnalysisEnabled ? 'Auto-IA en Vivo: ON' : 'Auto-IA en Vivo: OFF'}
+            {autoLiveAi && aiAnalysisEnabled ? `Auto-IA (${liveAiIntervalSec}s): ON` : 'Auto-IA en Vivo: OFF'}
           </button>
+
+          <select
+            aria-label="Frecuencia de Auto-IA en tiempo real"
+            data-testid="room-ai-interval-select"
+            value={liveAiIntervalSec}
+            onChange={(e) => setLiveAiIntervalSec(Number(e.target.value) as 5 | 10 | 30)}
+            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2 py-1.5 text-xs font-mono text-slate-700 dark:text-slate-200"
+          >
+            <option value={5}>Cada 5s</option>
+            <option value={10}>Cada 10s</option>
+            <option value={30}>Cada 30s</option>
+          </select>
+
+          <div
+            role="group"
+            aria-label="Motor IA en tiempo real"
+            className="inline-flex items-center rounded-lg bg-slate-100 dark:bg-slate-800/80 p-0.5 text-[11px]"
+          >
+            {([
+              { id: 'AUTO', label: 'Auto' },
+              {
+                id: 'META',
+                label: aiProvidersStatus?.metaConfigured ? 'Meta Llama ●' : 'Meta Llama',
+              },
+              {
+                id: 'GEMINI',
+                label: aiProvidersStatus?.geminiConfigured ? 'Gemini ●' : 'Gemini',
+              },
+            ] as const).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                data-testid={`room-provider-${opt.id.toLowerCase()}`}
+                onClick={() => setAiProvider(opt.id)}
+                className={`px-2 py-1 font-semibold rounded-md transition-colors whitespace-nowrap ${
+                  aiProvider === opt.id
+                    ? 'bg-white dark:bg-slate-900 text-emerald-600 dark:text-emerald-400 shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -564,11 +623,19 @@ export const CurrencyLiveRoom: React.FC<CurrencyLiveRoomProps> = ({
               <span className="font-mono text-sm font-bold text-slate-800 dark:text-slate-100">
                 · {displayConfidence}% confianza
               </span>
+              {effectiveAnalysis?.providerUsed && (
+                <span className="rounded bg-slate-900/10 dark:bg-white/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-700 dark:text-slate-200">
+                  {effectiveAnalysis.providerUsed === 'META' ? 'Meta Llama' : 'Gemini'}
+                  {typeof effectiveAnalysis.latencyMs === 'number'
+                    ? ` · ${effectiveAnalysis.latencyMs}ms`
+                    : ''}
+                </span>
+              )}
             </div>
             <p className="text-xs text-slate-600 dark:text-slate-300">
               {effectiveAnalysis
-                ? `Dictamen en vivo con IA + Noticias Mundiales de ${selectedAsset.symbol} (${formatTimeOnly(effectiveAnalysis.generatedAt)})`
-                : `Lectura cuantitativa en vivo de ${selectedAsset.symbol} — pulsa "Analizar con IA + Noticias" para cruzar con Internet.`}
+                ? `Dictamen en tiempo real (${effectiveAnalysis.providerUsed === 'META' ? 'Meta Llama + Noticias' : 'Gemini + Google Search'}) para ${selectedAsset.symbol} (${formatTimeOnly(effectiveAnalysis.generatedAt)})`
+                : `Lectura cuantitativa en vivo de ${selectedAsset.symbol} — pulsa "Analizar con IA + Noticias" o activa Auto-IA (${aiProvidersStatus?.metaConfigured ? 'Meta Llama listo' : aiProvidersStatus?.geminiConfigured ? 'Gemini listo' : 'configura META_API_KEY o GEMINI_API_KEY'}).`}
             </p>
           </div>
 
@@ -911,7 +978,7 @@ export const CurrencyLiveRoom: React.FC<CurrencyLiveRoomProps> = ({
                     {isUser
                       ? 'Tú'
                       : msg.role === 'assistant'
-                        ? `Analista IA · ${msg.symbol}`
+                        ? `${msg.providerUsed === 'META' ? 'Meta Llama' : 'Analista IA'} · ${msg.symbol}${typeof msg.latencyMs === 'number' ? ` (${msg.latencyMs}ms)` : ''}`
                         : `Radar en Vivo · ${msg.symbol}`}
                   </span>
                   <div className="flex items-center gap-2">

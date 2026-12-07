@@ -17,6 +17,11 @@ import {
 } from './security';
 import { evaluateAlertCondition } from './alertEvaluator';
 import {
+  callMetaLlamaChat,
+  fetchLiveCurrencyNews,
+  getMetaApiConfig,
+} from './metaAi';
+import {
   cancelCapitalWorkingOrder,
   closeCapitalPosition,
   createCapitalSession,
@@ -45,6 +50,8 @@ import {
   sanitizeTradingRules,
 } from '../src/lib/riskEngine';
 import type {
+  AIProviderPreference,
+  AIProvidersStatus,
   AIRecommendation,
   AlertIndicator,
   AlertOperator,
@@ -144,6 +151,17 @@ function getGeminiClient(): GoogleGenAI | null {
       },
     },
   });
+}
+
+function getAIProvidersStatus(): AIProvidersStatus {
+  const metaCfg = getMetaApiConfig();
+  const gemini = getGeminiClient();
+  return {
+    metaConfigured: Boolean(metaCfg),
+    geminiConfigured: Boolean(gemini),
+    metaModel: metaCfg?.model || 'Llama-4-Maverick-17B-128E-Instruct-FP8',
+    defaultProvider: metaCfg ? 'META' : gemini ? 'GEMINI' : null,
+  };
 }
 
 export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
@@ -795,6 +813,7 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
 
   // Health
   app.get('/api/health', (_req, res) => {
+    const aiStatus = getAIProvidersStatus();
     res.json({
       status: 'ok',
       time: Date.now(),
@@ -804,7 +823,13 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
           process.env.CAPITAL_IDENTIFIER?.trim() &&
           process.env.CAPITAL_API_PASSWORD?.trim(),
       ),
+      metaAiConfigured: aiStatus.metaConfigured,
+      geminiConfigured: aiStatus.geminiConfigured,
     });
+  });
+
+  app.get('/api/ai/status', requireAuth, (_req: AuthedRequest, res) => {
+    res.json(getAIProvidersStatus());
   });
 
   // Authenticated Market Routes
@@ -2142,13 +2167,135 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     }
   }
 
-  // AI Trading Recommendation grounded on live Google Search world news (Server-side Gemini API)
+  async function runUnifiedAIJson(params: {
+    preferred?: AIProviderPreference;
+    systemInstruction: string;
+    prompt: string;
+    liveNewsQuery?: { symbol: string; name: string };
+  }): Promise<{
+    parsed: Record<string, unknown>;
+    sources: GroundingSourceLink[];
+    providerUsed: 'META' | 'GEMINI';
+    modelUsed: string;
+    latencyMs: number;
+  }> {
+    const metaCfg = getMetaApiConfig();
+    const gemini = getGeminiClient();
+    const pref: AIProviderPreference =
+      params.preferred === 'META' || params.preferred === 'GEMINI' ? params.preferred : 'AUTO';
+
+    if (pref === 'META' && !metaCfg) {
+      throw Object.assign(
+        new Error(
+          'Clave META_API_KEY (o LLAMA_API_KEY) no configurada en el servidor. Agrégala en las variables de entorno (Vercel o Secrets) para activar Meta Llama en tiempo real.',
+        ),
+        { statusCode: 503 },
+      );
+    }
+    if (pref === 'GEMINI' && !gemini) {
+      throw Object.assign(
+        new Error(
+          'Clave GEMINI_API_KEY no configurada en el servidor. Configúrala en Vercel o Secrets para usar Gemini con Google Search.',
+        ),
+        { statusCode: 503 },
+      );
+    }
+    if (!metaCfg && !gemini) {
+      throw Object.assign(
+        new Error(
+          'No hay clave IA configurada en el servidor. Configura META_API_KEY (Meta Llama en tiempo real) o GEMINI_API_KEY en Vercel / Secrets.',
+        ),
+        { statusCode: 503 },
+      );
+    }
+
+    const order: Array<'META' | 'GEMINI'> =
+      pref === 'META'
+        ? ['META']
+        : pref === 'GEMINI'
+          ? ['GEMINI']
+          : metaCfg && gemini
+            ? ['META', 'GEMINI']
+            : metaCfg
+              ? ['META']
+              : ['GEMINI'];
+
+    let lastErr: Error | null = null;
+    for (const provider of order) {
+      if (provider === 'META' && metaCfg) {
+        try {
+          const newsRes = params.liveNewsQuery
+            ? await fetchLiveCurrencyNews(params.liveNewsQuery.symbol, params.liveNewsQuery.name, 5)
+            : { headlines: [], sources: [] };
+          const newsBlock =
+            newsRes.headlines.length > 0
+              ? `\nTITULARES REALES DE INTERNET EN DIRECTO PARA ${params.liveNewsQuery!.symbol}:\n${newsRes.headlines
+                  .map((h, idx) => `${idx + 1}. ${h.title}${h.pubDate ? ` (${h.pubDate})` : ''}`)
+                  .join('\n')}\n`
+              : '\n(No se recibieron titulares RSS externos en este segundo; basa la evaluación en las métricas técnicas y noticias del mercado disponibles.)\n';
+
+          const metaPrompt = `${params.prompt}\n${newsBlock}\nIMPORTANTE: Devuelve exclusivamente un único objeto JSON válido sin bloques markdown ni texto extra.`;
+          const resMeta = await callMetaLlamaChat({
+            config: metaCfg,
+            systemInstruction: params.systemInstruction,
+            prompt: metaPrompt,
+          });
+          const parsed = extractJsonObject(resMeta.text);
+          if (!parsed) {
+            throw new Error('La API de Meta no devolvió un JSON válido.');
+          }
+          return {
+            parsed,
+            sources: newsRes.sources,
+            providerUsed: 'META',
+            modelUsed: resMeta.modelUsed,
+            latencyMs: resMeta.latencyMs,
+          };
+        } catch (err: unknown) {
+          lastErr = err instanceof Error ? err : new Error('Error consultando API de Meta.');
+        }
+      }
+
+      if (provider === 'GEMINI' && gemini) {
+        const startedAt = Date.now();
+        try {
+          const response = await gemini.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: params.prompt,
+            config: {
+              systemInstruction: params.systemInstruction,
+              tools: [{ googleSearch: {} }],
+            },
+          });
+          const sources = extractGroundingSources(response);
+          const parsed = extractJsonObject(response.text ?? '');
+          if (!parsed) {
+            throw new Error('Gemini no devolvió un objeto JSON válido.');
+          }
+          return {
+            parsed,
+            sources,
+            providerUsed: 'GEMINI',
+            modelUsed: 'gemini-4-hydrogen',
+            latencyMs: Date.now() - startedAt,
+          };
+        } catch (err: unknown) {
+          lastErr = err instanceof Error ? err : new Error('Error consultando Gemini.');
+        }
+      }
+    }
+
+    throw lastErr || new Error('No se pudo completar el análisis IA.');
+  }
+
+  // AI Trading Recommendation grounded on live world news (Meta Llama or Gemini API)
   app.post('/api/ai/recommend', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.auth!.user;
-    const { symbol, timeframe, marketScope } = req.body as {
+    const { symbol, timeframe, marketScope, aiProvider } = req.body as {
       symbol?: string;
       timeframe?: Timeframe;
       marketScope?: string;
+      aiProvider?: AIProviderPreference;
     };
     const targetSymbol = symbol || 'NVDA';
     const tf: Timeframe =
@@ -2162,18 +2309,8 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       return;
     }
 
-    const ai = getGeminiClient();
-    if (!ai) {
-      res.status(503).json({
-        error:
-          'Clave GEMINI_API_KEY no configurada en el servidor. Configúrala en las variables de entorno del proyecto (Vercel o Settings > Secrets) para activar el análisis IA con noticias mundiales.',
-      });
-      return;
-    }
-
     const candles = market.getCandles(targetSymbol, tf, 90);
     const snap = computeTechnicalSnapshot(candles);
-    const position = user.positions.find((p) => p.symbol === targetSymbol);
     const allSignals = market.getSignals(tf);
     const scopeText =
       typeof marketScope === 'string' && marketScope.trim()
@@ -2187,9 +2324,9 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
 
     const todayStr = new Date().toISOString().slice(0, 10);
     const prompt = `Fecha actual: ${todayStr}.
-Eres un estratega cuantitativo y macroeconómico institucional. Usa Google Search para consultar noticias mundiales de última hora en Internet (tasas de interés, Fed/BCE/BoJ, conflictos geopolíticos, aranceles, datos de inflación/empleo y noticias directas del activo) que estén afectando HOY al mercado "${scopeText}" y especialmente a ${asset.symbol} (${asset.name}).
+Eres un estratega cuantitativo y macroeconómico institucional. Consulta noticias mundiales reales (tasas de interés, Fed/BCE/BoJ, conflictos geopolíticos, aranceles, datos de inflación/empleo y noticias directas del activo) que estén afectando HOY al mercado "${scopeText}" y especialmente a ${asset.symbol} (${asset.name}).
 
-IMPORTANTE: Evalúa de forma verídica y objetiva si conviene COMPRAR, VENDER o ESPERAR combinando las noticias mundiales reales encontradas en Internet con los datos en vivo del broker (${asset.dataSource}):
+IMPORTANTE: Evalúa de forma verídica y objetiva si conviene COMPRAR, VENDER o ESPERAR combinando las noticias mundiales reales con los datos en vivo del broker (${asset.dataSource}):
 - Bolsa / Mercado: ${scopeText}
 - Otros activos en este mercado: ${scopeSignals || asset.symbol}
 - Activo principal: ${asset.symbol} (${asset.name}) | Fuente precio: ${asset.dataSource}
@@ -2201,7 +2338,6 @@ IMPORTANTE: Evalúa de forma verídica y objetiva si conviene COMPRAR, VENDER o 
   * Bollinger: Sup ${snap.bollingerUpper?.toFixed(asset.decimals) ?? 'N/D'} / Inf ${snap.bollingerLower?.toFixed(asset.decimals) ?? 'N/D'}
   * Soporte: ${snap.support.toFixed(asset.decimals)} | Resistencia: ${snap.resistance.toFixed(asset.decimals)} | ATR(14): ${snap.atr14?.toFixed(asset.decimals) ?? 'N/D'}
 - Perfil de riesgo: ${user.riskProfile} | Broker conectado: Capital.com
-- Posición local heredada: Ninguna (solo Capital.com)
 
 Responde EXCLUSIVAMENTE en español con un único objeto JSON válido (sin texto adicional fuera del JSON) con esta estructura exacta:
 {
@@ -2212,28 +2348,20 @@ Responde EXCLUSIVAMENTE en español con un único objeto JSON válido (sin texto
   "takeProfit": número objetivo realista,
   "riskReward": "1:X.X",
   "suggestedAllocationPct": número entre 1 y 25,
-  "macroContext": "Resumen breve de 2 frases con los problemas mundiales, decisiones económicas o noticias reales encontradas hoy en Internet que impactan este activo.",
+  "macroContext": "Resumen breve de 2 frases con los problemas mundiales, decisiones económicas o noticias reales que impactan este activo.",
   "thesis": "Explicación honesta y fundamentada combinando macro mundial + análisis técnico.",
   "brokerSteps": ["Paso 1...", "Paso 2...", "Paso 3..."],
   "riskWarning": "Advertencia objetiva de riesgo."
 }`;
 
     try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          systemInstruction:
-            'Eres un analista financiero verídico. Consulta Google Search para noticias actuales de economía y geopolítica mundial antes de responder. Responde solo un objeto JSON válido en español. No inventes eventos ni prometas ganancias seguras.',
-          tools: [{ googleSearch: {} }],
-        },
+      const { parsed, sources } = await runUnifiedAIJson({
+        preferred: aiProvider,
+        systemInstruction:
+          'Eres un analista financiero verídico. Evalúa noticias actuales de economía y geopolítica mundial e indicadores técnicos en tiempo real antes de responder. Responde solo un objeto JSON válido en español. No inventes eventos ni prometas ganancias seguras.',
+        prompt,
+        liveNewsQuery: { symbol: asset.symbol, name: asset.name },
       });
-
-      const sources = extractGroundingSources(response);
-      const parsed = extractJsonObject(response.text ?? '');
-      if (!parsed) {
-        throw new Error('La respuesta de IA no incluyó un bloque JSON válido.');
-      }
 
       const rawAction = String(parsed.action || '').toUpperCase();
       const action: AIRecommendation['action'] =
@@ -2273,36 +2401,32 @@ Responde EXCLUSIVAMENTE en español con un único objeto JSON válido (sin texto
       };
       res.json({ recommendation });
     } catch (err: unknown) {
+      const statusCode = (err as { statusCode?: number })?.statusCode;
       const msg = err instanceof Error ? err.message : 'Error al consultar el servicio de IA.';
-      const status = msg.includes('403') || msg.includes('PERMISSION_DENIED')
-        ? 403
-        : msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')
-          ? 429
-          : 502;
+      const status =
+        statusCode === 503
+          ? 503
+          : msg.includes('403') || msg.includes('401') || msg.includes('PERMISSION_DENIED')
+            ? 403
+            : msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')
+              ? 429
+              : 502;
       res.status(status).json({
-        error: `Error del asesor IA: ${msg}`,
+        error: statusCode === 503 ? msg : `Error del asesor IA: ${msg}`,
       });
     }
   });
 
-  // Batch AI + Internet World News evaluation for Watchlist / Favorite Cards
+  // Batch AI + World News evaluation for Watchlist / Favorite Cards (Meta Llama or Gemini)
   app.post('/api/ai/scan-favorites', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.auth!.user;
-    const { symbols, timeframe } = req.body as {
+    const { symbols, timeframe, aiProvider } = req.body as {
       symbols?: unknown;
       timeframe?: Timeframe;
+      aiProvider?: AIProviderPreference;
     };
     const tf: Timeframe =
       timeframe && ['1m', '5m', '15m', '1H', '1D'].includes(timeframe) ? timeframe : '1H';
-
-    const ai = getGeminiClient();
-    if (!ai) {
-      res.status(503).json({
-        error:
-          'Clave GEMINI_API_KEY no configurada en el servidor. Configúrala para evaluar tus divisas y activos con IA y noticias mundiales.',
-      });
-      return;
-    }
 
     await syncMarketForUser(user);
 
@@ -2332,7 +2456,7 @@ Responde EXCLUSIVAMENTE en español con un único objeto JSON válido (sin texto
 
     const todayStr = new Date().toISOString().slice(0, 10);
     const prompt = `Fecha actual: ${todayStr}.
-Usa Google Search para revisar las noticias económicas y geopolíticas mundiales reales de HOY en Internet (bancos centrales, dólar, conflictos, inflación, regulación cripto, bolsas globales) y evalúa honestamente si conviene COMPRAR, VENDER o ESPERAR en estos activos en temporalidad ${tf}:
+Revisa las noticias económicas y geopolíticas mundiales reales de HOY en Internet (bancos centrales, dólar, conflictos, inflación, regulación cripto, bolsas globales) y evalúa honestamente si conviene COMPRAR, VENDER o ESPERAR en estos activos en temporalidad ${tf}:
 
 ${snapshotsSummary}
 
@@ -2350,20 +2474,16 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con la clave "verdicts", dond
 }`;
 
     try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          systemInstruction:
-            'Analiza de forma verídica usando Google Search para eventos mundiales actuales e indicadores en vivo. Devuelve únicamente JSON válido en español.',
-          tools: [{ googleSearch: {} }],
-        },
+      const { parsed, sources, providerUsed, modelUsed, latencyMs } = await runUnifiedAIJson({
+        preferred: aiProvider,
+        systemInstruction:
+          'Analiza de forma verídica usando eventos mundiales actuales e indicadores en vivo. Devuelve únicamente JSON válido en español.',
+        prompt,
+        liveNewsQuery: { symbol: targetAssets[0].symbol, name: 'forex crypto gold stocks' },
       });
 
-      const sources = extractGroundingSources(response);
-      const parsed = extractJsonObject(response.text ?? '');
       const rawVerdicts =
-        parsed && parsed.verdicts && typeof parsed.verdicts === 'object'
+        parsed.verdicts && typeof parsed.verdicts === 'object'
           ? (parsed.verdicts as Record<string, Record<string, unknown>>)
           : {};
 
@@ -2401,28 +2521,33 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con la clave "verdicts", dond
         };
       }
 
-      res.json({ verdicts, sources, generatedAt: now });
+      res.json({ verdicts, sources, providerUsed, modelUsed, latencyMs, generatedAt: now });
     } catch (err: unknown) {
+      const statusCode = (err as { statusCode?: number })?.statusCode;
       const msg = err instanceof Error ? err.message : 'Error al evaluar favoritos con IA.';
-      const status = msg.includes('403') || msg.includes('PERMISSION_DENIED')
-        ? 403
-        : msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')
-          ? 429
-          : 502;
+      const status =
+        statusCode === 503
+          ? 503
+          : msg.includes('403') || msg.includes('401') || msg.includes('PERMISSION_DENIED')
+            ? 403
+            : msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')
+              ? 429
+              : 502;
       res.status(status).json({
-        error: `Error evaluando mercado con IA: ${msg}`,
+        error: statusCode === 503 ? msg : `Error evaluando mercado con IA: ${msg}`,
       });
     }
   });
 
-  // Dedicated Live Single-Currency AI Workstation + World News + Conversational Q&A + Voice Summary
+  // Dedicated Live Single-Currency AI Workstation (Meta Llama Real-Time + Gemini + World News + Conversational Q&A + Voice)
   app.post('/api/ai/currency-room', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.auth!.user;
-    const { symbol, timeframe, question, history } = req.body as {
+    const { symbol, timeframe, question, history, aiProvider } = req.body as {
       symbol?: string;
       timeframe?: Timeframe;
       question?: string;
       history?: Array<{ role?: string; text?: string }>;
+      aiProvider?: AIProviderPreference;
     };
 
     const targetSymbol = (symbol || 'EUR/USD').trim();
@@ -2434,15 +2559,6 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con la clave "verdicts", dond
     const asset = market.getAsset(targetSymbol);
     if (!asset) {
       res.status(404).json({ error: 'Divisa o activo no encontrado.' });
-      return;
-    }
-
-    const ai = getGeminiClient();
-    if (!ai) {
-      res.status(503).json({
-        error:
-          'Clave GEMINI_API_KEY no configurada en el servidor. Configúrala para activar la Sala en Vivo con IA y noticias mundiales.',
-      });
       return;
     }
 
@@ -2514,7 +2630,7 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con la clave "verdicts", dond
 Trabajas EN VIVO como analista cuantitativo y macroeconómico conversacional EXCLUSIVAMENTE para el instrumento/divisa: ${asset.symbol} (${asset.name}).
 
 PASO 1 — NOTICIAS MUNDIALES EN INTERNET SOLO DE ${asset.symbol}:
-Usa Google Search para buscar noticias económicas, decisiones de bancos centrales, inflación, empleo, geopolítica o eventos de última hora que estén afectando ESPECÍFICAMENTE a ${asset.symbol} (${asset.name}) HOY. No incluyas noticias de otras empresas o divisas que no muevan directamente a ${asset.symbol}.
+Analiza las noticias económicas, decisiones de bancos centrales, inflación, empleo, geopolítica o eventos de última hora que estén afectando ESPECÍFICAMENTE a ${asset.symbol} (${asset.name}) HOY. No incluyas noticias de otras empresas o divisas que no muevan directamente a ${asset.symbol}.
 
 PASO 2 — MEDICIÓN COMPLETA EN VIVO DEL GRÁFICO (${asset.dataSource}):
 - Precio actual: ${asset.price.toFixed(asset.decimals)} ${asset.currency} | Bid: ${asset.bid?.toFixed(asset.decimals) ?? 'N/D'} | Ask: ${asset.offer?.toFixed(asset.decimals) ?? 'N/D'} | Spread: ${spread} | Variación 24h: ${asset.changePct}%
@@ -2545,21 +2661,13 @@ Responde EXCLUSIVAMENTE en español con un único objeto JSON válido (sin markd
 }`;
 
     try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          systemInstruction:
-            'Eres un copiloto financiero en vivo especializado en una única divisa/activo a la vez. Busca noticias mundiales reales con Google Search, evalúa todos los indicadores del gráfico con honestidad y responde SOLO JSON válido en español.',
-          tools: [{ googleSearch: {} }],
-        },
+      const { parsed, sources, providerUsed, modelUsed, latencyMs } = await runUnifiedAIJson({
+        preferred: aiProvider,
+        systemInstruction:
+          'Eres un copiloto financiero en vivo especializado en una única divisa/activo a la vez. Evalúa noticias mundiales reales, mide todos los indicadores del gráfico en tiempo real con honestidad y responde SOLO JSON válido en español.',
+        prompt,
+        liveNewsQuery: { symbol: asset.symbol, name: asset.name },
       });
-
-      const sources = extractGroundingSources(response);
-      const parsed = extractJsonObject(response.text ?? '');
-      if (!parsed) {
-        throw new Error('La IA no devolvió un JSON válido para la sala en vivo.');
-      }
 
       const rawAction = String(parsed.action || '').toUpperCase();
       const action: CurrencyRoomAnalysis['action'] =
@@ -2606,6 +2714,9 @@ Responde EXCLUSIVAMENTE en español con un único objeto JSON válido (sin markd
         worldNewsSummary,
         conversationalReply,
         spokenSummary,
+        providerUsed,
+        modelUsed,
+        latencyMs,
         multiTimeframe: {
           alignedTimeframes: multiTf.alignedTimeframes,
           totalTimeframes: multiTf.totalTimeframes,
@@ -2621,15 +2732,18 @@ Responde EXCLUSIVAMENTE en español con un único objeto JSON válido (sin markd
 
       res.json({ analysis });
     } catch (err: unknown) {
+      const statusCode = (err as { statusCode?: number })?.statusCode;
       const msg = err instanceof Error ? err.message : 'Error consultando la Sala en Vivo IA.';
       const status =
-        msg.includes('403') || msg.includes('PERMISSION_DENIED')
-          ? 403
-          : msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')
-            ? 429
-            : 502;
+        statusCode === 503
+          ? 503
+          : msg.includes('403') || msg.includes('401') || msg.includes('PERMISSION_DENIED')
+            ? 403
+            : msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')
+              ? 429
+              : 502;
       res.status(status).json({
-        error: `Error en Sala en Vivo IA (${asset.symbol}): ${msg}`,
+        error: statusCode === 503 ? msg : `Error en Sala en Vivo IA (${asset.symbol}): ${msg}`,
       });
     }
   });

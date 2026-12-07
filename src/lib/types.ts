@@ -383,6 +383,15 @@ export interface CardAIVerdict {
   updatedAt: number;
 }
 
+export type AIProviderPreference = 'AUTO' | 'META' | 'GEMINI';
+
+export interface AIProvidersStatus {
+  metaConfigured: boolean;
+  geminiConfigured: boolean;
+  metaModel: string;
+  defaultProvider: 'META' | 'GEMINI' | null;
+}
+
 export interface CurrencyRoomAnalysis {
   symbol: string;
   timeframe: Timeframe;
@@ -395,6 +404,9 @@ export interface CurrencyRoomAnalysis {
   worldNewsSummary: string;
   conversationalReply: string;
   spokenSummary: string;
+  providerUsed?: 'META' | 'GEMINI';
+  modelUsed?: string;
+  latencyMs?: number;
   multiTimeframe: {
     alignedTimeframes: number;
     totalTimeframes: number;
@@ -417,6 +429,8 @@ export interface CurrencyRoomMessage {
   confidence?: number;
   worldNewsSummary?: string;
   sources?: GroundingSourceLink[];
+  providerUsed?: 'META' | 'GEMINI';
+  latencyMs?: number;
   timestamp: number;
 }
 

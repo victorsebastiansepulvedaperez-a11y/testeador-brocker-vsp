@@ -28,6 +28,8 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AIProviderPreference,
+  AIProvidersStatus,
   Asset,
   AssetSignal,
   AutoTradeSignal,
@@ -109,11 +111,13 @@ interface TradingTerminalViewProps {
     exchange?: string;
     exchangeId?: string;
   }) => Promise<void>;
+  aiProvidersStatus?: AIProvidersStatus | null;
   onAnalyzeCurrencyRoom: (payload: {
     symbol: string;
     timeframe: Timeframe;
     question?: string;
     history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+    aiProvider?: AIProviderPreference;
   }) => Promise<CurrencyRoomAnalysis>;
   onOpenPortfolio: () => void;
   onOpenSecurity: () => void;
@@ -163,6 +167,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
   pushBusy,
   onEnablePush,
   onExecuteOrder,
+  aiProvidersStatus,
   onAnalyzeCurrencyRoom,
   onOpenPortfolio,
   onOpenSecurity,
@@ -2073,6 +2078,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
             snapshot={snapshot}
             signal={signalBySymbol.get(asset.symbol)}
             aiAnalysisEnabled={aiAnalysisEnabled}
+            aiProvidersStatus={aiProvidersStatus}
             favoriteSymbols={favoriteSymbols}
             capitalConnected={capitalConnected}
             onAnalyzeCurrencyRoom={onAnalyzeCurrencyRoom}

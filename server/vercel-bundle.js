@@ -1,8 +1,8 @@
 // server/app.ts
 import "dotenv/config";
 import express from "express";
-import crypto4 from "node:crypto";
-import { GoogleGenAI, Type } from "@google/genai";
+import crypto3 from "node:crypto";
+import { GoogleGenAI } from "@google/genai";
 import QRCode from "qrcode";
 
 // src/lib/indicators.ts
@@ -322,7 +322,7 @@ var ASSET_SEEDS = [
     symbol: "BTC-USD",
     name: "Bitcoin / USD",
     category: "Cripto",
-    exchange: "Binance Spot",
+    exchange: "Capital.com",
     basePrice: 94620,
     volatility: 0.0115,
     decimals: 2,
@@ -333,7 +333,7 @@ var ASSET_SEEDS = [
     symbol: "ETH-USD",
     name: "Ethereum / USD",
     category: "Cripto",
-    exchange: "Binance Spot",
+    exchange: "Capital.com",
     basePrice: 3425.5,
     volatility: 0.013,
     decimals: 2,
@@ -344,7 +344,7 @@ var ASSET_SEEDS = [
     symbol: "SOL-USD",
     name: "Solana / USD",
     category: "Cripto",
-    exchange: "Binance Spot",
+    exchange: "Capital.com",
     basePrice: 195.4,
     volatility: 0.016,
     decimals: 2,
@@ -355,7 +355,7 @@ var ASSET_SEEDS = [
     symbol: "BNB-USD",
     name: "BNB / USD",
     category: "Cripto",
-    exchange: "Binance Spot",
+    exchange: "Capital.com",
     basePrice: 645.2,
     volatility: 0.012,
     decimals: 2,
@@ -371,6 +371,28 @@ var ASSET_SEEDS = [
     volatility: 18e-4,
     decimals: 4,
     currency: "USD",
+    drift: 5e-5
+  },
+  {
+    symbol: "GBP/USD",
+    name: "Libra / D\xF3lar EEUU",
+    category: "Divisas",
+    exchange: "FX Interbank",
+    basePrice: 1.2684,
+    volatility: 21e-4,
+    decimals: 4,
+    currency: "USD",
+    drift: 4e-5
+  },
+  {
+    symbol: "USD/JPY",
+    name: "D\xF3lar EEUU / Yen",
+    category: "Divisas",
+    exchange: "FX Interbank",
+    basePrice: 150.42,
+    volatility: 22e-4,
+    decimals: 3,
+    currency: "JPY",
     drift: 5e-5
   },
   {
@@ -406,6 +428,8 @@ var MarketEngine = class {
     this.candles = /* @__PURE__ */ new Map();
     this.newsFeed = [];
     this.lastExternalSync = 0;
+    this.lastPublicFallbackAt = 0;
+    this.inFlightPublicFallback = null;
     this.initializeMarket();
   }
   initializeMarket() {
@@ -464,7 +488,6 @@ var MarketEngine = class {
       });
     });
     this.newsFeed = this.buildBaselineNews(now);
-    void this.syncLivePublicFeeds();
   }
   buildBaselineNews(now) {
     return [
@@ -482,7 +505,7 @@ var MarketEngine = class {
       {
         id: "news-2",
         title: "Bitcoin consolida liquidez sobre soporte clave mientras crecen entradas netas en ETF spot",
-        summary: "El libro de \xF3rdenes en Binance Spot refleja compresi\xF3n de volatilidad intrad\xEDa en BTC-USD y ETH-USD ante la expectativa de datos macroecon\xF3micos.",
+        summary: "Los contratos de BTC-USD y ETH-USD en Capital.com reflejan compresi\xF3n de volatilidad intrad\xEDa ante la expectativa de datos macroecon\xF3micos.",
         source: "Bloomberg L\xEDnea",
         publishedAt: now - 47 * 6e4,
         category: "Cripto",
@@ -536,76 +559,89 @@ var MarketEngine = class {
       }
     ];
   }
-  async syncLivePublicFeeds(preferMode = "Paper") {
-    if (Date.now() - this.lastExternalSync < 12e3) return;
-    this.lastExternalSync = Date.now();
-    const endpoints = preferMode === "Live" ? [
-      {
-        url: 'https://api.binance.com/api/v3/ticker/24hr?symbols=["BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT"]',
-        source: "Binance Live"
-      },
-      {
-        url: 'https://testnet.binance.vision/api/v3/ticker/24hr?symbols=["BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT"]',
-        source: "Binance Testnet"
-      }
-    ] : [
-      {
-        url: 'https://testnet.binance.vision/api/v3/ticker/24hr?symbols=["BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT"]',
-        source: "Binance Testnet"
-      },
-      {
-        url: 'https://api.binance.com/api/v3/ticker/24hr?symbols=["BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT"]',
-        source: "Binance Live"
-      }
-    ];
-    const reverseMap = {
-      BTCUSDT: "BTC-USD",
-      ETHUSDT: "ETH-USD",
-      SOLUSDT: "SOL-USD",
-      BNBUSDT: "BNB-USD"
-    };
-    for (const ep of endpoints) {
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 3500);
-        const res = await fetch(ep.url, { signal: controller.signal });
-        clearTimeout(timer);
-        if (!res.ok) continue;
-        const items = await res.json();
-        for (const item of items) {
-          const mappedSymbol = reverseMap[item.symbol];
-          if (!mappedSymbol) continue;
-          const asset = this.assets.get(mappedSymbol);
-          const price = Number(item.lastPrice);
-          if (asset && Number.isFinite(price) && price > 0) {
-            asset.price = Number(price.toFixed(asset.decimals));
-            asset.dataSource = ep.source;
-            if (item.openPrice && Number(item.openPrice) > 0) {
-              asset.open24h = Number(Number(item.openPrice).toFixed(asset.decimals));
-            }
-            asset.changePct = Number(Number(item.priceChangePercent).toFixed(2));
-            const h = Number(item.highPrice);
-            const l = Number(item.lowPrice);
-            if (Number.isFinite(h) && h > 0) asset.high24h = Number(h.toFixed(asset.decimals));
-            if (Number.isFinite(l) && l > 0) asset.low24h = Number(l.toFixed(asset.decimals));
-            if (item.volume && Number.isFinite(Number(item.volume))) {
-              asset.volume24h = Math.round(Number(item.volume));
-            }
-            const tfMap = this.candles.get(mappedSymbol);
-            tfMap?.forEach((list) => {
-              const last = list[list.length - 1];
-              if (last) {
-                last.close = asset.price;
-                last.high = Math.max(last.high, asset.price);
-                last.low = Math.min(last.low, asset.price);
-              }
-            });
-          }
-        }
-        return;
-      } catch {
-      }
+  async syncLivePublicFallbackQuotes(skipSymbols = /* @__PURE__ */ new Set()) {
+    if (this.inFlightPublicFallback) {
+      return this.inFlightPublicFallback;
     }
+    if (Date.now() - this.lastPublicFallbackAt < 6e3) {
+      return false;
+    }
+    const runner = (async () => {
+      this.lastPublicFallbackAt = Date.now();
+      const quotes = [];
+      const fetchWithTimeout = async (url, ms = 3200) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), ms);
+        try {
+          const res = await fetch(url, {
+            signal: controller.signal,
+            headers: { "User-Agent": "Mozilla/5.0" }
+          });
+          if (!res.ok) return null;
+          return await res.json();
+        } catch {
+          return null;
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+      const cryptoSymbols = ["BTC-USD", "ETH-USD", "SOL-USD"].filter((s) => !skipSymbols.has(s));
+      const cryptoResults = await Promise.allSettled(
+        cryptoSymbols.map(async (sym) => {
+          const data = await fetchWithTimeout(
+            `https://api.coinbase.com/v2/prices/${encodeURIComponent(sym)}/spot`
+          );
+          const price = Number(data?.data?.amount);
+          if (Number.isFinite(price) && price > 0) {
+            return { symbol: sym, price };
+          }
+          return null;
+        })
+      );
+      for (const r of cryptoResults) {
+        if (r.status === "fulfilled" && r.value) quotes.push(r.value);
+      }
+      const yahooPairs = [
+        ["EUR/USD", "EURUSD=X"],
+        ["GBP/USD", "GBPUSD=X"],
+        ["USD/JPY", "USDJPY=X"],
+        ["XAU/USD", "GC=F"],
+        ["BNB-USD", "BNB-USD"],
+        ["NVDA", "NVDA"],
+        ["AAPL", "AAPL"],
+        ["MSFT", "MSFT"],
+        ["SPY", "SPY"]
+      ];
+      const missingYahoo = yahooPairs.filter(([sym]) => !skipSymbols.has(sym));
+      const yahooResults = await Promise.allSettled(
+        missingYahoo.map(async ([sym, ticker]) => {
+          const data = await fetchWithTimeout(
+            `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=5m&range=1d`
+          );
+          const meta = data?.chart?.result?.[0]?.meta;
+          const price = Number(meta?.regularMarketPrice);
+          const prev = Number(meta?.chartPreviousClose);
+          if (!Number.isFinite(price) || price <= 0) return null;
+          const changePct = Number.isFinite(prev) && prev > 0 ? (price - prev) / prev * 100 : void 0;
+          return {
+            symbol: sym,
+            price,
+            high: Number.isFinite(Number(meta?.regularMarketDayHigh)) ? Number(meta?.regularMarketDayHigh) : void 0,
+            low: Number.isFinite(Number(meta?.regularMarketDayLow)) ? Number(meta?.regularMarketDayLow) : void 0,
+            changePct
+          };
+        })
+      );
+      for (const r of yahooResults) {
+        if (r.status === "fulfilled" && r.value) quotes.push(r.value);
+      }
+      if (quotes.length === 0) return false;
+      return this.applyExternalMarketQuotes(quotes, "Mercado en Vivo");
+    })().finally(() => {
+      this.inFlightPublicFallback = null;
+    });
+    this.inFlightPublicFallback = runner;
+    return runner;
   }
   setExternalCandles(symbol, timeframe, candles, dataSource) {
     if (candles.length === 0) return;
@@ -653,20 +689,24 @@ var MarketEngine = class {
       if (!Number.isFinite(q.price) || q.price <= 0) continue;
       const asset = this.assets.get(q.symbol);
       if (!asset) continue;
+      const prevSource = asset.dataSource;
       const nextPrice = Number(q.price.toFixed(asset.decimals));
       asset.price = nextPrice;
+      if (q.bid && q.bid > 0) asset.bid = Number(q.bid.toFixed(asset.decimals));
+      if (q.offer && q.offer > 0) asset.offer = Number(q.offer.toFixed(asset.decimals));
       asset.dataSource = dataSource;
       if (q.high && q.high > 0) asset.high24h = Number(q.high.toFixed(asset.decimals));
       if (q.low && q.low > 0) asset.low24h = Number(q.low.toFixed(asset.decimals));
       if (typeof q.changePct === "number" && Number.isFinite(q.changePct)) {
         asset.changePct = Number(q.changePct.toFixed(2));
+        asset.open24h = Number((nextPrice / (1 + asset.changePct / 100)).toFixed(asset.decimals));
       }
       const tfMap = this.candles.get(q.symbol);
       tfMap?.forEach((list) => {
         const tail = list[list.length - 1];
         if (!tail) return;
         const diffRatio = tail.close > 0 ? Math.abs(tail.close - nextPrice) / nextPrice : 0;
-        if (diffRatio > 0.08 && tail.close > 0) {
+        if ((prevSource === "Simulador" || diffRatio > 0.015) && tail.close > 0) {
           const factor = nextPrice / tail.close;
           for (const c of list) {
             c.open = Number((c.open * factor).toFixed(asset.decimals));
@@ -799,6 +839,247 @@ import os2 from "node:os";
 import path2 from "node:path";
 import crypto2 from "node:crypto";
 
+// src/lib/riskEngine.ts
+var DEFAULT_TRADING_RULES = {
+  scheduleEnabled: true,
+  startTime: "06:00",
+  endTime: "10:00",
+  timezone: "America/Santiago",
+  fixedDollarRuleEnabled: true,
+  fixedDollarTakeProfitUsd: 1,
+  fixedDollarStopLossUsd: 1,
+  secondStopLossEnabled: true,
+  tpActivationPct: 50,
+  tpTrailingDropPct: 10,
+  autoTradeEnabled: false,
+  autoTradeMinConfidence: 80,
+  autoTradeAmountUsd: 100,
+  autoTradeMaxPositions: 3,
+  autoTradeSideMode: "BOTH",
+  autoTradeScope: "FAVORITES",
+  autoTradeTargetExchangeId: "AUTO"
+};
+var DEFAULT_FAVORITE_SYMBOLS = ["EUR/USD", "GBP/USD", "USD/JPY", "XAU/USD"];
+function sanitizeTradingRules(partial) {
+  const base = DEFAULT_TRADING_RULES;
+  if (!partial) return { ...base };
+  const validTime = (val, fallback) => {
+    if (typeof val !== "string") return fallback;
+    const match = val.trim().match(/^(\d{1,2}):(\d{2})$/);
+    if (!match) return fallback;
+    const h = Number(match[1]);
+    const m = Number(match[2]);
+    if (h < 0 || h > 23 || m < 0 || m > 59) return fallback;
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+  };
+  let timezone = base.timezone;
+  if (typeof partial.timezone === "string" && partial.timezone.trim()) {
+    try {
+      new Intl.DateTimeFormat("en-GB", { timeZone: partial.timezone.trim() }).format(/* @__PURE__ */ new Date());
+      timezone = partial.timezone.trim();
+    } catch {
+      timezone = base.timezone;
+    }
+  }
+  const fixedTp = Number(partial.fixedDollarTakeProfitUsd);
+  const fixedSl = Number(partial.fixedDollarStopLossUsd);
+  const tpAct = Number(partial.tpActivationPct);
+  const tpDrop = Number(partial.tpTrailingDropPct);
+  const autoMinConf = Number(partial.autoTradeMinConfidence);
+  const autoAmt = Number(partial.autoTradeAmountUsd);
+  const autoMaxPos = Number(partial.autoTradeMaxPositions);
+  const sideMode = partial.autoTradeSideMode === "BUY_ONLY" || partial.autoTradeSideMode === "SELL_ONLY" || partial.autoTradeSideMode === "BOTH" ? partial.autoTradeSideMode : base.autoTradeSideMode;
+  const scope = partial.autoTradeScope === "ALL" || partial.autoTradeScope === "FAVORITES" ? partial.autoTradeScope : base.autoTradeScope;
+  const rawTarget = typeof partial.autoTradeTargetExchangeId === "string" && partial.autoTradeTargetExchangeId.trim() ? partial.autoTradeTargetExchangeId.trim().slice(0, 64) : base.autoTradeTargetExchangeId;
+  const targetExchangeId = rawTarget === "SIMULATOR" ? "AUTO" : rawTarget;
+  return {
+    scheduleEnabled: typeof partial.scheduleEnabled === "boolean" ? partial.scheduleEnabled : base.scheduleEnabled,
+    startTime: validTime(partial.startTime, base.startTime),
+    endTime: validTime(partial.endTime, base.endTime),
+    timezone,
+    fixedDollarRuleEnabled: typeof partial.fixedDollarRuleEnabled === "boolean" ? partial.fixedDollarRuleEnabled : base.fixedDollarRuleEnabled,
+    fixedDollarTakeProfitUsd: Number.isFinite(fixedTp) && fixedTp >= 0.1 && fixedTp <= 1e5 ? Number(fixedTp.toFixed(2)) : base.fixedDollarTakeProfitUsd,
+    fixedDollarStopLossUsd: Number.isFinite(fixedSl) && fixedSl >= 0.1 && fixedSl <= 1e5 ? Number(fixedSl.toFixed(2)) : base.fixedDollarStopLossUsd,
+    secondStopLossEnabled: typeof partial.secondStopLossEnabled === "boolean" ? partial.secondStopLossEnabled : base.secondStopLossEnabled,
+    tpActivationPct: Number.isFinite(tpAct) && tpAct >= 10 && tpAct <= 95 ? Number(tpAct.toFixed(1)) : base.tpActivationPct,
+    tpTrailingDropPct: Number.isFinite(tpDrop) && tpDrop >= 1 && tpDrop <= 80 ? Number(tpDrop.toFixed(1)) : base.tpTrailingDropPct,
+    autoTradeEnabled: typeof partial.autoTradeEnabled === "boolean" ? partial.autoTradeEnabled : base.autoTradeEnabled,
+    autoTradeMinConfidence: Number.isFinite(autoMinConf) && autoMinConf >= 60 && autoMinConf <= 99 ? Math.round(autoMinConf) : base.autoTradeMinConfidence,
+    autoTradeAmountUsd: Number.isFinite(autoAmt) && autoAmt >= 1 && autoAmt <= 1e5 ? Number(autoAmt.toFixed(2)) : base.autoTradeAmountUsd,
+    autoTradeMaxPositions: Number.isFinite(autoMaxPos) && autoMaxPos >= 1 && autoMaxPos <= 10 ? Math.round(autoMaxPos) : base.autoTradeMaxPositions,
+    autoTradeSideMode: sideMode,
+    autoTradeScope: scope,
+    autoTradeTargetExchangeId: targetExchangeId
+  };
+}
+function parseMinutes(hhmm) {
+  const [hStr, mStr] = hhmm.split(":");
+  return Number(hStr) * 60 + Number(mStr);
+}
+function evaluateTradingSchedule(rules, nowMs = Date.now()) {
+  const date = new Date(nowMs);
+  let hour = date.getHours();
+  let minute = date.getMinutes();
+  let second = date.getSeconds();
+  let tzUsed = rules.timezone;
+  try {
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: rules.timezone,
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false
+    }).formatToParts(date);
+    const getPart = (type) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+    hour = getPart("hour") % 24;
+    minute = getPart("minute");
+    second = getPart("second");
+  } catch {
+    tzUsed = "Local";
+  }
+  const nowMinutes = hour * 60 + minute;
+  const startMin = parseMinutes(rules.startTime);
+  const endMin = parseMinutes(rules.endTime);
+  let isWithinWindow = false;
+  if (startMin === endMin) {
+    isWithinWindow = true;
+  } else if (startMin < endMin) {
+    isWithinWindow = nowMinutes >= startMin && nowMinutes < endMin;
+  } else {
+    isWithinWindow = nowMinutes >= startMin || nowMinutes < endMin;
+  }
+  const currentTimeLabel = `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}:${String(second).padStart(2, "0")}`;
+  return {
+    scheduleEnabled: rules.scheduleEnabled,
+    isWithinWindow,
+    canOpenNewTrades: !rules.scheduleEnabled || isWithinWindow,
+    currentTimeLabel,
+    windowLabel: `${rules.startTime} - ${rules.endTime}`,
+    timezone: tzUsed
+  };
+}
+function evaluatePositionRiskGuard(pos, rules) {
+  const decimals = pos.decimals ?? 2;
+  const tpTargetUsdFallback = pos.fallbackTpTargetUsd ?? 20;
+  let hasPriceTp = false;
+  let tpDistance = 0;
+  let currentMove = 0;
+  let priceProgressPct = 0;
+  if (pos.takeProfit && pos.takeProfit > 0 && pos.entryPrice > 0) {
+    if (pos.side === "BUY" && pos.takeProfit > pos.entryPrice) {
+      hasPriceTp = true;
+      tpDistance = pos.takeProfit - pos.entryPrice;
+      currentMove = pos.currentPrice - pos.entryPrice;
+    } else if (pos.side === "SELL" && pos.takeProfit < pos.entryPrice) {
+      hasPriceTp = true;
+      tpDistance = pos.entryPrice - pos.takeProfit;
+      currentMove = pos.entryPrice - pos.currentPrice;
+    }
+  }
+  if (hasPriceTp && tpDistance > 0) {
+    priceProgressPct = currentMove / tpDistance * 100;
+  }
+  const dollarProgressPct = rules.fixedDollarRuleEnabled && rules.fixedDollarTakeProfitUsd > 0 ? pos.uplUsd / rules.fixedDollarTakeProfitUsd * 100 : 0;
+  const progressPct = rules.fixedDollarRuleEnabled ? Math.max(priceProgressPct, dollarProgressPct) : hasPriceTp && tpDistance > 0 ? priceProgressPct : tpTargetUsdFallback > 0 ? pos.uplUsd / tpTargetUsdFallback * 100 : 0;
+  const nextPeakUsd = Math.max(pos.prevPeakUsd ?? 0, pos.uplUsd, 0);
+  const nextPeakProgressPct = Math.max(pos.prevPeakProgressPct ?? 0, progressPct, 0);
+  const dropFactor = 1 - rules.tpTrailingDropPct / 100;
+  const secondSlArmed = rules.secondStopLossEnabled && nextPeakProgressPct >= rules.tpActivationPct;
+  const secondSlFloorUsd = secondSlArmed && nextPeakUsd > 0 ? Number((nextPeakUsd * dropFactor).toFixed(2)) : null;
+  let secondSlPrice = null;
+  if (secondSlArmed && hasPriceTp && tpDistance > 0) {
+    const lockedPct = nextPeakProgressPct * dropFactor;
+    const rawPrice = pos.side === "BUY" ? pos.entryPrice + tpDistance * (lockedPct / 100) : pos.entryPrice - tpDistance * (lockedPct / 100);
+    secondSlPrice = Number(rawPrice.toFixed(decimals));
+  }
+  if (rules.fixedDollarRuleEnabled) {
+    if (pos.uplUsd >= rules.fixedDollarTakeProfitUsd) {
+      return {
+        shouldClose: true,
+        triggerType: "FIXED_DOLLAR_TP",
+        reason: `Take-Profit programado ($${rules.fixedDollarTakeProfitUsd.toFixed(2)} USD) alcanzado en ${pos.symbol}: +$${pos.uplUsd.toFixed(2)} USD.`,
+        nextPeakUsd,
+        nextPeakProgressPct,
+        progressPct,
+        secondSlArmed,
+        secondSlFloorUsd,
+        secondSlPrice
+      };
+    }
+    if (pos.uplUsd <= -Math.abs(rules.fixedDollarStopLossUsd)) {
+      return {
+        shouldClose: true,
+        triggerType: "FIXED_DOLLAR_SL",
+        reason: `Stop-Loss programado (-$${Math.abs(rules.fixedDollarStopLossUsd).toFixed(2)} USD) ejecutado en ${pos.symbol}: $${pos.uplUsd.toFixed(2)} USD.`,
+        nextPeakUsd,
+        nextPeakProgressPct,
+        progressPct,
+        secondSlArmed,
+        secondSlFloorUsd,
+        secondSlPrice
+      };
+    }
+  }
+  if (pos.stopLoss && pos.stopLoss > 0) {
+    const hitSl = pos.side === "BUY" ? pos.currentPrice <= pos.stopLoss : pos.currentPrice >= pos.stopLoss;
+    if (hitSl) {
+      return {
+        shouldClose: true,
+        triggerType: "PRIMARY_SL",
+        reason: `Stop-Loss 1 ejecutado en ${pos.symbol} a $${pos.currentPrice.toFixed(decimals)}.`,
+        nextPeakUsd,
+        nextPeakProgressPct,
+        progressPct,
+        secondSlArmed,
+        secondSlFloorUsd,
+        secondSlPrice
+      };
+    }
+  }
+  if (hasPriceTp && priceProgressPct >= 100) {
+    return {
+      shouldClose: true,
+      triggerType: "PRIMARY_TP",
+      reason: `Take-Profit completo alcanzado en ${pos.symbol}: +$${pos.uplUsd.toFixed(2)} USD.`,
+      nextPeakUsd,
+      nextPeakProgressPct,
+      progressPct,
+      secondSlArmed,
+      secondSlFloorUsd,
+      secondSlPrice
+    };
+  }
+  if (secondSlArmed) {
+    const lockedProgressPct = nextPeakProgressPct * dropFactor;
+    const hitByUsd = secondSlFloorUsd !== null && nextPeakUsd > 0 && pos.uplUsd <= secondSlFloorUsd;
+    const hitByPrice = hasPriceTp && !rules.fixedDollarRuleEnabled && priceProgressPct <= lockedProgressPct;
+    if (hitByUsd || hitByPrice) {
+      return {
+        shouldClose: true,
+        triggerType: "SECOND_SL_TP",
+        reason: `Trailing Stop 50% ejecutado en ${pos.symbol}: asegur\xF3 +$${pos.uplUsd.toFixed(2)} USD tras alcanzar ${nextPeakProgressPct.toFixed(0)}% y retroceder ${rules.tpTrailingDropPct}%.`,
+        nextPeakUsd,
+        nextPeakProgressPct,
+        progressPct,
+        secondSlArmed,
+        secondSlFloorUsd,
+        secondSlPrice
+      };
+    }
+  }
+  return {
+    shouldClose: false,
+    triggerType: null,
+    reason: null,
+    nextPeakUsd,
+    nextPeakProgressPct,
+    progressPct,
+    secondSlArmed,
+    secondSlFloorUsd,
+    secondSlPrice
+  };
+}
+
 // server/security.ts
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -810,9 +1091,25 @@ function resolveWritableDataDir() {
   }
   return path.resolve(process.cwd(), ".data");
 }
+function deriveDeterministicServerlessSecret(purpose) {
+  const materials = [
+    process.env.APP_LOGIN_PASSWORD?.trim(),
+    process.env.APP_LOGIN_EMAIL?.trim(),
+    process.env.CAPITAL_API_PASSWORD?.trim(),
+    process.env.CAPITAL_API_KEY?.trim(),
+    process.env.GEMINI_API_KEY?.trim(),
+    process.env.VERCEL_PROJECT_ID?.trim()
+  ].filter((v) => Boolean(v));
+  if (materials.length === 0) return null;
+  return crypto.createHmac("sha256", materials.join("|")).update(`vertice-bursatil:${purpose}:v1`).digest("hex");
+}
 function loadOrCreateMasterSecret(envVarName, filename) {
   const fromEnv = process.env[envVarName]?.trim();
   if (fromEnv) return fromEnv;
+  if (process.env.VERCEL) {
+    const derived = deriveDeterministicServerlessSecret(envVarName);
+    if (derived) return derived;
+  }
   try {
     const dir = resolveWritableDataDir();
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -825,7 +1122,7 @@ function loadOrCreateMasterSecret(envVarName, filename) {
     fs.writeFileSync(filePath, generated, { encoding: "utf8", mode: 384 });
     return generated;
   } catch {
-    return crypto.randomBytes(32).toString("hex");
+    return deriveDeterministicServerlessSecret(envVarName) || crypto.randomBytes(32).toString("hex");
   }
 }
 var SESSION_SECRET = loadOrCreateMasterSecret("SESSION_SECRET", ".session-master.key");
@@ -977,15 +1274,86 @@ var STORE_PATH = path2.join(DATA_DIR, "vault-store.json");
 var VaultStore = class {
   constructor() {
     this.data = { users: {} };
+    this.lastDiskMtimeMs = 0;
     this.load();
+  }
+  normalizeUserIntegrity(user) {
+    let dirty = false;
+    const filteredExchanges = (user.exchanges || []).filter(
+      (ex) => ex.provider === "Capital.com"
+    );
+    if (filteredExchanges.length !== (user.exchanges || []).length) {
+      user.exchanges = filteredExchanges;
+      dirty = true;
+    }
+    if (typeof user.aiAnalysisEnabled !== "boolean") {
+      user.aiAnalysisEnabled = true;
+      dirty = true;
+    }
+    if (!Array.isArray(user.favoriteSymbols)) {
+      user.favoriteSymbols = [...DEFAULT_FAVORITE_SYMBOLS];
+      dirty = true;
+    }
+    if (user.refreshIntervalSec !== 2 && user.refreshIntervalSec !== 5) {
+      user.refreshIntervalSec = 2;
+      dirty = true;
+    }
+    const sanitizedRules = sanitizeTradingRules(user.tradingRules);
+    if (!user.tradingRules || JSON.stringify(user.tradingRules) !== JSON.stringify(sanitizedRules)) {
+      user.tradingRules = sanitizedRules;
+      dirty = true;
+    }
+    if (!user.positionPeaks || typeof user.positionPeaks !== "object") {
+      user.positionPeaks = {};
+      dirty = true;
+    }
+    if (user.cashBalance !== 0) {
+      user.cashBalance = 0;
+      dirty = true;
+    }
+    if (Array.isArray(user.positions) && user.positions.length > 0) {
+      user.positions = [];
+      dirty = true;
+    }
+    if (Array.isArray(user.transactions)) {
+      const cleanedTx = user.transactions.filter(
+        (tx) => tx.id !== "TX-9041" && tx.id !== "TX-9042" && !tx.exchange.includes("Simulador") && !tx.exchange.includes("B\xF3veda")
+      );
+      if (cleanedTx.length !== user.transactions.length) {
+        user.transactions = cleanedTx;
+        dirty = true;
+      }
+    }
+    return dirty;
+  }
+  syncFromDiskIfNewer() {
+    try {
+      if (!fs2.existsSync(STORE_PATH)) return;
+      const stat = fs2.statSync(STORE_PATH);
+      if (stat.mtimeMs > this.lastDiskMtimeMs) {
+        this.load();
+      }
+    } catch {
+    }
   }
   load() {
     try {
       if (fs2.existsSync(STORE_PATH)) {
+        const stat = fs2.statSync(STORE_PATH);
         const raw = fs2.readFileSync(STORE_PATH, "utf8");
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed.users === "object") {
           this.data = parsed;
+          this.lastDiskMtimeMs = stat.mtimeMs;
+          let dirty = false;
+          for (const user of Object.values(this.data.users)) {
+            if (this.normalizeUserIntegrity(user)) {
+              dirty = true;
+            }
+          }
+          if (dirty) {
+            this.save();
+          }
         }
       }
     } catch {
@@ -1000,6 +1368,11 @@ var VaultStore = class {
       const tmp = `${STORE_PATH}.tmp`;
       fs2.writeFileSync(tmp, JSON.stringify(this.data, null, 2), "utf8");
       fs2.renameSync(tmp, STORE_PATH);
+      try {
+        this.lastDiskMtimeMs = fs2.statSync(STORE_PATH).mtimeMs;
+      } catch {
+        this.lastDiskMtimeMs = Date.now();
+      }
     } catch {
     }
   }
@@ -1055,13 +1428,8 @@ var VaultStore = class {
   ensureDemoUser() {
     const existing = this.data.users["demo-vault"];
     if (existing) {
-      const hadFakeBinance = existing.exchanges.some(
-        (ex) => ex.id === "EX-1" && ex.maskedKey.startsWith("bnb_")
-      );
-      if (hadFakeBinance) {
-        existing.exchanges = existing.exchanges.filter((ex) => ex.id !== "EX-1");
-        this.save();
-      }
+      const changed = this.normalizeUserIntegrity(existing);
+      if (changed) this.save();
       this.syncEnvCapitalConnector(existing);
       return existing;
     }
@@ -1081,100 +1449,18 @@ var VaultStore = class {
       riskProfile: "Moderado",
       theme: "dark",
       autoSignalsEnabled: true,
-      cashBalance: 28450,
-      positions: [
-        {
-          symbol: "NVDA",
-          name: "NVIDIA Corp.",
-          category: "Acciones",
-          quantity: 45,
-          avgEntryPrice: 132.4,
-          stopLoss: 124,
-          takeProfit: 162,
-          exchangeSource: "Alpaca Markets",
-          updatedAt: now - 864e5 * 3
-        },
-        {
-          symbol: "BTC-USD",
-          name: "Bitcoin / USD",
-          category: "Cripto",
-          quantity: 0.18,
-          avgEntryPrice: 88200,
-          stopLoss: 84e3,
-          takeProfit: 102e3,
-          exchangeSource: "Binance Spot",
-          updatedAt: now - 864e5 * 2
-        },
-        {
-          symbol: "SPY",
-          name: "SPDR S&P 500 ETF",
-          category: "ETF",
-          quantity: 18,
-          avgEntryPrice: 576.5,
-          stopLoss: 555,
-          takeProfit: 625,
-          exchangeSource: "Interactive Brokers",
-          updatedAt: now - 864e5 * 5
-        }
-      ],
-      transactions: [
-        {
-          id: "TX-9041",
-          timestamp: now - 864e5 * 5,
-          symbol: "USD",
-          type: "DEP\xD3SITO",
-          orderType: "TRANSFER",
-          quantity: 1,
-          price: 55e3,
-          total: 55e3,
-          fee: 0,
-          exchange: "Transferencia Bancaria SPEI/ACH",
-          notes: "Fondeo inicial verificado en b\xF3veda"
-        },
-        {
-          id: "TX-9042",
-          timestamp: now - 864e5 * 5 + 36e5,
-          symbol: "SPY",
-          type: "COMPRA",
-          orderType: "LIMIT",
-          quantity: 18,
-          price: 576.5,
-          total: 10377,
-          fee: 2.5,
-          exchange: "Interactive Brokers",
-          notes: "Entrada n\xFAcleo \xEDndice S&P 500"
-        },
-        {
-          id: "TX-9043",
-          timestamp: now - 864e5 * 3,
-          symbol: "NVDA",
-          type: "COMPRA",
-          orderType: "LIMIT",
-          quantity: 45,
-          price: 132.4,
-          total: 5958,
-          fee: 1.95,
-          exchange: "Alpaca Markets",
-          notes: "Ruptura de EMA 20 con confirmaci\xF3n de volumen"
-        },
-        {
-          id: "TX-9044",
-          timestamp: now - 864e5 * 2,
-          symbol: "BTC-USD",
-          type: "COMPRA",
-          orderType: "MARKET",
-          quantity: 0.18,
-          price: 88200,
-          total: 15876,
-          fee: 15.88,
-          exchange: "Binance Spot",
-          notes: "Acumulaci\xF3n en soporte institucional"
-        }
-      ],
+      aiAnalysisEnabled: true,
+      favoriteSymbols: [...DEFAULT_FAVORITE_SYMBOLS],
+      refreshIntervalSec: 2,
+      tradingRules: { ...DEFAULT_TRADING_RULES },
+      positionPeaks: {},
+      cashBalance: 0,
+      positions: [],
+      transactions: [],
       alerts: [
         {
           id: "ALT-101",
-          symbol: "NVDA",
+          symbol: "EUR/USD",
           indicator: "RSI",
           operator: "BELOW",
           threshold: 35,
@@ -1185,10 +1471,10 @@ var VaultStore = class {
         },
         {
           id: "ALT-102",
-          symbol: "BTC-USD",
+          symbol: "XAU/USD",
           indicator: "PRICE",
           operator: "ABOVE",
-          threshold: 98e3,
+          threshold: 2760,
           active: true,
           triggeredCount: 0,
           createdAt: now - 432e5,
@@ -1198,27 +1484,14 @@ var VaultStore = class {
       notifications: [
         {
           id: "NOTIF-1",
-          title: "Sincronizaci\xF3n multi-dispositivo activa",
-          message: "Tu b\xF3veda est\xE1 sincronizada en tiempo real con cifrado de extremo a extremo.",
+          title: "Sincronizaci\xF3n Capital.com activa",
+          message: "Tu b\xF3veda opera sincronizada con Capital.com y protecci\xF3n de doble Stop-Loss.",
           severity: "info",
           createdAt: now - 12e5,
           read: false
         }
       ],
-      exchanges: [
-        {
-          id: "EX-2",
-          provider: "Alpaca",
-          label: "Alpaca Acciones EEUU",
-          mode: "Paper",
-          maskedKey: maskApiKey("PKALPACA7744112299"),
-          encryptedApiKey: encryptSecret("PKALPACA7744112299"),
-          encryptedApiSecret: encryptSecret("SKALPACA_demo_0000"),
-          status: "Verificado",
-          lastSyncAt: now - 36e5,
-          autoSync: true
-        }
-      ],
+      exchanges: [],
       devices: []
     };
     this.data.users[demo.userId] = demo;
@@ -1244,10 +1517,33 @@ var VaultStore = class {
     return Boolean(this.getEnvLoginConfig().password);
   }
   getOwnerUser() {
+    this.syncFromDiskIfNewer();
     const owner = this.data.users["owner-vault"] || Object.values(this.data.users).find((u) => u.isOwner === true);
     if (owner) {
+      if (this.normalizeUserIntegrity(owner)) {
+        this.save();
+      }
       this.syncEnvCapitalConnector(owner);
     }
+    return owner;
+  }
+  ensureEnvOwnerUser(emailHint) {
+    const envCfg = this.getEnvLoginConfig();
+    if (!envCfg.password) {
+      return void 0;
+    }
+    const existing = this.getOwnerUser();
+    if (existing) {
+      return existing;
+    }
+    const email = (envCfg.email || emailHint || "").trim().toLowerCase();
+    if (!email) {
+      return void 0;
+    }
+    const owner = this.buildStarterOwnerUser(email, "Portafolio Principal", null);
+    this.data.users[owner.userId] = owner;
+    this.syncEnvCapitalConnector(owner);
+    this.save();
     return owner;
   }
   isSetupRequired() {
@@ -1275,50 +1571,18 @@ var VaultStore = class {
       riskProfile: "Moderado",
       theme: "dark",
       autoSignalsEnabled: true,
-      cashBalance: 28450,
-      positions: [
-        {
-          symbol: "NVDA",
-          name: "NVIDIA Corp.",
-          category: "Acciones",
-          quantity: 45,
-          avgEntryPrice: 132.4,
-          stopLoss: 124,
-          takeProfit: 162,
-          exchangeSource: "Simulador Local",
-          updatedAt: now - 864e5 * 3
-        },
-        {
-          symbol: "BTC-USD",
-          name: "Bitcoin / USD",
-          category: "Cripto",
-          quantity: 0.18,
-          avgEntryPrice: 88200,
-          stopLoss: 84e3,
-          takeProfit: 102e3,
-          exchangeSource: "Simulador Local",
-          updatedAt: now - 864e5 * 2
-        }
-      ],
-      transactions: [
-        {
-          id: "TX-9041",
-          timestamp: now - 864e5 * 5,
-          symbol: "USD",
-          type: "DEP\xD3SITO",
-          orderType: "TRANSFER",
-          quantity: 1,
-          price: 55e3,
-          total: 55e3,
-          fee: 0,
-          exchange: "B\xF3veda Principal",
-          notes: "Fondeo inicial de cuenta privada"
-        }
-      ],
+      aiAnalysisEnabled: true,
+      favoriteSymbols: [...DEFAULT_FAVORITE_SYMBOLS],
+      refreshIntervalSec: 2,
+      tradingRules: { ...DEFAULT_TRADING_RULES },
+      positionPeaks: {},
+      cashBalance: 0,
+      positions: [],
+      transactions: [],
       alerts: [
         {
           id: "ALT-101",
-          symbol: "NVDA",
+          symbol: "EUR/USD",
           indicator: "RSI",
           operator: "BELOW",
           threshold: 35,
@@ -1331,8 +1595,8 @@ var VaultStore = class {
       notifications: [
         {
           id: "NOTIF-1",
-          title: "Acceso privado protegido activo",
-          message: "Tu terminal y conectores de broker est\xE1n resguardados bajo sesi\xF3n autenticada.",
+          title: "Acceso privado Capital.com protegido",
+          message: "Tu terminal opera con horario programado (06:00\u201310:00) y doble Stop-Loss activo.",
           severity: "success",
           createdAt: now - 6e5,
           read: false
@@ -1432,16 +1696,24 @@ var VaultStore = class {
     return { ok: true };
   }
   getUserById(userId) {
+    this.syncFromDiskIfNewer();
     const user = this.data.users[userId];
     if (user) {
+      if (this.normalizeUserIntegrity(user)) {
+        this.save();
+      }
       this.syncEnvCapitalConnector(user);
     }
     return user;
   }
   getUserByEmail(email) {
+    this.syncFromDiskIfNewer();
     const normalized = email.trim().toLowerCase();
     const user = Object.values(this.data.users).find((u) => u.email.toLowerCase() === normalized);
     if (user) {
+      if (this.normalizeUserIntegrity(user)) {
+        this.save();
+      }
       this.syncEnvCapitalConnector(user);
     }
     return user;
@@ -1464,23 +1736,14 @@ var VaultStore = class {
       riskProfile: "Moderado",
       theme: "dark",
       autoSignalsEnabled: true,
-      cashBalance: 1e4,
+      aiAnalysisEnabled: true,
+      favoriteSymbols: [...DEFAULT_FAVORITE_SYMBOLS],
+      refreshIntervalSec: 2,
+      tradingRules: { ...DEFAULT_TRADING_RULES },
+      positionPeaks: {},
+      cashBalance: 0,
       positions: [],
-      transactions: [
-        {
-          id: `TX-${Math.floor(1e3 + Math.random() * 9e3)}`,
-          timestamp: now,
-          symbol: "USD",
-          type: "DEP\xD3SITO",
-          orderType: "TRANSFER",
-          quantity: 1,
-          price: 1e4,
-          total: 1e4,
-          fee: 0,
-          exchange: "B\xF3veda Inicial",
-          notes: "Capital inicial de cuenta personal"
-        }
-      ],
+      transactions: [],
       alerts: [],
       notifications: [
         {
@@ -1573,6 +1836,7 @@ var VaultStore = class {
     return { connection: ex, apiKey, apiSecret, identifier };
   }
   toPublicWorkspace(user) {
+    const cleanRules = sanitizeTradingRules(user.tradingRules);
     return {
       user: {
         userId: user.userId,
@@ -1590,25 +1854,27 @@ var VaultStore = class {
         vaultLocked: user.vaultLocked,
         riskProfile: user.riskProfile,
         theme: user.theme,
-        autoSignalsEnabled: user.autoSignalsEnabled ?? true
+        autoSignalsEnabled: user.autoSignalsEnabled ?? true,
+        aiAnalysisEnabled: user.aiAnalysisEnabled ?? true,
+        favoriteSymbols: Array.isArray(user.favoriteSymbols) ? user.favoriteSymbols : [...DEFAULT_FAVORITE_SYMBOLS],
+        refreshIntervalSec: user.refreshIntervalSec === 5 ? 5 : 2,
+        tradingRules: cleanRules
       },
       cashBalance: Number(user.cashBalance.toFixed(2)),
       positions: user.positions,
       transactions: user.transactions,
       alerts: user.alerts,
       notifications: user.notifications,
-      exchanges: user.exchanges.map(
-        ({ id, provider, label, mode, maskedKey, status, lastSyncAt, autoSync }) => ({
-          id,
-          provider,
-          label,
-          mode,
-          maskedKey,
-          status,
-          lastSyncAt,
-          autoSync
-        })
-      ),
+      exchanges: user.exchanges.filter((ex) => ex.provider === "Capital.com").map(({ id, provider, label, mode, maskedKey, status, lastSyncAt, autoSync }) => ({
+        id,
+        provider,
+        label,
+        mode,
+        maskedKey,
+        status,
+        lastSyncAt,
+        autoSync
+      })),
       devices: user.devices
     };
   }
@@ -1696,223 +1962,176 @@ function evaluateAlertCondition(alert, asset, candles) {
   return { triggered: false };
 }
 
-// server/binance.ts
-import crypto3 from "node:crypto";
-var SYMBOL_MAP = {
-  "BTC-USD": "BTCUSDT",
-  "ETH-USD": "ETHUSDT",
-  "SOL-USD": "SOLUSDT",
-  "BNB-USD": "BNBUSDT"
-};
-var TIMEFRAME_MAP = {
-  "1m": "1m",
-  "5m": "5m",
-  "15m": "15m",
-  "1H": "1h",
-  "1D": "1d"
-};
-function getBinanceBaseUrl(mode) {
-  return mode === "Live" ? "https://api.binance.com" : "https://testnet.binance.vision";
+// server/metaAi.ts
+var DEFAULT_META_BASE_URL = "https://api.llama.com/compat/v1";
+var DEFAULT_META_MODEL = "Llama-4-Maverick-17B-128E-Instruct-FP8";
+var FALLBACK_META_MODEL = "Llama-3.3-70B-Instruct";
+function getMetaApiConfig() {
+  const apiKey = process.env.META_API_KEY?.trim() || process.env.LLAMA_API_KEY?.trim() || "";
+  if (!apiKey || apiKey === "MY_META_API_KEY" || apiKey === "MY_LLAMA_API_KEY") {
+    return null;
+  }
+  const rawBase = process.env.META_API_BASE_URL?.trim() || DEFAULT_META_BASE_URL;
+  const baseUrl = rawBase.replace(/\/+$/, "");
+  const model = process.env.META_LLAMA_MODEL?.trim() || DEFAULT_META_MODEL;
+  return { apiKey, baseUrl, model };
 }
-function mapSymbolToBinance(symbol) {
-  return SYMBOL_MAP[symbol] ?? null;
-}
-function mapTimeframeToBinance(tf) {
-  return TIMEFRAME_MAP[tf] ?? "1h";
-}
-function signBinanceQuery(params, apiSecret) {
-  const search = new URLSearchParams();
-  for (const [key, val] of Object.entries(params)) {
-    if (val !== void 0 && val !== "") {
-      search.append(key, String(val));
+function extractTextFromMetaResponse(payload) {
+  if (!payload || typeof payload !== "object") return "";
+  const data = payload;
+  if (Array.isArray(data.choices) && data.choices.length > 0) {
+    const first = data.choices[0];
+    const msg = first?.message;
+    if (typeof msg?.content === "string") {
+      return msg.content;
+    }
+    if (Array.isArray(msg?.content)) {
+      return msg.content.map((part) => {
+        if (typeof part === "string") return part;
+        if (part && typeof part === "object" && typeof part.text === "string") {
+          return part.text;
+        }
+        return "";
+      }).join("");
     }
   }
-  const query = search.toString();
-  const signature = crypto3.createHmac("sha256", apiSecret).update(query).digest("hex");
-  return `${query}&signature=${signature}`;
-}
-function parseBinanceKlines(raw) {
-  if (!Array.isArray(raw)) return [];
-  const candles = [];
-  for (const row of raw) {
-    if (!Array.isArray(row) || row.length < 6) continue;
-    const time = Number(row[0]);
-    const open = Number(row[1]);
-    const high = Number(row[2]);
-    const low = Number(row[3]);
-    const close = Number(row[4]);
-    const volume = Number(row[5]);
-    if (Number.isFinite(time) && Number.isFinite(open) && Number.isFinite(high) && Number.isFinite(low) && Number.isFinite(close)) {
-      candles.push({ time, open, high, low, close, volume: Number.isFinite(volume) ? volume : 0 });
+  if (data.completion_message && typeof data.completion_message === "object") {
+    const comp = data.completion_message;
+    if (typeof comp.content === "string") return comp.content;
+    if (comp.content && typeof comp.content === "object") {
+      const textVal = comp.content.text;
+      if (typeof textVal === "string") return textVal;
     }
   }
-  return candles;
+  return "";
 }
-function parseBinanceBalances(rawAccount) {
-  const balances = rawAccount?.balances;
-  if (!Array.isArray(balances)) return [];
-  const major = /* @__PURE__ */ new Set(["USDT", "BTC", "ETH", "BNB", "SOL", "BUSD", "USDC"]);
-  return balances.map((b) => ({
-    asset: String(b.asset),
-    free: Number(b.free),
-    locked: Number(b.locked)
-  })).filter((b) => (b.free > 0 || b.locked > 0 || major.has(b.asset)) && Number.isFinite(b.free)).sort((a, b) => {
-    const aActive = a.free + a.locked > 0 ? 1 : 0;
-    const bActive = b.free + b.locked > 0 ? 1 : 0;
-    if (aActive !== bActive) return bActive - aActive;
-    return a.asset.localeCompare(b.asset);
-  });
+function decodeXmlEntities(text) {
+  return text.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&#x27;/g, "'").trim();
 }
-async function binanceRequest(mode, path4, options = {}) {
-  const baseUrl = getBinanceBaseUrl(mode);
-  const method = options.method ?? "GET";
-  const params = { ...options.params || {} };
-  let queryString = "";
-  if (options.signed) {
-    if (!options.apiKey || !options.apiSecret) {
-      throw new Error("Faltan API Key o API Secret de Binance.");
+function parseGoogleNewsRss(xml, limit = 6) {
+  const items = [];
+  const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
+  let match;
+  while ((match = itemRegex.exec(xml)) !== null && items.length < limit) {
+    const block = match[1];
+    const titleMatch = /<title>([\s\S]*?)<\/title>/i.exec(block);
+    const linkMatch = /<link>([\s\S]*?)<\/link>/i.exec(block);
+    const pubMatch = /<pubDate>([\s\S]*?)<\/pubDate>/i.exec(block);
+    const title = titleMatch ? decodeXmlEntities(titleMatch[1]) : "";
+    const uri = linkMatch ? decodeXmlEntities(linkMatch[1]) : "";
+    const pubDate = pubMatch ? decodeXmlEntities(pubMatch[1]) : void 0;
+    if (title && uri.startsWith("http")) {
+      items.push({ title, uri, pubDate });
     }
-    params.timestamp = Date.now();
-    params.recvWindow = 1e4;
-    queryString = signBinanceQuery(params, options.apiSecret);
-  } else {
-    const search = new URLSearchParams();
-    for (const [k, v] of Object.entries(params)) {
-      if (v !== void 0 && v !== "") search.append(k, String(v));
-    }
-    queryString = search.toString();
   }
-  const url = `${baseUrl}${path4}${queryString ? `?${queryString}` : ""}`;
+  return items;
+}
+function buildCurrencySearchQuery(symbol, assetName) {
+  const upper = symbol.toUpperCase();
+  if (upper === "EUR/USD") return "EUR/USD Euro Dollar ECB Federal Reserve forex";
+  if (upper === "GBP/USD") return "GBP/USD British Pound Bank of England forex";
+  if (upper === "USD/JPY") return "USD/JPY Japanese Yen Bank of Japan forex";
+  if (upper === "XAU/USD") return "Gold price XAU USD inflation Federal Reserve";
+  if (upper === "BTC-USD") return "Bitcoin BTC USD crypto market news";
+  if (upper === "ETH-USD") return "Ethereum ETH USD crypto news";
+  if (upper === "SOL-USD") return "Solana SOL crypto market news";
+  return `${symbol} ${assetName} market financial news`;
+}
+async function fetchLiveCurrencyNews(symbol, assetName, limit = 5) {
+  const query = buildCurrencySearchQuery(symbol, assetName);
+  const url = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=es-419&gl=US&ceid=US:es-419`;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 7e3);
+  const timer = setTimeout(() => controller.abort(), 2800);
   try {
-    const headers = {};
-    if (options.apiKey) {
-      headers["X-MBX-APIKEY"] = options.apiKey;
-    }
     const res = await fetch(url, {
-      method,
-      headers,
-      signal: controller.signal
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (compatible; VerticeBursatil/1.0)",
+        Accept: "application/rss+xml, application/xml, text/xml"
+      }
     });
-    const text = await res.text();
-    let parsed = {};
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = { msg: text };
-    }
     if (!res.ok) {
-      const errObj = parsed;
-      const detail = errObj.msg || `HTTP ${res.status}`;
-      throw new Error(
-        `Binance ${mode === "Paper" ? "Testnet" : "Live"} rechaz\xF3 la solicitud (${errObj.code ?? res.status}): ${detail}`
-      );
+      return { headlines: [], sources: [] };
     }
-    return parsed;
-  } catch (err) {
-    if (err instanceof Error && err.name === "AbortError") {
-      throw new Error(`Tiempo de espera agotado conectando con Binance ${mode === "Paper" ? "Testnet" : "Live"}.`);
-    }
-    throw err;
+    const xml = await res.text();
+    const headlines = parseGoogleNewsRss(xml, limit);
+    const sources = headlines.map((h) => ({
+      title: h.title.slice(0, 120),
+      uri: h.uri
+    }));
+    return { headlines, sources };
+  } catch {
+    return { headlines: [], sources: [] };
   } finally {
     clearTimeout(timer);
   }
 }
-async function fetchBinanceKlines(appSymbol, timeframe, mode = "Paper", limit = 160) {
-  const binanceSymbol = mapSymbolToBinance(appSymbol);
-  if (!binanceSymbol) return [];
-  const raw = await binanceRequest(mode, "/api/v3/klines", {
-    params: {
-      symbol: binanceSymbol,
-      interval: mapTimeframeToBinance(timeframe),
-      limit
+async function callMetaLlamaChat(params) {
+  const startedAt = Date.now();
+  const modelsToTry = params.config.model === FALLBACK_META_MODEL ? [params.config.model] : [params.config.model, FALLBACK_META_MODEL];
+  let lastError = null;
+  for (let i = 0; i < modelsToTry.length; i++) {
+    const modelName = modelsToTry[i];
+    const endpoint = `${params.config.baseUrl}/chat/completions`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 14e3);
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST",
+        signal: controller.signal,
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${params.config.apiKey}`
+        },
+        body: JSON.stringify({
+          model: modelName,
+          messages: [
+            { role: "system", content: params.systemInstruction },
+            { role: "user", content: params.prompt }
+          ],
+          temperature: params.temperature ?? 0.2,
+          max_tokens: params.maxTokens ?? 1100,
+          response_format: { type: "json_object" }
+        })
+      });
+      const rawText = await response.text();
+      let jsonBody = null;
+      try {
+        jsonBody = JSON.parse(rawText);
+      } catch {
+      }
+      if (!response.ok) {
+        const errMsg = jsonBody?.error && typeof jsonBody.error === "object" ? String(jsonBody.error.message || rawText) : typeof jsonBody?.error === "string" ? String(jsonBody.error) : rawText || `HTTP ${response.status}`;
+        const isModelMissing = response.status === 404 || errMsg.toLowerCase().includes("model") || errMsg.toLowerCase().includes("not found");
+        if (isModelMissing && i < modelsToTry.length - 1) {
+          lastError = new Error(errMsg);
+          continue;
+        }
+        throw new Error(`Meta API (${response.status}): ${errMsg.slice(0, 220)}`);
+      }
+      const text = extractTextFromMetaResponse(jsonBody);
+      if (!text.trim()) {
+        throw new Error("La API de Meta devolvi\xF3 una respuesta vac\xEDa.");
+      }
+      return {
+        text,
+        modelUsed: modelName,
+        latencyMs: Date.now() - startedAt
+      };
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") {
+        lastError = new Error("Tiempo de espera agotado al consultar la API de Meta.");
+      } else {
+        lastError = err instanceof Error ? err : new Error("Error consultando la API de Meta.");
+      }
+      if (i === modelsToTry.length - 1) {
+        throw lastError;
+      }
+    } finally {
+      clearTimeout(timer);
     }
-  });
-  return parseBinanceKlines(raw);
-}
-async function fetchBinanceAccountBalances(apiKey, apiSecret, mode) {
-  const raw = await binanceRequest(mode, "/api/v3/account", {
-    method: "GET",
-    apiKey,
-    apiSecret,
-    signed: true
-  });
-  return parseBinanceBalances(raw);
-}
-async function placeBinanceSpotOrder(input) {
-  const binanceSymbol = mapSymbolToBinance(input.appSymbol);
-  if (!binanceSymbol) {
-    throw new Error(`El activo ${input.appSymbol} no es un par Spot de Binance.`);
   }
-  const binanceType = input.orderType === "LIMIT" ? "LIMIT" : "MARKET";
-  const params = {
-    symbol: binanceSymbol,
-    side: input.side,
-    type: binanceType,
-    quantity: Number(input.quantity.toFixed(6))
-  };
-  if (binanceType === "LIMIT") {
-    if (!input.limitPrice || input.limitPrice <= 0) {
-      throw new Error("Ingresa un precio l\xEDmite v\xE1lido para la orden en Binance.");
-    }
-    params.timeInForce = "GTC";
-    params.price = Number(input.limitPrice.toFixed(2));
-  }
-  const res = await binanceRequest(input.mode, "/api/v3/order", {
-    method: "POST",
-    apiKey: input.apiKey,
-    apiSecret: input.apiSecret,
-    params,
-    signed: true
-  });
-  const executedQty = Number(res.executedQty) || 0;
-  const quoteQty = Number(res.cummulativeQuoteQty) || 0;
-  const avgPrice = executedQty > 0 && quoteQty > 0 ? quoteQty / executedQty : Number(res.price) || input.limitPrice || 0;
-  return {
-    orderId: res.orderId,
-    symbol: res.symbol,
-    status: res.status,
-    side: res.side,
-    type: res.type,
-    executedQty,
-    cummulativeQuoteQty: quoteQty,
-    avgPrice
-  };
-}
-async function fetchBinanceOpenOrders(apiKey, apiSecret, mode, appSymbol) {
-  const binanceSymbol = appSymbol ? mapSymbolToBinance(appSymbol) ?? void 0 : void 0;
-  const raw = await binanceRequest(mode, "/api/v3/openOrders", {
-    method: "GET",
-    apiKey,
-    apiSecret,
-    params: binanceSymbol ? { symbol: binanceSymbol } : {},
-    signed: true
-  });
-  if (!Array.isArray(raw)) return [];
-  return raw.map((o) => ({
-    orderId: o.orderId,
-    symbol: o.symbol,
-    side: o.side,
-    type: o.type,
-    price: Number(o.price),
-    origQty: Number(o.origQty),
-    executedQty: Number(o.executedQty),
-    status: o.status,
-    time: o.time
-  }));
-}
-async function cancelBinanceSpotOrder(apiKey, apiSecret, mode, binanceSymbol, orderId) {
-  await binanceRequest(mode, "/api/v3/order", {
-    method: "DELETE",
-    apiKey,
-    apiSecret,
-    params: {
-      symbol: binanceSymbol,
-      orderId
-    },
-    signed: true
-  });
+  throw lastError || new Error("No se pudo obtener respuesta de Meta API.");
 }
 
 // server/capital.ts
@@ -1928,6 +2147,8 @@ var EPIC_MAP = {
   "SOL-USD": "SOLUSD",
   "BNB-USD": "BNBUSD",
   "EUR/USD": "EURUSD",
+  "GBP/USD": "GBPUSD",
+  "USD/JPY": "USDJPY",
   "XAU/USD": "GOLD"
 };
 var RESOLUTION_MAP = {
@@ -2003,6 +2224,27 @@ function parseCapitalMarketsQuotes(raw) {
     });
   }
   return out;
+}
+function parseCapitalSingleMarketQuote(epic, raw) {
+  const data = raw;
+  const resolvedEpic = String(data?.instrument?.epic || epic || "");
+  const symbol = REVERSE_EPIC_MAP[resolvedEpic];
+  const bid = Number(data?.snapshot?.bid);
+  const offer = Number(data?.snapshot?.offer);
+  if (!symbol || !Number.isFinite(bid) || !Number.isFinite(offer) || bid <= 0 || offer <= 0) {
+    return null;
+  }
+  return {
+    symbol,
+    epic: resolvedEpic,
+    bid,
+    offer,
+    mid: (bid + offer) / 2,
+    high: Number.isFinite(Number(data.snapshot?.high)) ? Number(data.snapshot?.high) : void 0,
+    low: Number.isFinite(Number(data.snapshot?.low)) ? Number(data.snapshot?.low) : void 0,
+    changePct: Number.isFinite(Number(data.snapshot?.percentageChange)) ? Number(data.snapshot?.percentageChange) : void 0,
+    marketStatus: data.snapshot?.marketStatus
+  };
 }
 function normalizeCapitalOrderLevels(params) {
   const { side, referencePrice, minStopDistance, stopLoss, takeProfit, decimals = 2 } = params;
@@ -2252,9 +2494,33 @@ async function fetchCapitalPrices(creds, appSymbol, timeframe, max = 160) {
   return parseCapitalPrices(raw);
 }
 async function fetchCapitalMarketsQuotes(creds) {
-  const epics = Object.values(EPIC_MAP).join(",");
-  const raw = await capitalRequest(creds, `/api/v1/markets?epics=${encodeURIComponent(epics)}`);
-  return parseCapitalMarketsQuotes(raw);
+  const allEpics = Object.values(EPIC_MAP);
+  const byEpic = /* @__PURE__ */ new Map();
+  try {
+    const raw = await capitalRequest(
+      creds,
+      `/api/v1/markets?epics=${encodeURIComponent(allEpics.join(","))}`
+    );
+    for (const q of parseCapitalMarketsQuotes(raw)) {
+      byEpic.set(q.epic, q);
+    }
+  } catch {
+  }
+  const missingEpics = allEpics.filter((epic) => !byEpic.has(epic));
+  if (missingEpics.length > 0) {
+    const settled = await Promise.allSettled(
+      missingEpics.map(async (epic) => {
+        const raw = await capitalRequest(creds, `/api/v1/markets/${encodeURIComponent(epic)}`);
+        return parseCapitalSingleMarketQuote(epic, raw);
+      })
+    );
+    for (const res of settled) {
+      if (res.status === "fulfilled" && res.value) {
+        byEpic.set(res.value.epic, res.value);
+      }
+    }
+  }
+  return Array.from(byEpic.values());
 }
 async function placeCapitalOrder(creds, input) {
   const epic = mapSymbolToCapitalEpic(input.appSymbol);
@@ -2265,7 +2531,7 @@ async function placeCapitalOrder(creds, input) {
   let liveOffer = 0;
   let minDist = 0;
   let minDealSize = 0;
-  let decimals = input.appSymbol === "EUR/USD" ? 4 : 2;
+  let decimals = input.appSymbol === "EUR/USD" || input.appSymbol === "GBP/USD" ? 4 : input.appSymbol === "USD/JPY" ? 3 : 2;
   let marketStatus = "TRADEABLE";
   try {
     const info = await capitalRequest(
@@ -2356,6 +2622,11 @@ async function placeCapitalOrder(creds, input) {
 }
 async function closeCapitalPosition(creds, dealId) {
   await capitalRequest(creds, `/api/v1/positions/${encodeURIComponent(dealId)}`, {
+    method: "DELETE"
+  });
+}
+async function cancelCapitalWorkingOrder(creds, dealId) {
+  await capitalRequest(creds, `/api/v1/workingorders/${encodeURIComponent(dealId)}`, {
     method: "DELETE"
   });
 }
@@ -2680,6 +2951,253 @@ function evaluateExitSignal(strategy, i, closes, ema20, ema50, rsi14, macd, boll
   return false;
 }
 
+// src/lib/autoTrader.ts
+var ALL_AUTO_TRADE_TIMEFRAMES = ["1m", "5m", "15m", "1H", "1D"];
+var TIMEFRAME_WEIGHTS = {
+  "1m": 0.9,
+  "5m": 1.1,
+  "15m": 1.35,
+  "1H": 1.5,
+  "1D": 1.05
+};
+function invertCandlesForShortBacktest(candles) {
+  if (candles.length === 0) return [];
+  const anchor = candles[0].close || 1;
+  return candles.map((c) => {
+    const mirror = (p) => Math.max(1e-4, anchor * 2 - p);
+    const open = mirror(c.open);
+    const close = mirror(c.close);
+    const high = Math.max(open, close, mirror(c.low));
+    const low = Math.min(open, close, mirror(c.high));
+    return {
+      time: c.time,
+      open,
+      high,
+      low,
+      close,
+      volume: c.volume
+    };
+  });
+}
+function analyzeAssetAllChartsForAutoTrade({
+  asset,
+  candlesByTimeframe,
+  minConfidence = 80,
+  aiVerdict,
+  evaluatedAt = Date.now()
+}) {
+  const timeframeActions = {
+    "1m": "MANTENER",
+    "5m": "MANTENER",
+    "15m": "MANTENER",
+    "1H": "MANTENER",
+    "1D": "MANTENER"
+  };
+  let weightedScore = 0;
+  let totalWeight = 0;
+  let buyCount = 0;
+  let sellCount = 0;
+  let buyWeightedConf = 0;
+  let buyWeightTotal = 0;
+  let sellWeightedConf = 0;
+  let sellWeightTotal = 0;
+  let primarySnap = computeTechnicalSnapshot(candlesByTimeframe["15m"] ?? candlesByTimeframe["1H"] ?? []);
+  for (const tf of ALL_AUTO_TRADE_TIMEFRAMES) {
+    const tfCandles = candlesByTimeframe[tf] ?? [];
+    if (tfCandles.length < 20) continue;
+    const snap = computeTechnicalSnapshot(tfCandles);
+    if (tf === "15m" || tf === "1H" && primarySnap.price === 0) {
+      primarySnap = snap;
+    }
+    let effectiveAction = snap.action;
+    let effectiveConf = snap.confidence;
+    if (effectiveAction === "MANTENER" && snap.ema20 !== null && snap.ema50 !== null) {
+      if (snap.ema20 > snap.ema50 && snap.price > snap.ema20 && (snap.macdHistogram ?? 0) >= 0) {
+        effectiveAction = "COMPRAR";
+        effectiveConf = Math.max(effectiveConf, 72);
+      } else if (snap.ema20 < snap.ema50 && snap.price < snap.ema20 && (snap.macdHistogram ?? 0) <= 0) {
+        effectiveAction = "VENDER";
+        effectiveConf = Math.max(effectiveConf, 72);
+      }
+    }
+    timeframeActions[tf] = effectiveAction;
+    const w = TIMEFRAME_WEIGHTS[tf];
+    totalWeight += w;
+    if (effectiveAction === "COMPRAR") {
+      buyCount += 1;
+      weightedScore += w * (effectiveConf / 100);
+      buyWeightedConf += effectiveConf * w;
+      buyWeightTotal += w;
+    } else if (effectiveAction === "VENDER") {
+      sellCount += 1;
+      weightedScore -= w * (effectiveConf / 100);
+      sellWeightedConf += effectiveConf * w;
+      sellWeightTotal += w;
+    }
+  }
+  let action = "ESPERAR";
+  let alignedTimeframes = 0;
+  let oppositeCount = 0;
+  let baseConfidence = 50;
+  if (buyCount > sellCount && weightedScore > 0.15 && buyWeightTotal > 0) {
+    action = "COMPRAR";
+    alignedTimeframes = buyCount;
+    oppositeCount = sellCount;
+    baseConfidence = buyWeightedConf / buyWeightTotal;
+  } else if (sellCount > buyCount && weightedScore < -0.15 && sellWeightTotal > 0) {
+    action = "VENDER";
+    alignedTimeframes = sellCount;
+    oppositeCount = buyCount;
+    baseConfidence = sellWeightedConf / sellWeightTotal;
+  } else {
+    baseConfidence = totalWeight > 0 ? 52 : 45;
+  }
+  const histCandles = (candlesByTimeframe["15m"] && candlesByTimeframe["15m"].length >= 40 ? candlesByTimeframe["15m"] : void 0) || (candlesByTimeframe["1H"] && candlesByTimeframe["1H"].length >= 40 ? candlesByTimeframe["1H"] : void 0) || candlesByTimeframe["5m"] || candlesByTimeframe["1D"] || candlesByTimeframe["1m"] || [];
+  let historicalWinRatePct = 50;
+  let historicalTrades = 0;
+  let profitFactor = 1;
+  if (histCandles.length >= 40) {
+    const isCrypto = asset.category === "Cripto";
+    const slPct = isCrypto ? 1 : 0.5;
+    const tpPct = isCrypto ? 2 : 1;
+    const btSeries = action === "VENDER" ? invertCandlesForShortBacktest(histCandles) : histCandles;
+    const btEma = runBacktest(btSeries, {
+      symbol: asset.symbol,
+      timeframe: "15m",
+      strategy: "ema_crossover",
+      initialCapital: 1e4,
+      positionSizePct: 25,
+      stopLossPct: slPct,
+      takeProfitPct: tpPct,
+      commissionPct: 0.08,
+      candleCount: btSeries.length
+    });
+    const btMacd = runBacktest(btSeries, {
+      symbol: asset.symbol,
+      timeframe: "15m",
+      strategy: "macd_trend",
+      initialCapital: 1e4,
+      positionSizePct: 25,
+      stopLossPct: slPct,
+      takeProfitPct: tpPct,
+      commissionPct: 0.08,
+      candleCount: btSeries.length
+    });
+    const chosen = btEma.winRatePct >= btMacd.winRatePct && btEma.totalTrades > 0 ? btEma : btMacd;
+    historicalTrades = chosen.totalTrades;
+    if (chosen.totalTrades > 0) {
+      historicalWinRatePct = Number(chosen.winRatePct.toFixed(1));
+      profitFactor = Number(chosen.profitFactor.toFixed(2));
+    }
+  }
+  let histReturnPct = 0;
+  let recentDirectionalRatio = 0.5;
+  if (histCandles.length >= 16) {
+    const slice = histCandles.slice(-24);
+    const startClose = slice[0].close;
+    const endClose = slice[slice.length - 1].close;
+    if (startClose > 0) {
+      histReturnPct = (endClose - startClose) / startClose * 100;
+    }
+    let upBars = 0;
+    let downBars = 0;
+    for (const c of slice.slice(-12)) {
+      if (c.close >= c.open) upBars += 1;
+      else downBars += 1;
+    }
+    recentDirectionalRatio = action === "VENDER" ? downBars / 12 : upBars / 12;
+  }
+  let confidence = baseConfidence;
+  const reasons = [];
+  if (action !== "ESPERAR") {
+    if (alignedTimeframes >= 5) {
+      confidence += 12;
+      reasons.push("Confluencia total 5/5 gr\xE1ficos (1m, 5m, 15m, 1H, 1D).");
+    } else if (alignedTimeframes === 4) {
+      confidence += 7;
+      reasons.push("Fuerte confluencia en 4/5 gr\xE1ficos analizados.");
+    } else if (alignedTimeframes === 3) {
+      confidence += 3;
+      reasons.push("Confluencia moderada en 3/5 gr\xE1ficos.");
+    } else {
+      confidence -= 12;
+      reasons.push(`Baja confluencia (${alignedTimeframes}/5 gr\xE1ficos).`);
+    }
+    if (oppositeCount > 0) {
+      confidence -= oppositeCount * 9;
+      reasons.push(`${oppositeCount} gr\xE1fico(s) muestran se\xF1al contraria.`);
+    }
+    if (historicalTrades >= 2) {
+      if (historicalWinRatePct >= 55 && profitFactor >= 1.2) {
+        confidence += 5;
+        reasons.push(
+          `Historial del gr\xE1fico favorable (${historicalWinRatePct}% aciertos \xB7 PF ${profitFactor}).`
+        );
+      } else if (historicalWinRatePct < 35 && profitFactor < 0.85) {
+        confidence -= 5;
+        reasons.push(`Historial reciente d\xE9bil (${historicalWinRatePct}% aciertos).`);
+      } else {
+        reasons.push(`Historial evaluado (${historicalWinRatePct}% aciertos en ${historicalTrades} ops).`);
+      }
+    }
+    const histAligned = action === "COMPRAR" && histReturnPct > 0.03 || action === "VENDER" && histReturnPct < -0.03;
+    const histOpposed = action === "COMPRAR" && histReturnPct < -0.15 || action === "VENDER" && histReturnPct > 0.15;
+    if (histAligned && recentDirectionalRatio >= 0.55) {
+      confidence += 4;
+      reasons.push("Historial reciente de velas confirma la tendencia.");
+    } else if (histOpposed) {
+      confidence -= 7;
+    }
+    if (aiVerdict) {
+      if (aiVerdict.action === action && aiVerdict.confidence >= 70) {
+        confidence += 4;
+        reasons.push(`IA + Noticias confirman ${action} (${aiVerdict.confidence}%).`);
+      } else if (aiVerdict.action !== "ESPERAR" && aiVerdict.action !== action) {
+        confidence -= 12;
+        reasons.push(`IA + Noticias diverge (${aiVerdict.action} ${aiVerdict.confidence}%).`);
+      }
+    }
+  } else {
+    reasons.push("Gr\xE1ficos e historial sin direcci\xF3n unificada todav\xEDa (esperando >= 80%).");
+  }
+  const finalConfidence = action === "ESPERAR" ? Math.max(35, Math.min(58, Math.round(confidence))) : Math.max(35, Math.min(99, Math.round(confidence)));
+  const price = asset.price || primarySnap.price;
+  const riskUnit = Math.max(
+    (primarySnap.atr14 ?? price * 8e-3) * 1.5,
+    price * 4e-3
+  );
+  const stopLoss = Number(
+    (action === "VENDER" ? price + riskUnit : Math.max(1e-4, price - riskUnit)).toFixed(
+      asset.decimals
+    )
+  );
+  const takeProfit = Number(
+    (action === "VENDER" ? Math.max(1e-4, price - riskUnit * 2.2) : price + riskUnit * 2.2).toFixed(
+      asset.decimals
+    )
+  );
+  return {
+    symbol: asset.symbol,
+    name: asset.name,
+    category: asset.category,
+    price,
+    decimals: asset.decimals,
+    action,
+    confidence: finalConfidence,
+    eligible: (action === "COMPRAR" || action === "VENDER") && finalConfidence >= minConfidence,
+    alignedTimeframes,
+    totalTimeframes: ALL_AUTO_TRADE_TIMEFRAMES.length,
+    timeframeActions,
+    historicalWinRatePct,
+    historicalTrades,
+    profitFactor,
+    stopLoss,
+    takeProfit,
+    reasons,
+    evaluatedAt
+  };
+}
+
 // server/app.ts
 function getGeminiClient() {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -2692,6 +3210,16 @@ function getGeminiClient() {
       }
     }
   });
+}
+function getAIProvidersStatus() {
+  const metaCfg = getMetaApiConfig();
+  const gemini = getGeminiClient();
+  return {
+    metaConfigured: Boolean(metaCfg),
+    geminiConfigured: Boolean(gemini),
+    metaModel: metaCfg?.model || "Llama-4-Maverick-17B-128E-Instruct-FP8",
+    defaultProvider: metaCfg ? "META" : gemini ? "GEMINI" : null
+  };
 }
 function createApiApp(hooks = {}) {
   const app = express();
@@ -2712,28 +3240,84 @@ function createApiApp(hooks = {}) {
     }
   }
   let lastCapitalQuoteSyncAt = 0;
-  async function syncCapitalQuotesSafe(creds, force = false) {
-    if (!force && Date.now() - lastCapitalQuoteSyncAt < 1e4) return;
-    lastCapitalQuoteSyncAt = Date.now();
-    try {
-      const quotes = await fetchCapitalMarketsQuotes(creds);
-      if (quotes.length === 0) return;
-      const updated = market.applyExternalMarketQuotes(
-        quotes.map((q) => ({
-          symbol: q.symbol,
-          price: q.mid,
-          high: q.high,
-          low: q.low,
-          changePct: q.changePct
-        })),
-        creds.mode === "Live" ? "Capital.com Live" : "Capital.com Demo"
-      );
-      if (updated) {
-        hooks.broadcastMarketTicks?.(market.getAssets());
-        hooks.broadcastMarketSignals?.(market.getSignals("1H"));
-      }
-    } catch {
+  let lastCapitalCoveredSymbols = /* @__PURE__ */ new Set();
+  let inFlightCapitalSync = null;
+  async function syncCapitalQuotesWithCoverage(creds, force = false) {
+    if (inFlightCapitalSync) {
+      return inFlightCapitalSync;
     }
+    if (!force && Date.now() - lastCapitalQuoteSyncAt < 1800 && lastCapitalCoveredSymbols.size > 0) {
+      return new Set(lastCapitalCoveredSymbols);
+    }
+    const runner = (async () => {
+      lastCapitalQuoteSyncAt = Date.now();
+      try {
+        const quotes = await fetchCapitalMarketsQuotes(creds);
+        if (quotes.length === 0) {
+          return new Set(lastCapitalCoveredSymbols);
+        }
+        const covered = new Set(quotes.map((q) => q.symbol));
+        lastCapitalCoveredSymbols = covered;
+        const updated = market.applyExternalMarketQuotes(
+          quotes.map((q) => ({
+            symbol: q.symbol,
+            price: q.mid,
+            bid: q.bid,
+            offer: q.offer,
+            high: q.high,
+            low: q.low,
+            changePct: q.changePct
+          })),
+          creds.mode === "Live" ? "Capital.com Live" : "Capital.com Demo"
+        );
+        if (updated) {
+          hooks.broadcastMarketTicks?.(market.getAssets());
+          hooks.broadcastMarketSignals?.(market.getSignals("1H"));
+        }
+        return covered;
+      } catch {
+        return new Set(lastCapitalCoveredSymbols);
+      }
+    })().finally(() => {
+      inFlightCapitalSync = null;
+    });
+    inFlightCapitalSync = runner;
+    return runner;
+  }
+  async function syncCapitalQuotesSafe(creds, force = false) {
+    await syncCapitalQuotesWithCoverage(creds, force);
+  }
+  async function syncMarketForUser(user, force = false) {
+    const capEx = user.exchanges.find((e) => e.provider === "Capital.com" && e.status === "Verificado") || user.exchanges.find((e) => e.provider === "Capital.com");
+    let covered = /* @__PURE__ */ new Set();
+    if (capEx) {
+      const creds = store.getDecryptedExchangeCredentials(user.userId, capEx.id);
+      if (creds?.identifier) {
+        covered = await syncCapitalQuotesWithCoverage(
+          {
+            apiKey: creds.apiKey,
+            identifier: creds.identifier,
+            apiPassword: creds.apiSecret,
+            mode: capEx.mode
+          },
+          force
+        );
+      }
+    }
+    const fallbackUpdated = await market.syncLivePublicFallbackQuotes(covered);
+    if (fallbackUpdated) {
+      hooks.broadcastMarketTicks?.(market.getAssets());
+    }
+  }
+  function mergeRequestTradingRules(user, incoming) {
+    if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) {
+      return false;
+    }
+    user.tradingRules = sanitizeTradingRules({
+      ...sanitizeTradingRules(user.tradingRules),
+      ...incoming
+    });
+    return true;
   }
   function dispatchNativePushToUser(user, payload) {
     const subs = user.pushSubscriptions;
@@ -2743,6 +3327,390 @@ function createApiApp(hooks = {}) {
         store.pruneExpiredPushSubscriptions(user.userId, expiredEndpoints);
       }
     });
+  }
+  async function evaluateUserRiskGuards(user, capitalSnap) {
+    const rules = sanitizeTradingRules(user.tradingRules);
+    if (!user.positionPeaks) user.positionPeaks = {};
+    const closedEvents = [];
+    const guardStatuses = {};
+    let dirty = false;
+    const now = Date.now();
+    const activeLocalKeys = /* @__PURE__ */ new Set();
+    const positionsSnapshot = [...user.positions];
+    for (const pos of positionsSnapshot) {
+      const asset = market.getAsset(pos.symbol);
+      const currentPrice = asset?.price ?? pos.avgEntryPrice;
+      const decimals = asset?.decimals ?? 2;
+      const posSide = pos.side === "SELL" ? "SELL" : "BUY";
+      const uplUsd = Number(
+        ((posSide === "SELL" ? pos.avgEntryPrice - currentPrice : currentPrice - pos.avgEntryPrice) * pos.quantity).toFixed(2)
+      );
+      const peakKey = `LOCAL:${pos.symbol}`;
+      activeLocalKeys.add(peakKey);
+      const prevPeak = user.positionPeaks[peakKey];
+      const decision = evaluatePositionRiskGuard(
+        {
+          id: peakKey,
+          symbol: pos.symbol,
+          side: posSide,
+          entryPrice: pos.avgEntryPrice,
+          currentPrice,
+          quantity: pos.quantity,
+          uplUsd,
+          stopLoss: pos.stopLoss,
+          takeProfit: pos.takeProfit,
+          decimals,
+          prevPeakUsd: prevPeak?.peakUsd,
+          prevPeakProgressPct: prevPeak?.peakProgressPct
+        },
+        rules
+      );
+      if (decision.shouldClose && decision.reason) {
+        const gross = pos.quantity * currentPrice;
+        const fee = Number((gross * 8e-4).toFixed(2));
+        const returnedCash = posSide === "SELL" ? Math.max(0, pos.quantity * pos.avgEntryPrice + uplUsd - fee) : Math.max(0, gross - fee);
+        const realizedPnl = Number((uplUsd - fee).toFixed(2));
+        user.cashBalance += returnedCash;
+        user.positions = user.positions.filter((p) => p.symbol !== pos.symbol);
+        delete user.positionPeaks[peakKey];
+        lastAutoTradeAtByUserSymbol.set(`${user.userId}:${pos.symbol}`, now);
+        user.transactions.unshift({
+          id: `TX-${Math.floor(1e3 + Math.random() * 9e3)}`,
+          timestamp: now,
+          symbol: pos.symbol,
+          type: posSide === "SELL" ? "COMPRA" : "VENTA",
+          orderType: "MARKET",
+          quantity: pos.quantity,
+          price: Number(currentPrice.toFixed(decimals)),
+          total: Number(gross.toFixed(2)),
+          fee,
+          pnl: realizedPnl,
+          exchange: pos.exchangeSource || "Simulador Local",
+          notes: decision.reason
+        });
+        const notif = {
+          id: `NOTIF-${crypto3.randomUUID().slice(0, 6)}`,
+          title: `Cierre autom\xE1tico: ${pos.symbol}`,
+          message: decision.reason,
+          symbol: pos.symbol,
+          severity: realizedPnl >= 0 ? "success" : "warning",
+          createdAt: now,
+          read: false
+        };
+        user.notifications.unshift(notif);
+        if (user.notifications.length > 40) user.notifications.pop();
+        broadcastToUser(user.userId, "notification:new", notif);
+        dispatchNativePushToUser(user, notif);
+        closedEvents.push({
+          source: "LOCAL",
+          symbol: pos.symbol,
+          triggerType: decision.triggerType || "AUTO",
+          reason: decision.reason,
+          pnl: realizedPnl
+        });
+        dirty = true;
+      } else {
+        const changedPeak = !prevPeak || Math.abs(prevPeak.peakUsd - decision.nextPeakUsd) > 0.01 || Math.abs(prevPeak.peakProgressPct - decision.nextPeakProgressPct) > 0.1;
+        if (changedPeak) {
+          user.positionPeaks[peakKey] = {
+            peakUsd: decision.nextPeakUsd,
+            peakProgressPct: decision.nextPeakProgressPct,
+            updatedAt: now
+          };
+          dirty = true;
+        }
+        guardStatuses[peakKey] = {
+          secondSlArmed: decision.secondSlArmed,
+          secondSlFloorUsd: decision.secondSlFloorUsd,
+          secondSlPrice: decision.secondSlPrice,
+          progressPct: Number(decision.progressPct.toFixed(1)),
+          peakUsd: Number(decision.nextPeakUsd.toFixed(2))
+        };
+      }
+    }
+    for (const key of Object.keys(user.positionPeaks)) {
+      if (key.startsWith("LOCAL:") && !activeLocalKeys.has(key)) {
+        delete user.positionPeaks[key];
+        dirty = true;
+      }
+    }
+    if (capitalSnap) {
+      const activeCapKeys = /* @__PURE__ */ new Set();
+      for (const capPos of capitalSnap.positions) {
+        const peakKey = `CAP:${capPos.dealId}`;
+        activeCapKeys.add(peakKey);
+        const decimals = capPos.epic.includes("EURUSD") || capPos.epic.includes("GBPUSD") ? 4 : capPos.epic.includes("USDJPY") ? 3 : 2;
+        const currentPrice = capPos.direction === "BUY" ? capPos.bid || capPos.offer || capPos.level : capPos.offer || capPos.bid || capPos.level;
+        const prevPeak = user.positionPeaks[peakKey];
+        const decision = evaluatePositionRiskGuard(
+          {
+            id: peakKey,
+            symbol: capPos.epic,
+            side: capPos.direction,
+            entryPrice: capPos.level,
+            currentPrice,
+            quantity: capPos.size,
+            uplUsd: capPos.upl,
+            stopLoss: capPos.stopLevel,
+            takeProfit: capPos.profitLevel,
+            decimals,
+            prevPeakUsd: prevPeak?.peakUsd,
+            prevPeakProgressPct: prevPeak?.peakProgressPct
+          },
+          rules
+        );
+        if (decision.shouldClose && decision.reason) {
+          try {
+            await closeCapitalPosition(capitalSnap.creds, capPos.dealId);
+            delete user.positionPeaks[peakKey];
+            const envLabel = capitalSnap.creds.mode === "Live" ? "Capital.com Live" : "Capital.com Demo";
+            user.transactions.unshift({
+              id: `CAP-AUTO-${capPos.dealId.slice(0, 8)}`,
+              timestamp: now,
+              symbol: capPos.epic,
+              type: "VENTA",
+              orderType: "MARKET",
+              quantity: capPos.size,
+              price: Number(currentPrice.toFixed(decimals)),
+              total: Number((capPos.size * currentPrice).toFixed(2)),
+              fee: 0,
+              pnl: Number(capPos.upl.toFixed(2)),
+              exchange: envLabel,
+              notes: decision.reason
+            });
+            const notif = {
+              id: `NOTIF-${crypto3.randomUUID().slice(0, 6)}`,
+              title: `Capital.com cierre autom\xE1tico: ${capPos.epic}`,
+              message: decision.reason,
+              symbol: capPos.epic,
+              severity: capPos.upl >= 0 ? "success" : "warning",
+              createdAt: now,
+              read: false
+            };
+            user.notifications.unshift(notif);
+            if (user.notifications.length > 40) user.notifications.pop();
+            broadcastToUser(user.userId, "notification:new", notif);
+            dispatchNativePushToUser(user, notif);
+            closedEvents.push({
+              source: "CAPITAL",
+              symbol: capPos.epic,
+              triggerType: decision.triggerType || "AUTO",
+              reason: decision.reason,
+              pnl: Number(capPos.upl.toFixed(2))
+            });
+            dirty = true;
+          } catch {
+          }
+        } else {
+          const changedPeak = !prevPeak || Math.abs(prevPeak.peakUsd - decision.nextPeakUsd) > 0.01 || Math.abs(prevPeak.peakProgressPct - decision.nextPeakProgressPct) > 0.1;
+          if (changedPeak) {
+            user.positionPeaks[peakKey] = {
+              peakUsd: decision.nextPeakUsd,
+              peakProgressPct: decision.nextPeakProgressPct,
+              updatedAt: now
+            };
+            dirty = true;
+          }
+          guardStatuses[peakKey] = {
+            secondSlArmed: decision.secondSlArmed,
+            secondSlFloorUsd: decision.secondSlFloorUsd,
+            secondSlPrice: decision.secondSlPrice,
+            progressPct: Number(decision.progressPct.toFixed(1)),
+            peakUsd: Number(decision.nextPeakUsd.toFixed(2))
+          };
+        }
+      }
+      for (const key of Object.keys(user.positionPeaks)) {
+        if (key.startsWith("CAP:") && !activeCapKeys.has(key)) {
+          delete user.positionPeaks[key];
+          dirty = true;
+        }
+      }
+    }
+    if (dirty) {
+      store.save();
+      broadcastToUser(user.userId, "workspace:sync", store.toPublicWorkspace(user));
+    }
+    return { closedEvents, guardStatuses };
+  }
+  const lastAutoTradeAtByUserSymbol = /* @__PURE__ */ new Map();
+  function scanUserAutoTradeSignals(user) {
+    const rules = sanitizeTradingRules(user.tradingRules);
+    const favSet = new Set(user.favoriteSymbols ?? []);
+    const allAssets = market.getAssets();
+    const scopedAssets = rules.autoTradeScope === "FAVORITES" && favSet.size > 0 ? allAssets.filter((a) => favSet.has(a.symbol)) : allAssets;
+    const pool = scopedAssets.length > 0 ? scopedAssets : allAssets;
+    const now = Date.now();
+    const evaluated = pool.map((asset) => {
+      const byTf = {};
+      for (const tf of ALL_AUTO_TRADE_TIMEFRAMES) {
+        byTf[tf] = market.getCandles(asset.symbol, tf, 90);
+      }
+      return analyzeAssetAllChartsForAutoTrade({
+        asset,
+        candlesByTimeframe: byTf,
+        minConfidence: rules.autoTradeMinConfidence,
+        evaluatedAt: now
+      });
+    });
+    evaluated.sort((a, b) => {
+      if (a.eligible !== b.eligible) return a.eligible ? -1 : 1;
+      return b.confidence - a.confidence;
+    });
+    return evaluated;
+  }
+  function computeQuantityForAutoAmount(price, amountUsd) {
+    if (!Number.isFinite(price) || price <= 0) return 0;
+    const raw = amountUsd / price;
+    if (price >= 2e3) return Math.max(5e-4, Number(raw.toFixed(4)));
+    if (price >= 20) return Math.max(5e-3, Number(raw.toFixed(3)));
+    return Math.max(0.5, Number(raw.toFixed(2)));
+  }
+  async function executeAutomatedTradeCycle(user, capitalSnap) {
+    const rules = sanitizeTradingRules(user.tradingRules);
+    let targetCapitalCreds = null;
+    let targetCapitalLabel = "Capital.com";
+    let resolvedCapitalSnap = capitalSnap;
+    if (resolvedCapitalSnap) {
+      targetCapitalCreds = resolvedCapitalSnap.creds;
+      targetCapitalLabel = resolvedCapitalSnap.exchangeLabel || (resolvedCapitalSnap.creds.mode === "Live" ? "Capital.com Live" : "Capital.com Demo");
+    } else if (rules.autoTradeTargetExchangeId && rules.autoTradeTargetExchangeId !== "AUTO" && rules.autoTradeTargetExchangeId !== "SIMULATOR") {
+      const cap = user.exchanges.find(
+        (e) => e.id === rules.autoTradeTargetExchangeId && e.provider === "Capital.com"
+      );
+      if (cap) {
+        const creds = store.getDecryptedExchangeCredentials(user.userId, cap.id);
+        if (creds?.identifier) {
+          targetCapitalCreds = {
+            apiKey: creds.apiKey,
+            identifier: creds.identifier,
+            apiPassword: creds.apiSecret,
+            mode: cap.mode
+          };
+          targetCapitalLabel = `${cap.label} (${cap.mode === "Paper" ? "Demo" : "Live"})`;
+        }
+      }
+    } else {
+      const cap = user.exchanges.find((e) => e.provider === "Capital.com" && e.status === "Verificado") || user.exchanges.find((e) => e.provider === "Capital.com");
+      if (cap) {
+        const creds = store.getDecryptedExchangeCredentials(user.userId, cap.id);
+        if (creds?.identifier) {
+          targetCapitalCreds = {
+            apiKey: creds.apiKey,
+            identifier: creds.identifier,
+            apiPassword: creds.apiSecret,
+            mode: cap.mode
+          };
+          targetCapitalLabel = `${cap.label} (${cap.mode === "Paper" ? "Demo" : "Live"})`;
+        }
+      }
+    }
+    if (targetCapitalCreds && !resolvedCapitalSnap && rules.autoTradeEnabled && !user.vaultLocked) {
+      try {
+        const liveSnap = await fetchCapitalAccountSnapshot(targetCapitalCreds);
+        resolvedCapitalSnap = {
+          creds: targetCapitalCreds,
+          positions: liveSnap.positions,
+          exchangeLabel: targetCapitalLabel
+        };
+      } catch {
+        targetCapitalCreds = null;
+      }
+    }
+    const { closedEvents, guardStatuses } = await evaluateUserRiskGuards(
+      user,
+      resolvedCapitalSnap ? { creds: resolvedCapitalSnap.creds, positions: resolvedCapitalSnap.positions } : void 0
+    );
+    const candidates = scanUserAutoTradeSignals(user);
+    const openedEvents = [];
+    if (!rules.autoTradeEnabled || user.vaultLocked || !targetCapitalCreds) {
+      return { closedEvents, openedEvents, guardStatuses, candidates };
+    }
+    const schedule = evaluateTradingSchedule(rules);
+    if (!schedule.canOpenNewTrades) {
+      return { closedEvents, openedEvents, guardStatuses, candidates };
+    }
+    const now = Date.now();
+    for (const closed of closedEvents) {
+      lastAutoTradeAtByUserSymbol.set(`${user.userId}:${closed.symbol}`, now);
+    }
+    const openCapitalEpics = new Set((resolvedCapitalSnap?.positions ?? []).map((p) => p.epic));
+    const currentOpenCount = resolvedCapitalSnap?.positions.length ?? 0;
+    if (currentOpenCount >= rules.autoTradeMaxPositions) {
+      return { closedEvents, openedEvents, guardStatuses, candidates };
+    }
+    for (const cand of candidates) {
+      if (!cand.eligible) continue;
+      if (cand.action !== "COMPRAR" && cand.action !== "VENDER") continue;
+      const desiredSide = cand.action === "COMPRAR" ? "BUY" : "SELL";
+      if (rules.autoTradeSideMode === "BUY_ONLY" && desiredSide !== "BUY") continue;
+      if (rules.autoTradeSideMode === "SELL_ONLY" && desiredSide !== "SELL") continue;
+      const cooldownAt = lastAutoTradeAtByUserSymbol.get(`${user.userId}:${cand.symbol}`) ?? 0;
+      if (now - cooldownAt < 4e3) continue;
+      const asset = market.getAsset(cand.symbol);
+      if (!asset || asset.price <= 0) continue;
+      const capEpic = mapSymbolToCapitalEpic(asset.symbol);
+      const alreadyOpenInCapital = openCapitalEpics.has(asset.symbol) || (capEpic ? openCapitalEpics.has(capEpic) : false);
+      if (alreadyOpenInCapital) {
+        continue;
+      }
+      const qty = computeQuantityForAutoAmount(asset.price, rules.autoTradeAmountUsd);
+      if (qty <= 0) continue;
+      const ruleNote = `Auto-Trade ${cand.confidence}% (${cand.alignedTimeframes}/${cand.totalTimeframes} gr\xE1ficos \xB7 Hist ${cand.historicalWinRatePct}%) \xB7 SL/TP +$${rules.fixedDollarTakeProfitUsd}/-$${rules.fixedDollarStopLossUsd} \xB7 Trailing ${rules.tpActivationPct}%`;
+      try {
+        const capOrder = await placeCapitalOrder(targetCapitalCreds, {
+          appSymbol: asset.symbol,
+          side: desiredSide,
+          orderType: "MARKET",
+          quantity: qty,
+          stopLoss: cand.stopLoss,
+          takeProfit: cand.takeProfit
+        });
+        lastAutoTradeAtByUserSymbol.set(`${user.userId}:${asset.symbol}`, now);
+        user.transactions.unshift({
+          id: `AUTO-${capOrder.dealReference.slice(0, 7)}`,
+          timestamp: now,
+          symbol: asset.symbol,
+          type: desiredSide === "BUY" ? "COMPRA" : "VENTA",
+          orderType: "MARKET",
+          quantity: capOrder.size,
+          price: Number(asset.price.toFixed(asset.decimals)),
+          total: Number((capOrder.size * asset.price).toFixed(2)),
+          fee: 0,
+          exchange: targetCapitalLabel,
+          notes: `${ruleNote} \xB7 Ref ${capOrder.dealReference}`
+        });
+        const notif = {
+          id: `NOTIF-${crypto3.randomUUID().slice(0, 6)}`,
+          title: `Auto-Trade ${desiredSide === "BUY" ? "Compra" : "Venta"}: ${asset.symbol} (${cand.confidence}%)`,
+          message: `${ruleNote}`,
+          symbol: asset.symbol,
+          severity: "success",
+          createdAt: now,
+          read: false
+        };
+        user.notifications.unshift(notif);
+        if (user.notifications.length > 40) user.notifications.pop();
+        broadcastToUser(user.userId, "notification:new", notif);
+        dispatchNativePushToUser(user, notif);
+        openedEvents.push({
+          source: "CAPITAL",
+          symbol: asset.symbol,
+          side: desiredSide,
+          confidence: cand.confidence,
+          quantity: capOrder.size,
+          price: asset.price,
+          reason: ruleNote
+        });
+        store.save();
+        broadcastToUser(user.userId, "workspace:sync", store.toPublicWorkspace(user));
+        break;
+      } catch {
+        lastAutoTradeAtByUserSymbol.set(`${user.userId}:${asset.symbol}`, now);
+        continue;
+      }
+    }
+    return { closedEvents, openedEvents, guardStatuses, candidates };
   }
   function requireAuth(req, res, next) {
     const authHeader = req.headers.authorization;
@@ -2756,7 +3724,10 @@ function createApiApp(hooks = {}) {
       res.status(401).json({ error: "Token de sesi\xF3n inv\xE1lido o expirado." });
       return;
     }
-    const user = store.getUserById(payload.userId);
+    let user = store.getUserById(payload.userId);
+    if (!user && payload.userId === "owner-vault" && store.isEnvLoginActive()) {
+      user = store.ensureEnvOwnerUser(payload.email);
+    }
     if (!user) {
       res.status(401).json({ error: "Usuario no encontrado." });
       return;
@@ -2772,27 +3743,36 @@ function createApiApp(hooks = {}) {
     next();
   }
   app.get("/api/health", (_req, res) => {
+    const aiStatus = getAIProvidersStatus();
     res.json({
       status: "ok",
       time: Date.now(),
       serverless: Boolean(process.env.VERCEL),
       capitalEnvConfigured: Boolean(
         process.env.CAPITAL_API_KEY?.trim() && process.env.CAPITAL_IDENTIFIER?.trim() && process.env.CAPITAL_API_PASSWORD?.trim()
-      )
+      ),
+      metaAiConfigured: aiStatus.metaConfigured,
+      geminiConfigured: aiStatus.geminiConfigured
     });
   });
-  app.get("/api/market/assets", requireAuth, (_req, res) => {
+  app.get("/api/ai/status", requireAuth, (_req, res) => {
+    res.json(getAIProvidersStatus());
+  });
+  app.get("/api/market/assets", requireAuth, async (req, res) => {
+    await syncMarketForUser(req.auth.user);
     maybeTickServerless();
     res.json({ assets: market.getAssets() });
   });
-  app.get("/api/market/signals", requireAuth, (req, res) => {
+  app.get("/api/market/signals", requireAuth, async (req, res) => {
+    await syncMarketForUser(req.auth.user);
     maybeTickServerless();
     const tf = req.query.timeframe || "1H";
     const validTf = ["1m", "5m", "15m", "1H", "1D"];
     const timeframe = validTf.includes(tf) ? tf : "1H";
     res.json({ timeframe, signals: market.getSignals(timeframe) });
   });
-  app.get("/api/market/charts", requireAuth, (req, res) => {
+  app.get("/api/market/charts", requireAuth, async (req, res) => {
+    await syncMarketForUser(req.auth.user);
     maybeTickServerless();
     const tf = req.query.timeframe || "1H";
     const validTf = ["1m", "5m", "15m", "1H", "1D"];
@@ -2819,9 +3799,9 @@ function createApiApp(hooks = {}) {
       res.status(404).json({ error: "Activo no encontrado." });
       return;
     }
-    let loadedCapital = false;
     const user = req.auth.user;
-    const capEx = user.exchanges.find((e) => e.provider === "Capital.com");
+    let capitalCandlesLoaded = false;
+    const capEx = user.exchanges.find((e) => e.provider === "Capital.com" && e.status === "Verificado") || user.exchanges.find((e) => e.provider === "Capital.com");
     if (capEx) {
       const creds = store.getDecryptedExchangeCredentials(user.userId, capEx.id);
       if (creds?.identifier) {
@@ -2844,30 +3824,14 @@ function createApiApp(hooks = {}) {
               capCandles,
               capEx.mode === "Live" ? "Capital.com Live" : "Capital.com Demo"
             );
-            loadedCapital = true;
+            capitalCandlesLoaded = true;
           }
         } catch {
         }
       }
     }
-    if (!loadedCapital && mapSymbolToBinance(symbol)) {
-      const preferMode = req.query.mode === "Live" ? "Live" : "Paper";
-      const tryModes = preferMode === "Live" ? ["Live", "Paper"] : ["Paper", "Live"];
-      for (const mode of tryModes) {
-        try {
-          const liveCandles = await fetchBinanceKlines(symbol, timeframe, mode, 160);
-          if (liveCandles.length > 0) {
-            market.setExternalCandles(
-              symbol,
-              timeframe,
-              liveCandles,
-              mode === "Live" ? "Binance Live" : "Binance Testnet"
-            );
-            break;
-          }
-        } catch {
-        }
-      }
+    if (!capitalCandlesLoaded) {
+      await syncMarketForUser(user);
     }
     const updatedAsset = market.getAsset(symbol) ?? asset;
     const candles = market.getCandles(symbol, timeframe, 160);
@@ -2936,7 +3900,7 @@ function createApiApp(hooks = {}) {
       return;
     }
     const owner = store.claimOwnerAccount(email, password, displayName);
-    const deviceId = typeof reqDevId === "string" && reqDevId.trim() ? reqDevId.trim().slice(0, 48) : `dev-${crypto4.randomUUID().slice(0, 8)}`;
+    const deviceId = typeof reqDevId === "string" && reqDevId.trim() ? reqDevId.trim().slice(0, 48) : `dev-${crypto3.randomUUID().slice(0, 8)}`;
     store.upsertDevice(owner.userId, {
       id: deviceId,
       name: deviceName?.slice(0, 60) || "Dispositivo Principal",
@@ -2944,7 +3908,7 @@ function createApiApp(hooks = {}) {
       lastActiveAt: Date.now(),
       online: true
     });
-    const token = signSessionToken({ userId: owner.userId, deviceId });
+    const token = signSessionToken({ userId: owner.userId, deviceId, email: owner.email });
     res.status(201).json({
       token,
       deviceId,
@@ -2992,7 +3956,7 @@ function createApiApp(hooks = {}) {
         return;
       }
     }
-    const deviceId = typeof reqDevId === "string" && reqDevId.trim() ? reqDevId.trim().slice(0, 48) : `dev-${crypto4.randomUUID().slice(0, 8)}`;
+    const deviceId = typeof reqDevId === "string" && reqDevId.trim() ? reqDevId.trim().slice(0, 48) : `dev-${crypto3.randomUUID().slice(0, 8)}`;
     store.upsertDevice(user.userId, {
       id: deviceId,
       name: deviceName?.slice(0, 60) || "Dispositivo Verificado",
@@ -3000,7 +3964,7 @@ function createApiApp(hooks = {}) {
       lastActiveAt: Date.now(),
       online: true
     });
-    const token = signSessionToken({ userId: user.userId, deviceId });
+    const token = signSessionToken({ userId: user.userId, deviceId, email: user.email });
     res.json({
       token,
       deviceId,
@@ -3014,7 +3978,15 @@ function createApiApp(hooks = {}) {
   });
   app.post("/api/user/preferences", requireAuth, (req, res) => {
     const user = req.auth.user;
-    const { theme, riskProfile, autoSignalsEnabled } = req.body;
+    const {
+      theme,
+      riskProfile,
+      autoSignalsEnabled,
+      aiAnalysisEnabled,
+      favoriteSymbols,
+      refreshIntervalSec,
+      tradingRules
+    } = req.body;
     if (theme === "dark" || theme === "light") {
       user.theme = theme;
     }
@@ -3024,45 +3996,36 @@ function createApiApp(hooks = {}) {
     if (typeof autoSignalsEnabled === "boolean") {
       user.autoSignalsEnabled = autoSignalsEnabled;
     }
+    if (typeof aiAnalysisEnabled === "boolean") {
+      user.aiAnalysisEnabled = aiAnalysisEnabled;
+    }
+    if (Array.isArray(favoriteSymbols)) {
+      const validSymbols = new Set(market.getAssets().map((a) => a.symbol));
+      const cleanFavs = Array.from(
+        new Set(
+          favoriteSymbols.filter((s) => typeof s === "string").map((s) => s.trim()).filter((s) => validSymbols.has(s))
+        )
+      );
+      user.favoriteSymbols = cleanFavs;
+    }
+    if (refreshIntervalSec === 2 || refreshIntervalSec === 5) {
+      user.refreshIntervalSec = refreshIntervalSec;
+    }
+    if (tradingRules && typeof tradingRules === "object") {
+      user.tradingRules = sanitizeTradingRules({
+        ...sanitizeTradingRules(user.tradingRules),
+        ...tradingRules
+      });
+    }
     store.save();
     const workspace = store.toPublicWorkspace(user);
     broadcastToUser(user.userId, "workspace:sync", workspace);
     res.json({ workspace });
   });
-  app.post("/api/portfolio/funds", requireAuth, requireUnlocked, (req, res) => {
-    const user = req.auth.user;
-    const { action, amount, notes } = req.body;
-    const parsedAmount = Number(amount);
-    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > 5e6) {
-      res.status(400).json({ error: "Monto inv\xE1lido para movimiento de fondos." });
-      return;
-    }
-    if (action === "WITHDRAW" && parsedAmount > user.cashBalance) {
-      res.status(400).json({ error: "Saldo en efectivo insuficiente para retiro." });
-      return;
-    }
-    if (action === "WITHDRAW") {
-      user.cashBalance -= parsedAmount;
-    } else {
-      user.cashBalance += parsedAmount;
-    }
-    user.transactions.unshift({
-      id: `TX-${Math.floor(1e3 + Math.random() * 9e3)}`,
-      timestamp: Date.now(),
-      symbol: "USD",
-      type: action === "WITHDRAW" ? "RETIRO" : "DEP\xD3SITO",
-      orderType: "TRANSFER",
-      quantity: 1,
-      price: parsedAmount,
-      total: parsedAmount,
-      fee: 0,
-      exchange: "B\xF3veda Bancaria",
-      notes: notes?.trim().slice(0, 140) || (action === "WITHDRAW" ? "Retiro verificado a cuenta destino" : "Dep\xF3sito verificado en b\xF3veda")
+  app.post("/api/portfolio/funds", requireAuth, requireUnlocked, (_req, res) => {
+    res.status(400).json({
+      error: "Los dep\xF3sitos, retiros y saldo disponible se gestionan directamente en tu cuenta oficial de Capital.com."
     });
-    store.save();
-    const workspace = store.toPublicWorkspace(user);
-    broadcastToUser(user.userId, "workspace:sync", workspace);
-    res.json({ workspace });
   });
   app.post("/api/orders", requireAuth, requireUnlocked, async (req, res) => {
     const user = req.auth.user;
@@ -3074,9 +4037,12 @@ function createApiApp(hooks = {}) {
       limitPrice,
       stopLoss,
       takeProfit,
-      exchange,
-      exchangeId
+      exchangeId,
+      tradingRules
     } = req.body;
+    if (mergeRequestTradingRules(user, tradingRules)) {
+      store.save();
+    }
     if (!symbol || side !== "BUY" && side !== "SELL") {
       res.status(400).json({ error: "Par\xE1metros de orden incompletos." });
       return;
@@ -3091,235 +4057,81 @@ function createApiApp(hooks = {}) {
       res.status(400).json({ error: "La cantidad debe ser mayor a cero." });
       return;
     }
+    const rules = sanitizeTradingRules(user.tradingRules);
+    const schedule = evaluateTradingSchedule(rules);
+    if (!schedule.canOpenNewTrades) {
+      res.status(403).json({
+        error: `Fuera de horario de operaci\xF3n (${schedule.windowLabel} ${schedule.timezone}). Hora actual: ${schedule.currentTimeLabel}. Desactiva el horario en la barra de control si necesitas operar en modo prueba.`
+      });
+      return;
+    }
+    const targetConnector = (exchangeId && exchangeId !== "SIMULATOR" ? user.exchanges.find((ex) => ex.id === exchangeId && ex.provider === "Capital.com") : void 0) || user.exchanges.find((ex) => ex.provider === "Capital.com" && ex.status === "Verificado") || user.exchanges.find((ex) => ex.provider === "Capital.com");
+    if (!targetConnector) {
+      res.status(400).json({
+        error: "Conecta tu cuenta de Capital.com (Demo o Real) en Seguridad y APIs para enviar \xF3rdenes."
+      });
+      return;
+    }
+    const creds = store.getDecryptedExchangeCredentials(user.userId, targetConnector.id);
+    if (!creds || !creds.identifier) {
+      res.status(400).json({
+        error: "No se pudieron descifrar las credenciales de Capital.com. Vuelve a vincular tu cuenta en Seguridad y APIs."
+      });
+      return;
+    }
     const execPrice = orderType === "LIMIT" && Number(limitPrice) > 0 ? Number(limitPrice) : asset.price;
-    const gross = qty * execPrice;
-    const fee = Number((gross * 8e-4).toFixed(2));
-    const exchangeName = exchange?.trim().slice(0, 40) || asset.exchange;
-    if (exchangeId && exchangeId !== "SIMULATOR") {
-      const creds = store.getDecryptedExchangeCredentials(user.userId, exchangeId);
-      if (!creds) {
-        res.status(400).json({
-          error: "No se pudieron descifrar las claves del exchange. Elimina y vuelve a conectar tu API en Seguridad y APIs."
-        });
-        return;
-      }
-      if (creds.connection.provider === "Binance") {
-        if (!mapSymbolToBinance(asset.symbol)) {
-          res.status(400).json({
-            error: `El conector Binance Spot solo ejecuta pares cripto (BTC-USD, ETH-USD, SOL-USD, BNB-USD). Selecciona "Simulador Local" para operar ${asset.symbol}.`
-          });
-          return;
-        }
-        try {
-          const binanceOrder = await placeBinanceSpotOrder({
-            apiKey: creds.apiKey,
-            apiSecret: creds.apiSecret,
-            mode: creds.connection.mode,
-            appSymbol: asset.symbol,
-            side,
-            orderType: orderType || "MARKET",
-            quantity: qty,
-            limitPrice: orderType === "LIMIT" ? Number(limitPrice) : void 0
-          });
-          const executedPrice = binanceOrder.avgPrice > 0 ? binanceOrder.avgPrice : execPrice;
-          const executedTotal = binanceOrder.cummulativeQuoteQty > 0 ? binanceOrder.cummulativeQuoteQty : qty * executedPrice;
-          const envLabel = creds.connection.mode === "Paper" ? "Binance Testnet" : "Binance Live";
-          user.transactions.unshift({
-            id: `BNB-${binanceOrder.orderId}`,
-            timestamp: Date.now(),
-            symbol: asset.symbol,
-            type: side === "BUY" ? "COMPRA" : "VENTA",
-            orderType: orderType || "MARKET",
-            quantity: binanceOrder.executedQty > 0 ? binanceOrder.executedQty : Number(qty.toFixed(6)),
-            price: Number(executedPrice.toFixed(asset.decimals)),
-            total: Number(executedTotal.toFixed(2)),
-            fee: Number((executedTotal * 1e-3).toFixed(2)),
-            exchange: `${creds.connection.label} (${envLabel})`,
-            notes: `Binance Order #${binanceOrder.orderId} \xB7 Estado: ${binanceOrder.status}`
-          });
-          user.notifications.unshift({
-            id: `NOTIF-${crypto4.randomUUID().slice(0, 6)}`,
-            title: `${envLabel}: ${side === "BUY" ? "Compra" : "Venta"} ${asset.symbol}`,
-            message: `Orden #${binanceOrder.orderId} (${binanceOrder.status}) por ${qty} ${asset.symbol}.`,
-            symbol: asset.symbol,
-            severity: "success",
-            createdAt: Date.now(),
-            read: false
-          });
-          if (user.notifications.length > 40) user.notifications.pop();
-          creds.connection.status = "Verificado";
-          creds.connection.lastSyncAt = Date.now();
-          store.save();
-          const workspace2 = store.toPublicWorkspace(user);
-          broadcastToUser(user.userId, "workspace:sync", workspace2);
-          res.json({ workspace: workspace2, binanceOrder });
-          return;
-        } catch (err) {
-          const message = err instanceof Error ? err.message : "Error ejecutando la orden en Binance.";
-          res.status(400).json({ error: message });
-          return;
-        }
-      }
-      if (creds.connection.provider === "Capital.com") {
-        if (!creds.identifier) {
-          res.status(400).json({
-            error: "Falta el correo de inicio de sesi\xF3n (identifier) de Capital.com. Revoca y vuelve a conectar el broker."
-          });
-          return;
-        }
-        try {
-          const capitalOrder = await placeCapitalOrder(
-            {
-              apiKey: creds.apiKey,
-              identifier: creds.identifier,
-              apiPassword: creds.apiSecret,
-              mode: creds.connection.mode
-            },
-            {
-              appSymbol: asset.symbol,
-              side,
-              orderType: orderType || "MARKET",
-              quantity: qty,
-              limitPrice: orderType !== "MARKET" ? Number(limitPrice) : void 0,
-              stopLoss: Number(stopLoss) > 0 ? Number(stopLoss) : void 0,
-              takeProfit: Number(takeProfit) > 0 ? Number(takeProfit) : void 0
-            }
-          );
-          const envLabel = creds.connection.mode === "Paper" ? "Capital.com Demo" : "Capital.com Live";
-          user.transactions.unshift({
-            id: `CAP-${capitalOrder.dealReference.slice(0, 8)}`,
-            timestamp: Date.now(),
-            symbol: asset.symbol,
-            type: side === "BUY" ? "COMPRA" : "VENTA",
-            orderType: orderType || "MARKET",
-            quantity: capitalOrder.size,
-            price: Number(execPrice.toFixed(asset.decimals)),
-            total: Number((capitalOrder.size * execPrice).toFixed(2)),
-            fee: 0,
-            exchange: `${creds.connection.label} (${envLabel})`,
-            notes: `Capital.com Ref: ${capitalOrder.dealReference} \xB7 Epic: ${capitalOrder.epic}`
-          });
-          user.notifications.unshift({
-            id: `NOTIF-${crypto4.randomUUID().slice(0, 6)}`,
-            title: `${envLabel}: ${side === "BUY" ? "Compra" : "Venta"} ${asset.symbol}`,
-            message: `Posici\xF3n enviada (${capitalOrder.size} ${capitalOrder.epic}) \xB7 Ref ${capitalOrder.dealReference}.`,
-            symbol: asset.symbol,
-            severity: "success",
-            createdAt: Date.now(),
-            read: false
-          });
-          if (user.notifications.length > 40) user.notifications.pop();
-          creds.connection.status = "Verificado";
-          creds.connection.lastSyncAt = Date.now();
-          store.save();
-          const workspace2 = store.toPublicWorkspace(user);
-          broadcastToUser(user.userId, "workspace:sync", workspace2);
-          res.json({ workspace: workspace2, capitalOrder });
-          return;
-        } catch (err) {
-          const message = err instanceof Error ? err.message : "Error ejecutando la operaci\xF3n en Capital.com.";
-          res.status(400).json({ error: message });
-          return;
-        }
-      }
-    }
-    if (side === "BUY") {
-      const totalCost = gross + fee;
-      if (totalCost > user.cashBalance) {
-        res.status(400).json({
-          error: `Efectivo insuficiente. Requieres $${totalCost.toFixed(2)} USD y dispones de $${user.cashBalance.toFixed(2)} USD.`
-        });
-        return;
-      }
-      user.cashBalance -= totalCost;
-      const existing = user.positions.find((p) => p.symbol === asset.symbol);
-      if (existing) {
-        const newQty = existing.quantity + qty;
-        existing.avgEntryPrice = Number(
-          ((existing.avgEntryPrice * existing.quantity + gross) / newQty).toFixed(asset.decimals)
-        );
-        existing.quantity = Number(newQty.toFixed(6));
-        if (Number(stopLoss) > 0) existing.stopLoss = Number(stopLoss);
-        if (Number(takeProfit) > 0) existing.takeProfit = Number(takeProfit);
-        existing.updatedAt = Date.now();
-      } else {
-        user.positions.unshift({
-          symbol: asset.symbol,
-          name: asset.name,
-          category: asset.category,
-          quantity: Number(qty.toFixed(6)),
-          avgEntryPrice: execPrice,
+    try {
+      const capitalOrder = await placeCapitalOrder(
+        {
+          apiKey: creds.apiKey,
+          identifier: creds.identifier,
+          apiPassword: creds.apiSecret,
+          mode: creds.connection.mode
+        },
+        {
+          appSymbol: asset.symbol,
+          side,
+          orderType: orderType || "MARKET",
+          quantity: qty,
+          limitPrice: orderType !== "MARKET" ? Number(limitPrice) : void 0,
           stopLoss: Number(stopLoss) > 0 ? Number(stopLoss) : void 0,
-          takeProfit: Number(takeProfit) > 0 ? Number(takeProfit) : void 0,
-          exchangeSource: exchangeName,
-          updatedAt: Date.now()
-        });
-      }
+          takeProfit: Number(takeProfit) > 0 ? Number(takeProfit) : void 0
+        }
+      );
+      const envLabel = creds.connection.mode === "Paper" ? "Capital.com Demo" : "Capital.com Live";
       user.transactions.unshift({
-        id: `TX-${Math.floor(1e3 + Math.random() * 9e3)}`,
+        id: `CAP-${capitalOrder.dealReference.slice(0, 8)}`,
         timestamp: Date.now(),
         symbol: asset.symbol,
-        type: "COMPRA",
+        type: side === "BUY" ? "COMPRA" : "VENTA",
         orderType: orderType || "MARKET",
-        quantity: Number(qty.toFixed(6)),
-        price: execPrice,
-        total: Number(gross.toFixed(2)),
-        fee,
-        exchange: exchangeName,
-        notes: `Orden ${orderType || "MARKET"} ejecutada`
+        quantity: capitalOrder.size,
+        price: Number(execPrice.toFixed(asset.decimals)),
+        total: Number((capitalOrder.size * execPrice).toFixed(2)),
+        fee: 0,
+        exchange: `${creds.connection.label} (${envLabel})`,
+        notes: `Capital.com Ref: ${capitalOrder.dealReference} \xB7 Epic: ${capitalOrder.epic}`
       });
-    } else {
-      const existingIdx = user.positions.findIndex((p) => p.symbol === asset.symbol);
-      if (existingIdx < 0) {
-        res.status(400).json({ error: `No tienes posici\xF3n abierta en ${asset.symbol} para vender.` });
-        return;
-      }
-      const pos = user.positions[existingIdx];
-      if (qty > pos.quantity + 1e-8) {
-        res.status(400).json({
-          error: `Cantidad supera tu tenencia actual (${pos.quantity} ${asset.symbol}).`
-        });
-        return;
-      }
-      const netProceeds = gross - fee;
-      const realizedPnl = Number(((execPrice - pos.avgEntryPrice) * qty - fee).toFixed(2));
-      user.cashBalance += netProceeds;
-      const remaining = Number((pos.quantity - qty).toFixed(6));
-      if (remaining <= 1e-6) {
-        user.positions.splice(existingIdx, 1);
-      } else {
-        pos.quantity = remaining;
-        pos.updatedAt = Date.now();
-      }
-      user.transactions.unshift({
-        id: `TX-${Math.floor(1e3 + Math.random() * 9e3)}`,
-        timestamp: Date.now(),
+      user.notifications.unshift({
+        id: `NOTIF-${crypto3.randomUUID().slice(0, 6)}`,
+        title: `${envLabel}: ${side === "BUY" ? "Compra" : "Venta"} ${asset.symbol}`,
+        message: `Posici\xF3n enviada (${capitalOrder.size} ${capitalOrder.epic}) \xB7 Ref ${capitalOrder.dealReference}.`,
         symbol: asset.symbol,
-        type: "VENTA",
-        orderType: orderType || "MARKET",
-        quantity: Number(qty.toFixed(6)),
-        price: execPrice,
-        total: Number(gross.toFixed(2)),
-        fee,
-        pnl: realizedPnl,
-        exchange: exchangeName,
-        notes: `Venta ${orderType || "MARKET"} ejecutada`
+        severity: "success",
+        createdAt: Date.now(),
+        read: false
       });
+      if (user.notifications.length > 40) user.notifications.pop();
+      creds.connection.status = "Verificado";
+      creds.connection.lastSyncAt = Date.now();
+      store.save();
+      const workspace = store.toPublicWorkspace(user);
+      broadcastToUser(user.userId, "workspace:sync", workspace);
+      res.json({ workspace, capitalOrder });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Error ejecutando la operaci\xF3n en Capital.com.";
+      res.status(400).json({ error: message });
     }
-    user.notifications.unshift({
-      id: `NOTIF-${crypto4.randomUUID().slice(0, 6)}`,
-      title: `Orden ejecutada: ${side === "BUY" ? "Compra" : "Venta"} ${asset.symbol}`,
-      message: `${qty} ${asset.symbol} a $${execPrice.toFixed(asset.decimals)} v\xEDa ${exchangeName}.`,
-      symbol: asset.symbol,
-      severity: "success",
-      createdAt: Date.now(),
-      read: false
-    });
-    if (user.notifications.length > 40) user.notifications.pop();
-    store.save();
-    const workspace = store.toPublicWorkspace(user);
-    broadcastToUser(user.userId, "workspace:sync", workspace);
-    res.json({ workspace });
   });
   app.post("/api/alerts", requireAuth, (req, res) => {
     const user = req.auth.user;
@@ -3340,7 +4152,7 @@ function createApiApp(hooks = {}) {
       return;
     }
     const newAlert = {
-      id: `ALT-${crypto4.randomUUID().slice(0, 6).toUpperCase()}`,
+      id: `ALT-${crypto3.randomUUID().slice(0, 6).toUpperCase()}`,
       symbol,
       indicator,
       operator,
@@ -3358,7 +4170,7 @@ function createApiApp(hooks = {}) {
       newAlert.triggeredCount += 1;
       newAlert.lastTriggeredAt = Date.now();
       const notif = {
-        id: `NOTIF-${crypto4.randomUUID().slice(0, 6)}`,
+        id: `NOTIF-${crypto3.randomUUID().slice(0, 6)}`,
         title: `Alerta activada: ${symbol}`,
         message: check.reason,
         symbol,
@@ -3438,7 +4250,7 @@ function createApiApp(hooks = {}) {
     const user = req.auth.user;
     const topSignal = market.getSignals("1H")[0];
     const testPayload = {
-      id: `PUSH-TEST-${crypto4.randomUUID().slice(0, 6)}`,
+      id: `PUSH-TEST-${crypto3.randomUUID().slice(0, 6)}`,
       title: topSignal ? `Se\xF1al de prueba: ${topSignal.action} ${topSignal.symbol}` : "Alerta de prueba V\xE9rtice Burs\xE1til",
       message: topSignal ? `Confianza ${topSignal.confidence}% \xB7 Entrada $${topSignal.suggestedEntry.toFixed(topSignal.decimals)} \xB7 SL $${topSignal.suggestedStopLoss.toFixed(topSignal.decimals)} \xB7 TP $${topSignal.suggestedTakeProfit.toFixed(topSignal.decimals)}` : "Las notificaciones push en segundo plano est\xE1n activas.",
       symbol: topSignal?.symbol || "NVDA",
@@ -3458,91 +4270,68 @@ function createApiApp(hooks = {}) {
   app.post("/api/exchanges", requireAuth, requireUnlocked, async (req, res) => {
     const user = req.auth.user;
     const { provider, label, mode, apiKey, apiSecret, identifier } = req.body;
-    const validProviders = [
-      "Capital.com",
-      "Binance",
-      "Interactive Brokers",
-      "Alpaca",
-      "Coinbase Pro",
-      "Kraken"
-    ];
+    const validProviders = ["Capital.com"];
     if (!provider || !validProviders.includes(provider)) {
-      res.status(400).json({ error: "Proveedor de exchange o broker inv\xE1lido." });
+      res.status(400).json({ error: "Solo se admite el broker Capital.com." });
       return;
     }
     if (!apiKey || apiKey.trim().length < 6 || !apiSecret || apiSecret.trim().length < 6) {
-      res.status(400).json({ error: "API Key y Contrase\xF1a/Secret deben tener al menos 6 caracteres." });
+      res.status(400).json({ error: "API Key y Contrase\xF1a de API deben tener al menos 6 caracteres." });
       return;
     }
     const cleanMode = mode === "Live" ? "Live" : "Paper";
     const cleanKey = apiKey.trim();
     const cleanSecret = apiSecret.trim();
     const cleanIdentifier = identifier?.trim() || "";
-    if (provider === "Capital.com" && !cleanIdentifier) {
+    if (!cleanIdentifier) {
       res.status(400).json({
         error: "Para conectar Capital.com ingresa tambi\xE9n tu correo de acceso (Identifier)."
       });
       return;
     }
     let status = "Conectado";
-    let message = `API de ${provider} cifrada con AES-256-GCM y vinculada.`;
-    if (provider === "Capital.com") {
-      try {
-        await createCapitalSession({
+    let message = "API de Capital.com cifrada con AES-256-GCM y vinculada.";
+    try {
+      await createCapitalSession({
+        apiKey: cleanKey,
+        identifier: cleanIdentifier,
+        apiPassword: cleanSecret,
+        mode: cleanMode
+      });
+      const snap = await fetchCapitalAccountSnapshot({
+        apiKey: cleanKey,
+        identifier: cleanIdentifier,
+        apiPassword: cleanSecret,
+        mode: cleanMode
+      });
+      void syncCapitalQuotesSafe(
+        {
           apiKey: cleanKey,
           identifier: cleanIdentifier,
           apiPassword: cleanSecret,
           mode: cleanMode
-        });
-        const snap = await fetchCapitalAccountSnapshot({
-          apiKey: cleanKey,
-          identifier: cleanIdentifier,
-          apiPassword: cleanSecret,
-          mode: cleanMode
-        });
-        void syncCapitalQuotesSafe(
-          {
-            apiKey: cleanKey,
-            identifier: cleanIdentifier,
-            apiPassword: cleanSecret,
-            mode: cleanMode
-          },
-          true
-        );
-        status = "Verificado";
-        const acc = snap.accounts.find((a) => a.preferred) || snap.accounts[0];
-        const envName = cleanMode === "Paper" ? "Capital.com Demo" : "Capital.com Live (Real)";
-        message = acc ? `${envName} verificado. Cuenta ${acc.accountName}: ${acc.available.toFixed(2)} ${acc.currency} disponibles.` : `${envName} verificado correctamente.`;
-      } catch (err) {
-        res.status(400).json({
-          error: err instanceof Error ? err.message : "No se pudo autenticar contra Capital.com."
-        });
-        return;
-      }
-    } else if (provider === "Binance") {
-      try {
-        const balances = await fetchBinanceAccountBalances(cleanKey, cleanSecret, cleanMode);
-        status = "Verificado";
-        const usdt = balances.find((b) => b.asset === "USDT");
-        const envName = cleanMode === "Paper" ? "Binance Spot Testnet (Demo)" : "Binance Spot Live (Real)";
-        message = `${envName} verificado correctamente. Saldo USDT disponible: ${(usdt?.free ?? 0).toFixed(2)}.`;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : "No se pudo autenticar contra Binance. Verifica tu API Key, API Secret y entorno (Paper/Live).";
-        res.status(400).json({ error: msg });
-        return;
-      }
-    } else {
+        },
+        true
+      );
       status = "Verificado";
+      const acc = snap.accounts.find((a) => a.preferred) || snap.accounts[0];
+      const envName = cleanMode === "Paper" ? "Capital.com Demo" : "Capital.com Live (Real)";
+      message = acc ? `${envName} verificado. Cuenta ${acc.accountName}: ${acc.available.toFixed(2)} ${acc.currency} disponibles.` : `${envName} verificado correctamente.`;
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : "No se pudo autenticar contra Capital.com."
+      });
+      return;
     }
     user.exchanges.unshift({
-      id: `EX-${crypto4.randomUUID().slice(0, 6).toUpperCase()}`,
-      provider,
-      label: label?.trim().slice(0, 40) || `${provider} ${cleanMode === "Paper" ? "Demo" : "Real"}`,
+      id: `EX-${crypto3.randomUUID().slice(0, 6).toUpperCase()}`,
+      provider: "Capital.com",
+      label: label?.trim().slice(0, 40) || `Capital.com ${cleanMode === "Paper" ? "Demo" : "Real"}`,
       mode: cleanMode,
       maskedKey: maskApiKey(cleanKey),
       encryptedApiKey: encryptSecret(cleanKey),
       encryptedApiSecret: encryptSecret(cleanSecret),
-      ...cleanIdentifier ? { encryptedIdentifier: encryptSecret(cleanIdentifier) } : {},
+      encryptedIdentifier: encryptSecret(cleanIdentifier),
       status,
       lastSyncAt: Date.now(),
       autoSync: true
@@ -3554,173 +4343,210 @@ function createApiApp(hooks = {}) {
   });
   app.post("/api/exchanges/:id/test", requireAuth, async (req, res) => {
     const user = req.auth.user;
-    const ex = user.exchanges.find((e) => e.id === req.params.id);
+    const ex = user.exchanges.find((e) => e.id === req.params.id && e.provider === "Capital.com");
     if (!ex) {
-      res.status(404).json({ error: "Conector no encontrado." });
+      res.status(404).json({ error: "Conector de Capital.com no encontrado." });
       return;
     }
-    if (ex.provider === "Capital.com") {
-      const creds = store.getDecryptedExchangeCredentials(user.userId, ex.id);
-      if (!creds || !creds.identifier) {
-        ex.status = "Error";
-        store.save();
-        res.status(400).json({
-          error: "No se pudieron descifrar las credenciales tras reiniciar el servidor. Revoca y vuelve a conectar Capital.com."
-        });
-        return;
-      }
-      try {
-        const snap = await fetchCapitalAccountSnapshot({
-          apiKey: creds.apiKey,
-          identifier: creds.identifier,
-          apiPassword: creds.apiSecret,
-          mode: ex.mode
-        });
-        ex.status = "Verificado";
-        ex.lastSyncAt = Date.now();
-        store.save();
-        const workspace2 = store.toPublicWorkspace(user);
-        broadcastToUser(user.userId, "workspace:sync", workspace2);
-        const acc = snap.accounts.find((a) => a.preferred) || snap.accounts[0];
-        res.json({
-          workspace: workspace2,
-          message: acc ? `Conexi\xF3n verificada con Capital.com ${ex.mode === "Paper" ? "Demo" : "Live"}. Disponible: ${acc.available.toFixed(2)} ${acc.currency}.` : `Conexi\xF3n verificada con Capital.com ${ex.mode === "Paper" ? "Demo" : "Live"}.`
-        });
-        return;
-      } catch (err) {
-        ex.status = "Error";
-        store.save();
-        const workspace2 = store.toPublicWorkspace(user);
-        broadcastToUser(user.userId, "workspace:sync", workspace2);
-        res.status(400).json({
-          error: err instanceof Error ? err.message : "Fallo al verificar credenciales con Capital.com."
-        });
-        return;
-      }
-    }
-    if (ex.provider === "Binance") {
-      const creds = store.getDecryptedExchangeCredentials(user.userId, ex.id);
-      if (!creds) {
-        ex.status = "Error";
-        store.save();
-        res.status(400).json({
-          error: "No se pudieron descifrar las claves tras reiniciar el servidor. Revoca este conector y vuelve a ingresar tus claves."
-        });
-        return;
-      }
-      try {
-        const balances = await fetchBinanceAccountBalances(creds.apiKey, creds.apiSecret, ex.mode);
-        ex.status = "Verificado";
-        ex.lastSyncAt = Date.now();
-        store.save();
-        const workspace2 = store.toPublicWorkspace(user);
-        broadcastToUser(user.userId, "workspace:sync", workspace2);
-        const usdt = balances.find((b) => b.asset === "USDT");
-        res.json({
-          workspace: workspace2,
-          balances,
-          message: `Conexi\xF3n real verificada con Binance ${ex.mode === "Paper" ? "Testnet" : "Live"}. USDT libre: ${(usdt?.free ?? 0).toFixed(2)}.`
-        });
-        return;
-      } catch (err) {
-        ex.status = "Error";
-        store.save();
-        const workspace2 = store.toPublicWorkspace(user);
-        broadcastToUser(user.userId, "workspace:sync", workspace2);
-        res.status(400).json({
-          error: err instanceof Error ? err.message : "Fallo al verificar credenciales con Binance."
-        });
-        return;
-      }
-    }
-    ex.status = "Verificado";
-    ex.lastSyncAt = Date.now();
-    store.save();
-    const workspace = store.toPublicWorkspace(user);
-    broadcastToUser(user.userId, "workspace:sync", workspace);
-    res.json({ workspace, message: `Conexi\xF3n cifrada verificada con ${ex.provider}.` });
-  });
-  app.get("/api/binance/account", requireAuth, async (req, res) => {
-    const user = req.auth.user;
-    const requestedId = typeof req.query.exchangeId === "string" ? req.query.exchangeId : void 0;
-    const target = requestedId ? user.exchanges.find((e) => e.id === requestedId && e.provider === "Binance") : user.exchanges.find((e) => e.provider === "Binance");
-    if (!target) {
-      res.status(404).json({ error: "No tienes una cuenta de Binance conectada." });
-      return;
-    }
-    const creds = store.getDecryptedExchangeCredentials(user.userId, target.id);
-    if (!creds) {
+    const creds = store.getDecryptedExchangeCredentials(user.userId, ex.id);
+    if (!creds || !creds.identifier) {
+      ex.status = "Error";
+      store.save();
       res.status(400).json({
-        error: "Las claves de Binance no pudieron descifrarse en esta sesi\xF3n. Vuelve a conectar tu API Key y Secret."
+        error: "No se pudieron descifrar las credenciales tras reiniciar el servidor. Revoca y vuelve a conectar Capital.com."
       });
       return;
     }
     try {
-      const [balances, openOrders] = await Promise.all([
-        fetchBinanceAccountBalances(creds.apiKey, creds.apiSecret, target.mode),
-        fetchBinanceOpenOrders(creds.apiKey, creds.apiSecret, target.mode)
-      ]);
-      target.status = "Verificado";
-      target.lastSyncAt = Date.now();
+      const snap = await fetchCapitalAccountSnapshot({
+        apiKey: creds.apiKey,
+        identifier: creds.identifier,
+        apiPassword: creds.apiSecret,
+        mode: ex.mode
+      });
+      ex.status = "Verificado";
+      ex.lastSyncAt = Date.now();
       store.save();
+      const workspace = store.toPublicWorkspace(user);
+      broadcastToUser(user.userId, "workspace:sync", workspace);
+      const acc = snap.accounts.find((a) => a.preferred) || snap.accounts[0];
       res.json({
-        exchange: {
-          id: target.id,
-          label: target.label,
-          mode: target.mode,
-          maskedKey: target.maskedKey,
-          lastSyncAt: target.lastSyncAt
-        },
-        balances,
-        openOrders
+        workspace,
+        message: acc ? `Conexi\xF3n verificada con Capital.com ${ex.mode === "Paper" ? "Demo" : "Live"}. Disponible: ${acc.available.toFixed(2)} ${acc.currency}.` : `Conexi\xF3n verificada con Capital.com ${ex.mode === "Paper" ? "Demo" : "Live"}.`
       });
     } catch (err) {
-      target.status = "Error";
+      ex.status = "Error";
       store.save();
+      const workspace = store.toPublicWorkspace(user);
+      broadcastToUser(user.userId, "workspace:sync", workspace);
       res.status(400).json({
-        error: err instanceof Error ? err.message : "Error consultando cuenta en Binance."
+        error: err instanceof Error ? err.message : "Fallo al verificar credenciales con Capital.com."
       });
     }
   });
-  app.delete(
-    "/api/binance/order/:symbol/:orderId",
-    requireAuth,
-    requireUnlocked,
-    async (req, res) => {
-      const user = req.auth.user;
-      const exchangeId = typeof req.query.exchangeId === "string" ? req.query.exchangeId : void 0;
-      const target = exchangeId ? user.exchanges.find((e) => e.id === exchangeId && e.provider === "Binance") : user.exchanges.find((e) => e.provider === "Binance");
-      if (!target) {
-        res.status(404).json({ error: "Conector de Binance no encontrado." });
-        return;
-      }
-      const creds = store.getDecryptedExchangeCredentials(user.userId, target.id);
-      if (!creds) {
-        res.status(400).json({ error: "Credenciales de Binance no disponibles." });
-        return;
-      }
-      const binanceSymbol = req.params.symbol.toUpperCase();
-      const orderId = Number(req.params.orderId);
-      if (!binanceSymbol || !Number.isFinite(orderId)) {
-        res.status(400).json({ error: "Par\xE1metros de orden inv\xE1lidos." });
-        return;
-      }
+  app.post("/api/risk/evaluate", requireAuth, async (req, res) => {
+    const user = req.auth.user;
+    if (mergeRequestTradingRules(user, req.body?.tradingRules)) {
+      store.save();
+    }
+    if (user.vaultLocked) {
+      res.json({
+        workspace: store.toPublicWorkspace(user),
+        closedEvents: [],
+        openedEvents: [],
+        guardStatuses: {},
+        autoTradeCandidates: scanUserAutoTradeSignals(user)
+      });
+      return;
+    }
+    const { closedEvents, openedEvents, guardStatuses, candidates } = await executeAutomatedTradeCycle(user);
+    res.json({
+      workspace: store.toPublicWorkspace(user),
+      closedEvents,
+      openedEvents,
+      guardStatuses,
+      autoTradeCandidates: candidates
+    });
+  });
+  app.post("/api/autotrade/scan", requireAuth, async (req, res) => {
+    const user = req.auth.user;
+    if (mergeRequestTradingRules(user, req.body?.tradingRules)) {
+      store.save();
+    }
+    await syncMarketForUser(user);
+    const rules = sanitizeTradingRules(user.tradingRules);
+    const schedule = evaluateTradingSchedule(rules);
+    if (user.vaultLocked || !rules.autoTradeEnabled) {
+      const candidates2 = scanUserAutoTradeSignals(user);
+      res.json({
+        workspace: store.toPublicWorkspace(user),
+        candidates: candidates2,
+        closedEvents: [],
+        openedEvents: [],
+        guardStatuses: {},
+        schedule
+      });
+      return;
+    }
+    const { closedEvents, openedEvents, guardStatuses, candidates } = await executeAutomatedTradeCycle(user);
+    res.json({
+      workspace: store.toPublicWorkspace(user),
+      candidates,
+      closedEvents,
+      openedEvents,
+      guardStatuses,
+      schedule
+    });
+  });
+  app.post("/api/positions/close-all", requireAuth, requireUnlocked, async (req, res) => {
+    const user = req.auth.user;
+    const now = Date.now();
+    let closedLocalCount = 0;
+    let closedCapitalPositions = 0;
+    let cancelledCapitalOrders = 0;
+    const errors = [];
+    const localPositions = [...user.positions];
+    for (const pos of localPositions) {
+      const asset = market.getAsset(pos.symbol);
+      const execPrice = asset?.price ?? pos.avgEntryPrice;
+      const decimals = asset?.decimals ?? 2;
+      const posSide = pos.side === "SELL" ? "SELL" : "BUY";
+      const gross = pos.quantity * execPrice;
+      const fee = Number((gross * 8e-4).toFixed(2));
+      const uplUsd = posSide === "SELL" ? (pos.avgEntryPrice - execPrice) * pos.quantity : (execPrice - pos.avgEntryPrice) * pos.quantity;
+      const realizedPnl = Number((uplUsd - fee).toFixed(2));
+      const returnedCash = posSide === "SELL" ? Math.max(0, pos.quantity * pos.avgEntryPrice + uplUsd - fee) : Math.max(0, gross - fee);
+      user.cashBalance += returnedCash;
+      user.transactions.unshift({
+        id: `TX-${Math.floor(1e3 + Math.random() * 9e3)}`,
+        timestamp: now,
+        symbol: pos.symbol,
+        type: posSide === "SELL" ? "COMPRA" : "VENTA",
+        orderType: "MARKET",
+        quantity: pos.quantity,
+        price: Number(execPrice.toFixed(decimals)),
+        total: Number(gross.toFixed(2)),
+        fee,
+        pnl: realizedPnl,
+        exchange: pos.exchangeSource || "Simulador Local",
+        notes: "Cierre masivo al toque (Cerrar Todas)"
+      });
+      closedLocalCount += 1;
+    }
+    user.positions = [];
+    const capitalConnectors = user.exchanges.filter((e) => e.provider === "Capital.com");
+    for (const cap of capitalConnectors) {
+      const creds = store.getDecryptedExchangeCredentials(user.userId, cap.id);
+      if (!creds?.identifier) continue;
+      const credsPayload = {
+        apiKey: creds.apiKey,
+        identifier: creds.identifier,
+        apiPassword: creds.apiSecret,
+        mode: cap.mode
+      };
       try {
-        await cancelBinanceSpotOrder(
-          creds.apiKey,
-          creds.apiSecret,
-          target.mode,
-          binanceSymbol,
-          orderId
-        );
-        res.json({ ok: true, message: `Orden #${orderId} cancelada en Binance.` });
+        const snap = await fetchCapitalAccountSnapshot(credsPayload);
+        for (const capPos of snap.positions) {
+          try {
+            await closeCapitalPosition(credsPayload, capPos.dealId);
+            closedCapitalPositions += 1;
+            user.transactions.unshift({
+              id: `CAP-ALL-${capPos.dealId.slice(0, 7)}`,
+              timestamp: now,
+              symbol: capPos.epic,
+              type: "VENTA",
+              orderType: "MARKET",
+              quantity: capPos.size,
+              price: capPos.bid || capPos.level,
+              total: Number((capPos.size * (capPos.bid || capPos.level)).toFixed(2)),
+              fee: 0,
+              pnl: Number(capPos.upl.toFixed(2)),
+              exchange: cap.label,
+              notes: "Cierre masivo al toque en Capital.com"
+            });
+          } catch (err) {
+            errors.push(`${capPos.epic}: ${err instanceof Error ? err.message : "Error al cerrar"}`);
+          }
+        }
+        for (const ord of snap.workingOrders) {
+          try {
+            await cancelCapitalWorkingOrder(credsPayload, ord.dealId);
+            cancelledCapitalOrders += 1;
+          } catch (err) {
+            errors.push(`Orden ${ord.epic}: ${err instanceof Error ? err.message : "Error al cancelar"}`);
+          }
+        }
       } catch (err) {
-        res.status(400).json({
-          error: err instanceof Error ? err.message : "No se pudo cancelar la orden en Binance."
-        });
+        errors.push(`${cap.label}: ${err instanceof Error ? err.message : "Error consultando Capital.com"}`);
       }
     }
-  );
+    user.positionPeaks = {};
+    const totalClosed = closedLocalCount + closedCapitalPositions + cancelledCapitalOrders;
+    const summaryMsg = totalClosed > 0 ? `Cierre masivo completado: ${closedCapitalPositions} pos. Capital.com, ${cancelledCapitalOrders} \xF3rdenes Capital.com y ${closedLocalCount} pos. locales cerradas.` : "No hab\xEDa posiciones abiertas ni \xF3rdenes pendientes por cerrar.";
+    if (totalClosed > 0) {
+      user.notifications.unshift({
+        id: `NOTIF-${crypto3.randomUUID().slice(0, 6)}`,
+        title: "Cierre Masivo Ejecutado",
+        message: summaryMsg,
+        severity: "info",
+        createdAt: now,
+        read: false
+      });
+      if (user.notifications.length > 40) user.notifications.pop();
+    }
+    store.save();
+    const workspace = store.toPublicWorkspace(user);
+    broadcastToUser(user.userId, "workspace:sync", workspace);
+    res.json({
+      ok: errors.length === 0,
+      workspace,
+      closedLocalCount,
+      closedCapitalPositions,
+      cancelledCapitalOrders,
+      errors,
+      message: summaryMsg
+    });
+  });
   app.get("/api/capital/account", requireAuth, async (req, res) => {
     const user = req.auth.user;
     const requestedId = typeof req.query.exchangeId === "string" ? req.query.exchangeId : void 0;
@@ -3740,14 +4566,46 @@ function createApiApp(hooks = {}) {
       return;
     }
     try {
+      const rawHeaderRules = req.headers["x-trading-rules"];
+      if (typeof rawHeaderRules === "string" && rawHeaderRules.trim()) {
+        try {
+          if (mergeRequestTradingRules(user, JSON.parse(rawHeaderRules))) {
+            store.save();
+          }
+        } catch {
+        }
+      }
       const credsPayload = {
         apiKey: creds.apiKey,
         identifier: creds.identifier,
         apiPassword: creds.apiSecret,
         mode: target.mode
       };
-      const snap = await fetchCapitalAccountSnapshot(credsPayload);
-      void syncCapitalQuotesSafe(credsPayload);
+      let [snap] = await Promise.all([
+        fetchCapitalAccountSnapshot(credsPayload),
+        syncCapitalQuotesWithCoverage(credsPayload)
+      ]);
+      let autoClosedEvents = [];
+      let autoOpenedEvents = [];
+      let guardStatuses = {};
+      let autoTradeCandidates = [];
+      if (req.query.autoGuard === "1" && !user.vaultLocked) {
+        const evalResult = await executeAutomatedTradeCycle(user, {
+          creds: credsPayload,
+          positions: snap.positions,
+          exchangeLabel: `${target.label} (${target.mode === "Paper" ? "Demo" : "Live"})`
+        });
+        autoClosedEvents = evalResult.closedEvents;
+        autoOpenedEvents = evalResult.openedEvents;
+        guardStatuses = evalResult.guardStatuses;
+        autoTradeCandidates = evalResult.candidates;
+        if (autoClosedEvents.some((ev) => ev.source === "CAPITAL") || autoOpenedEvents.some((ev) => ev.source === "CAPITAL")) {
+          try {
+            snap = await fetchCapitalAccountSnapshot(credsPayload);
+          } catch {
+          }
+        }
+      }
       target.status = "Verificado";
       target.lastSyncAt = Date.now();
       store.save();
@@ -3759,7 +4617,12 @@ function createApiApp(hooks = {}) {
           maskedKey: target.maskedKey,
           lastSyncAt: target.lastSyncAt
         },
-        ...snap
+        ...snap,
+        autoClosedEvents,
+        autoOpenedEvents,
+        guardStatuses,
+        autoTradeCandidates,
+        workspace: autoClosedEvents.length > 0 || autoOpenedEvents.length > 0 ? store.toPublicWorkspace(user) : void 0
       });
     } catch (err) {
       target.status = "Error";
@@ -3839,7 +4702,7 @@ function createApiApp(hooks = {}) {
     user.pendingTotpSecret = null;
     user.twoFactorEnabled = true;
     user.notifications.unshift({
-      id: `NOTIF-${crypto4.randomUUID().slice(0, 6)}`,
+      id: `NOTIF-${crypto3.randomUUID().slice(0, 6)}`,
       title: "Autenticaci\xF3n 2FA activada",
       message: "Tu b\xF3veda ahora exige verificaci\xF3n TOTP de 6 d\xEDgitos.",
       severity: "success",
@@ -3867,7 +4730,7 @@ function createApiApp(hooks = {}) {
   });
   app.post("/api/security/biometric/challenge", requireAuth, (req, res) => {
     const user = req.auth.user;
-    const challenge = crypto4.randomBytes(32).toString("base64url");
+    const challenge = crypto3.randomBytes(32).toString("base64url");
     pendingBiometricChallenges.set(user.userId, {
       challenge,
       userId: user.userId,
@@ -3886,7 +4749,7 @@ function createApiApp(hooks = {}) {
       id: credentialId.trim().slice(0, 128),
       label: label?.trim().slice(0, 50) || "Biometr\xEDa del Dispositivo",
       createdAt: Date.now(),
-      publicKeyHint: crypto4.createHash("sha256").update(credentialId).digest("hex").slice(0, 16)
+      publicKeyHint: crypto3.createHash("sha256").update(credentialId).digest("hex").slice(0, 16)
     });
     user.biometricEnabled = true;
     store.save();
@@ -3955,113 +4818,423 @@ function createApiApp(hooks = {}) {
     }
     res.json({ ok: true, message: "Contrase\xF1a de acceso actualizada correctamente." });
   });
+  function extractGroundingSources(response) {
+    const resp = response;
+    const chunks = resp?.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+    const seen = /* @__PURE__ */ new Set();
+    const links = [];
+    for (const chunk of chunks) {
+      const uri = chunk?.web?.uri?.trim();
+      if (!uri || seen.has(uri)) continue;
+      seen.add(uri);
+      links.push({
+        title: chunk?.web?.title?.trim() || "Fuente de noticias",
+        uri
+      });
+      if (links.length >= 6) break;
+    }
+    return links;
+  }
+  function extractJsonObject(rawText) {
+    const cleaned = rawText.replace(/```json\s*/gi, "").replace(/```/g, "").trim();
+    const start = cleaned.indexOf("{");
+    const end = cleaned.lastIndexOf("}");
+    if (start < 0 || end <= start) return null;
+    try {
+      const parsed = JSON.parse(cleaned.slice(start, end + 1));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  async function runUnifiedAIJson(params) {
+    const metaCfg = getMetaApiConfig();
+    const gemini = getGeminiClient();
+    const pref = params.preferred === "META" || params.preferred === "GEMINI" ? params.preferred : "AUTO";
+    if (pref === "META" && !metaCfg) {
+      throw Object.assign(
+        new Error(
+          "Clave META_API_KEY (o LLAMA_API_KEY) no configurada en el servidor. Agr\xE9gala en las variables de entorno (Vercel o Secrets) para activar Meta Llama en tiempo real."
+        ),
+        { statusCode: 503 }
+      );
+    }
+    if (pref === "GEMINI" && !gemini) {
+      throw Object.assign(
+        new Error(
+          "Clave GEMINI_API_KEY no configurada en el servidor. Config\xFArala en Vercel o Secrets para usar Gemini con Google Search."
+        ),
+        { statusCode: 503 }
+      );
+    }
+    if (!metaCfg && !gemini) {
+      throw Object.assign(
+        new Error(
+          "No hay clave IA configurada en el servidor. Configura META_API_KEY (Meta Llama en tiempo real) o GEMINI_API_KEY en Vercel / Secrets."
+        ),
+        { statusCode: 503 }
+      );
+    }
+    const order = pref === "META" ? ["META"] : pref === "GEMINI" ? ["GEMINI"] : metaCfg && gemini ? ["META", "GEMINI"] : metaCfg ? ["META"] : ["GEMINI"];
+    let lastErr = null;
+    for (const provider of order) {
+      if (provider === "META" && metaCfg) {
+        try {
+          const newsRes = params.liveNewsQuery ? await fetchLiveCurrencyNews(params.liveNewsQuery.symbol, params.liveNewsQuery.name, 5) : { headlines: [], sources: [] };
+          const newsBlock = newsRes.headlines.length > 0 ? `
+TITULARES REALES DE INTERNET EN DIRECTO PARA ${params.liveNewsQuery.symbol}:
+${newsRes.headlines.map((h, idx) => `${idx + 1}. ${h.title}${h.pubDate ? ` (${h.pubDate})` : ""}`).join("\n")}
+` : "\n(No se recibieron titulares RSS externos en este segundo; basa la evaluaci\xF3n en las m\xE9tricas t\xE9cnicas y noticias del mercado disponibles.)\n";
+          const metaPrompt = `${params.prompt}
+${newsBlock}
+IMPORTANTE: Devuelve exclusivamente un \xFAnico objeto JSON v\xE1lido sin bloques markdown ni texto extra.`;
+          const resMeta = await callMetaLlamaChat({
+            config: metaCfg,
+            systemInstruction: params.systemInstruction,
+            prompt: metaPrompt
+          });
+          const parsed = extractJsonObject(resMeta.text);
+          if (!parsed) {
+            throw new Error("La API de Meta no devolvi\xF3 un JSON v\xE1lido.");
+          }
+          return {
+            parsed,
+            sources: newsRes.sources,
+            providerUsed: "META",
+            modelUsed: resMeta.modelUsed,
+            latencyMs: resMeta.latencyMs
+          };
+        } catch (err) {
+          lastErr = err instanceof Error ? err : new Error("Error consultando API de Meta.");
+        }
+      }
+      if (provider === "GEMINI" && gemini) {
+        const startedAt = Date.now();
+        try {
+          const response = await gemini.models.generateContent({
+            model: "gemini-4-hydrogen",
+            contents: params.prompt,
+            config: {
+              systemInstruction: params.systemInstruction,
+              tools: [{ googleSearch: {} }]
+            }
+          });
+          const sources = extractGroundingSources(response);
+          const parsed = extractJsonObject(response.text ?? "");
+          if (!parsed) {
+            throw new Error("Gemini no devolvi\xF3 un objeto JSON v\xE1lido.");
+          }
+          return {
+            parsed,
+            sources,
+            providerUsed: "GEMINI",
+            modelUsed: "gemini-4-hydrogen",
+            latencyMs: Date.now() - startedAt
+          };
+        } catch (err) {
+          lastErr = err instanceof Error ? err : new Error("Error consultando Gemini.");
+        }
+      }
+    }
+    throw lastErr || new Error("No se pudo completar el an\xE1lisis IA.");
+  }
   app.post("/api/ai/recommend", requireAuth, async (req, res) => {
     const user = req.auth.user;
-    const { symbol, timeframe, marketScope } = req.body;
+    const { symbol, timeframe, marketScope, aiProvider } = req.body;
     const targetSymbol = symbol || "NVDA";
     const tf = timeframe && ["1m", "5m", "15m", "1H", "1D"].includes(timeframe) ? timeframe : "1H";
+    await syncMarketForUser(user);
     const asset = market.getAsset(targetSymbol);
     if (!asset) {
       res.status(404).json({ error: "Activo no encontrado." });
       return;
     }
-    const ai = getGeminiClient();
-    if (!ai) {
-      res.status(503).json({
-        error: "Clave GEMINI_API_KEY no configurada en el servidor. Config\xFArala en las variables de entorno del proyecto (Vercel o Settings > Secrets) para activar las recomendaciones con IA."
-      });
-      return;
-    }
     const candles = market.getCandles(targetSymbol, tf, 90);
     const snap = computeTechnicalSnapshot(candles);
-    const position = user.positions.find((p) => p.symbol === targetSymbol);
     const allSignals = market.getSignals(tf);
     const scopeText = typeof marketScope === "string" && marketScope.trim() ? marketScope.trim().slice(0, 80) : asset.exchange;
     const scopeSignals = allSignals.filter((s) => scopeText === "Todas las bolsas" || s.exchange === asset.exchange || s.category === asset.category).slice(0, 6).map((s) => `${s.symbol} (${s.exchange}): $${s.price.toFixed(s.decimals)} [${s.action} ${s.confidence}%, var ${s.changePct.toFixed(2)}%]`).join(" | ");
-    const prompt = `Eres un estratega cuantitativo institucional de bolsa y mercados financieros. Analiza los siguientes datos reales en tiempo real de la bolsa elegida por el usuario y responde EXCLUSIVAMENTE en espa\xF1ol con un plan claro para operar en un broker:
+    const todayStr = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+    const prompt = `Fecha actual: ${todayStr}.
+Eres un estratega cuantitativo y macroecon\xF3mico institucional. Consulta noticias mundiales reales (tasas de inter\xE9s, Fed/BCE/BoJ, conflictos geopol\xEDticos, aranceles, datos de inflaci\xF3n/empleo y noticias directas del activo) que est\xE9n afectando HOY al mercado "${scopeText}" y especialmente a ${asset.symbol} (${asset.name}).
 
-Bolsa / Mercado elegido: ${scopeText}
-Resumen de instrumentos en esa bolsa: ${scopeSignals || asset.symbol}
-Activo principal analizado: ${asset.symbol} (${asset.name}) | Bolsa: ${asset.exchange} | Categor\xEDa: ${asset.category}
-Precio actual: ${asset.price} ${asset.currency} | Variaci\xF3n 24h: ${asset.changePct}%
-Temporalidad analizada: ${tf}
-Indicadores t\xE9cnicos calculados:
-- EMA 20: ${snap.ema20?.toFixed(asset.decimals) ?? "N/D"}
-- EMA 50: ${snap.ema50?.toFixed(asset.decimals) ?? "N/D"}
-- RSI (14): ${snap.rsi14?.toFixed(2) ?? "N/D"}
-- MACD Histograma: ${snap.macdHistogram?.toFixed(4) ?? "N/D"}
-- Bandas Bollinger: Superior ${snap.bollingerUpper?.toFixed(asset.decimals) ?? "N/D"}, Inferior ${snap.bollingerLower?.toFixed(asset.decimals) ?? "N/D"}
-- Soporte reciente: ${snap.support.toFixed(asset.decimals)} | Resistencia reciente: ${snap.resistance.toFixed(asset.decimals)}
-- ATR(14): ${snap.atr14?.toFixed(asset.decimals) ?? "N/D"}
+IMPORTANTE: Eval\xFAa de forma ver\xEDdica y objetiva si conviene COMPRAR, VENDER o ESPERAR combinando las noticias mundiales reales con los datos en vivo del broker (${asset.dataSource}):
+- Bolsa / Mercado: ${scopeText}
+- Otros activos en este mercado: ${scopeSignals || asset.symbol}
+- Activo principal: ${asset.symbol} (${asset.name}) | Fuente precio: ${asset.dataSource}
+- Precio en vivo actual: ${asset.price} ${asset.currency}${asset.bid ? ` (Bid ${asset.bid} / Ask ${asset.offer ?? asset.price})` : ""} | Variaci\xF3n 24h: ${asset.changePct}%
+- Temporalidad: ${tf}
+- Indicadores t\xE9cnicos en vivo:
+  * EMA 20: ${snap.ema20?.toFixed(asset.decimals) ?? "N/D"} | EMA 50: ${snap.ema50?.toFixed(asset.decimals) ?? "N/D"}
+  * RSI (14): ${snap.rsi14?.toFixed(2) ?? "N/D"} | MACD Hist: ${snap.macdHistogram?.toFixed(4) ?? "N/D"}
+  * Bollinger: Sup ${snap.bollingerUpper?.toFixed(asset.decimals) ?? "N/D"} / Inf ${snap.bollingerLower?.toFixed(asset.decimals) ?? "N/D"}
+  * Soporte: ${snap.support.toFixed(asset.decimals)} | Resistencia: ${snap.resistance.toFixed(asset.decimals)} | ATR(14): ${snap.atr14?.toFixed(asset.decimals) ?? "N/D"}
+- Perfil de riesgo: ${user.riskProfile} | Broker conectado: Capital.com
 
-Perfil de riesgo del inversor: ${user.riskProfile}
-Efectivo disponible: $${user.cashBalance.toFixed(2)} USD
-Posici\xF3n abierta actual en ${asset.symbol}: ${position ? `${position.quantity} unidades a promedio $${position.avgEntryPrice}` : "Ninguna"}
-
-Genera una recomendaci\xF3n accionable analizando el contexto de la bolsa ${scopeText} y de ${asset.symbol}, indicando acci\xF3n (COMPRAR, VENDER o ESPERAR), nivel de confianza (0-100), precio de entrada, stop-loss, take-profit, ratio riesgo/beneficio, porcentaje sugerido de capital y 3 a 4 pasos concretos de c\xF3mo ejecutar la orden en un broker (tipo de orden, colocaci\xF3n de stop-loss y gesti\xF3n de riesgo).`;
+Responde EXCLUSIVAMENTE en espa\xF1ol con un \xFAnico objeto JSON v\xE1lido (sin texto adicional fuera del JSON) con esta estructura exacta:
+{
+  "action": "COMPRAR" | "VENDER" | "ESPERAR",
+  "confidence": n\xFAmero entre 10 y 99,
+  "entryPrice": n\xFAmero cercano al precio en vivo (${asset.price}),
+  "stopLoss": n\xFAmero realista de protecci\xF3n,
+  "takeProfit": n\xFAmero objetivo realista,
+  "riskReward": "1:X.X",
+  "suggestedAllocationPct": n\xFAmero entre 1 y 25,
+  "macroContext": "Resumen breve de 2 frases con los problemas mundiales, decisiones econ\xF3micas o noticias reales que impactan este activo.",
+  "thesis": "Explicaci\xF3n honesta y fundamentada combinando macro mundial + an\xE1lisis t\xE9cnico.",
+  "brokerSteps": ["Paso 1...", "Paso 2...", "Paso 3..."],
+  "riskWarning": "Advertencia objetiva de riesgo."
+}`;
     try {
-      const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
-        contents: prompt,
-        config: {
-          systemInstruction: "Responde \xFAnicamente JSON v\xE1lido en espa\xF1ol profesional financiero. No prometas retornos garantizados.",
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              action: { type: Type.STRING, description: "COMPRAR, VENDER o ESPERAR" },
-              confidence: { type: Type.NUMBER, description: "Porcentaje de confianza entre 0 y 100" },
-              entryPrice: { type: Type.NUMBER },
-              stopLoss: { type: Type.NUMBER },
-              takeProfit: { type: Type.NUMBER },
-              riskReward: { type: Type.STRING, description: "Ej. 1:2.3" },
-              suggestedAllocationPct: { type: Type.NUMBER },
-              thesis: { type: Type.STRING },
-              brokerSteps: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING }
-              },
-              riskWarning: { type: Type.STRING }
-            },
-            required: [
-              "action",
-              "confidence",
-              "entryPrice",
-              "stopLoss",
-              "takeProfit",
-              "riskReward",
-              "suggestedAllocationPct",
-              "thesis",
-              "brokerSteps",
-              "riskWarning"
-            ]
-          }
-        }
+      const { parsed, sources } = await runUnifiedAIJson({
+        preferred: aiProvider,
+        systemInstruction: "Eres un analista financiero ver\xEDdico. Eval\xFAa noticias actuales de econom\xEDa y geopol\xEDtica mundial e indicadores t\xE9cnicos en tiempo real antes de responder. Responde solo un objeto JSON v\xE1lido en espa\xF1ol. No inventes eventos ni prometas ganancias seguras.",
+        prompt,
+        liveNewsQuery: { symbol: asset.symbol, name: asset.name }
       });
-      const parsed = JSON.parse((response.text ?? "{}").trim());
+      const rawAction = String(parsed.action || "").toUpperCase();
+      const action = rawAction === "COMPRAR" || rawAction === "VENDER" ? rawAction : "ESPERAR";
       const recommendation = {
         symbol: asset.symbol,
-        action: parsed.action === "COMPRAR" || parsed.action === "VENDER" ? parsed.action : "ESPERAR",
+        action,
         confidence: Math.min(99, Math.max(10, Number(parsed.confidence) || 65)),
-        entryPrice: Number(parsed.entryPrice) || snap.suggestedEntry,
-        stopLoss: Number(parsed.stopLoss) || snap.suggestedStopLoss,
-        takeProfit: Number(parsed.takeProfit) || snap.suggestedTakeProfit,
-        riskReward: parsed.riskReward || "1:2.2",
+        entryPrice: Number(parsed.entryPrice) > 0 ? Number(parsed.entryPrice) : snap.suggestedEntry,
+        stopLoss: Number(parsed.stopLoss) > 0 ? Number(parsed.stopLoss) : snap.suggestedStopLoss,
+        takeProfit: Number(parsed.takeProfit) > 0 ? Number(parsed.takeProfit) : snap.suggestedTakeProfit,
+        riskReward: typeof parsed.riskReward === "string" && parsed.riskReward ? parsed.riskReward : "1:2.2",
         suggestedAllocationPct: Math.min(35, Math.max(1, Number(parsed.suggestedAllocationPct) || 5)),
-        thesis: parsed.thesis || snap.reasons.join(" "),
-        brokerSteps: Array.isArray(parsed.brokerSteps) && parsed.brokerSteps.length > 0 ? parsed.brokerSteps : [
-          "Selecciona orden L\xEDmite en tu broker para evitar deslizamiento.",
-          "Configura el Stop-Loss inmediatamente al enviar la orden."
+        macroContext: typeof parsed.macroContext === "string" && parsed.macroContext.trim() ? parsed.macroContext.trim() : void 0,
+        thesis: typeof parsed.thesis === "string" && parsed.thesis.trim() ? parsed.thesis.trim() : snap.reasons.join(" "),
+        brokerSteps: Array.isArray(parsed.brokerSteps) && parsed.brokerSteps.length > 0 ? parsed.brokerSteps.map((s) => String(s)) : [
+          "Verifica el spread Bid/Ask actual antes de confirmar en Capital.com.",
+          "Configura el Stop-Loss y Take-Profit sugeridos en la boleta."
         ],
-        riskWarning: parsed.riskWarning || "El trading burs\xE1til conlleva riesgo de p\xE9rdida. Valida tu tama\xF1o de posici\xF3n antes de operar.",
+        riskWarning: typeof parsed.riskWarning === "string" && parsed.riskWarning.trim() ? parsed.riskWarning.trim() : "El mercado financiero conlleva riesgo real de p\xE9rdida por noticias macro imprevistas.",
+        sources,
+        modeUsed: "AI_WEB",
         generatedAt: Date.now()
       };
       res.json({ recommendation });
     } catch (err) {
+      const statusCode = err?.statusCode;
       const msg = err instanceof Error ? err.message : "Error al consultar el servicio de IA.";
-      const status = msg.includes("403") || msg.includes("PERMISSION_DENIED") ? 403 : msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED") ? 429 : 502;
+      const status = statusCode === 503 ? 503 : msg.includes("403") || msg.includes("401") || msg.includes("PERMISSION_DENIED") ? 403 : msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED") ? 429 : 502;
       res.status(status).json({
-        error: `Error del asesor IA: ${msg}`
+        error: statusCode === 503 ? msg : `Error del asesor IA: ${msg}`
+      });
+    }
+  });
+  app.post("/api/ai/scan-favorites", requireAuth, async (req, res) => {
+    const user = req.auth.user;
+    const { symbols, timeframe, aiProvider } = req.body;
+    const tf = timeframe && ["1m", "5m", "15m", "1H", "1D"].includes(timeframe) ? timeframe : "1H";
+    await syncMarketForUser(user);
+    const requested = Array.isArray(symbols) ? symbols.filter((s) => typeof s === "string").map((s) => s.trim()) : user.favoriteSymbols && user.favoriteSymbols.length > 0 ? user.favoriteSymbols : ["BTC-USD", "EUR/USD", "GBP/USD", "USD/JPY", "XAU/USD", "NVDA"];
+    const targetAssets = requested.map((sym) => market.getAsset(sym)).filter((a) => Boolean(a)).slice(0, 6);
+    if (targetAssets.length === 0) {
+      res.status(400).json({ error: "No se encontraron s\xEDmbolos v\xE1lidos para evaluar." });
+      return;
+    }
+    const snapshotsSummary = targetAssets.map((a) => {
+      const candles = market.getCandles(a.symbol, tf, 90);
+      const snap = computeTechnicalSnapshot(candles);
+      return `- ${a.symbol} (${a.name}, ${a.dataSource}): Precio $${a.price.toFixed(a.decimals)}, Var24h ${a.changePct}%, RSI ${snap.rsi14?.toFixed(1) ?? "N/D"}, Tendencia ${snap.trend}, SL ref $${snap.suggestedStopLoss.toFixed(a.decimals)}, TP ref $${snap.suggestedTakeProfit.toFixed(a.decimals)}`;
+    }).join("\n");
+    const todayStr = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+    const prompt = `Fecha actual: ${todayStr}.
+Revisa las noticias econ\xF3micas y geopol\xEDticas mundiales reales de HOY en Internet (bancos centrales, d\xF3lar, conflictos, inflaci\xF3n, regulaci\xF3n cripto, bolsas globales) y eval\xFAa honestamente si conviene COMPRAR, VENDER o ESPERAR en estos activos en temporalidad ${tf}:
+
+${snapshotsSummary}
+
+Responde EXCLUSIVAMENTE con un objeto JSON v\xE1lido con la clave "verdicts", donde cada clave es el s\xEDmbolo exacto del activo:
+{
+  "verdicts": {
+    "SIMBOLO": {
+      "action": "COMPRAR" | "VENDER" | "ESPERAR",
+      "confidence": n\xFAmero 10..99,
+      "macroReason": "1 frase concreta citando la noticia mundial o factor t\xE9cnico real que justifica la se\xF1al.",
+      "stopLoss": n\xFAmero,
+      "takeProfit": n\xFAmero
+    }
+  }
+}`;
+    try {
+      const { parsed, sources, providerUsed, modelUsed, latencyMs } = await runUnifiedAIJson({
+        preferred: aiProvider,
+        systemInstruction: "Analiza de forma ver\xEDdica usando eventos mundiales actuales e indicadores en vivo. Devuelve \xFAnicamente JSON v\xE1lido en espa\xF1ol.",
+        prompt,
+        liveNewsQuery: { symbol: targetAssets[0].symbol, name: "forex crypto gold stocks" }
+      });
+      const rawVerdicts = parsed.verdicts && typeof parsed.verdicts === "object" ? parsed.verdicts : {};
+      const now = Date.now();
+      const verdicts = {};
+      for (const a of targetAssets) {
+        const entry = rawVerdicts[a.symbol];
+        if (!entry) continue;
+        const rawAct = String(entry.action || "").toUpperCase();
+        const action = rawAct === "COMPRAR" || rawAct === "VENDER" ? rawAct : "ESPERAR";
+        const slNum = Number(entry.stopLoss);
+        const tpNum = Number(entry.takeProfit);
+        const validSl = Number.isFinite(slNum) && slNum > a.price * 0.45 && slNum < a.price * 1.8 ? Number(slNum.toFixed(a.decimals)) : void 0;
+        const validTp = Number.isFinite(tpNum) && tpNum > a.price * 0.45 && tpNum < a.price * 1.8 ? Number(tpNum.toFixed(a.decimals)) : void 0;
+        verdicts[a.symbol] = {
+          symbol: a.symbol,
+          action,
+          confidence: Math.min(99, Math.max(10, Number(entry.confidence) || 65)),
+          macroReason: typeof entry.macroReason === "string" && entry.macroReason.trim() ? entry.macroReason.trim() : "Evaluado con noticias globales e indicadores en vivo.",
+          stopLoss: validSl,
+          takeProfit: validTp,
+          sources,
+          updatedAt: now
+        };
+      }
+      res.json({ verdicts, sources, providerUsed, modelUsed, latencyMs, generatedAt: now });
+    } catch (err) {
+      const statusCode = err?.statusCode;
+      const msg = err instanceof Error ? err.message : "Error al evaluar favoritos con IA.";
+      const status = statusCode === 503 ? 503 : msg.includes("403") || msg.includes("401") || msg.includes("PERMISSION_DENIED") ? 403 : msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED") ? 429 : 502;
+      res.status(status).json({
+        error: statusCode === 503 ? msg : `Error evaluando mercado con IA: ${msg}`
+      });
+    }
+  });
+  app.post("/api/ai/currency-room", requireAuth, async (req, res) => {
+    const user = req.auth.user;
+    const { symbol, timeframe, question, history, aiProvider } = req.body;
+    const targetSymbol = (symbol || "EUR/USD").trim();
+    const tf = timeframe && ["1m", "5m", "15m", "1H", "1D"].includes(timeframe) ? timeframe : "15m";
+    await syncMarketForUser(user);
+    const asset = market.getAsset(targetSymbol);
+    if (!asset) {
+      res.status(404).json({ error: "Divisa o activo no encontrado." });
+      return;
+    }
+    const byTf = {};
+    for (const frame of ALL_AUTO_TRADE_TIMEFRAMES) {
+      byTf[frame] = market.getCandles(asset.symbol, frame, 90);
+    }
+    const snap = computeTechnicalSnapshot(byTf[tf] || []);
+    const multiTf = analyzeAssetAllChartsForAutoTrade({
+      asset,
+      candlesByTimeframe: byTf,
+      minConfidence: user.tradingRules?.autoTradeMinConfidence ?? 80
+    });
+    let capitalContextLine = "Cuenta Capital.com sincronizada en el terminal.";
+    const capConnector = user.exchanges.find((e) => e.provider === "Capital.com" && e.status === "Verificado") || user.exchanges.find((e) => e.provider === "Capital.com");
+    if (capConnector) {
+      const creds = store.getDecryptedExchangeCredentials(user.userId, capConnector.id);
+      if (creds?.identifier) {
+        try {
+          const capSnap = await fetchCapitalAccountSnapshot({
+            apiKey: creds.apiKey,
+            identifier: creds.identifier,
+            apiPassword: creds.apiSecret,
+            mode: creds.connection.mode
+          });
+          const acc = capSnap.accounts.find((a) => a.preferred) || capSnap.accounts[0];
+          const capEpic = mapSymbolToCapitalEpic(asset.symbol);
+          const matchingPos = capSnap.positions.filter(
+            (p) => p.epic === asset.symbol || capEpic && p.epic === capEpic
+          );
+          if (acc) {
+            capitalContextLine = `Capital.com (${capConnector.mode === "Paper" ? "Demo" : "Live"}): Disponible ${acc.available.toFixed(2)} ${acc.currency} | Balance ${acc.balance.toFixed(2)} ${acc.currency} | P&L vivo ${acc.profitLoss.toFixed(2)} | Posiciones en ${asset.symbol}: ${matchingPos.length > 0 ? matchingPos.map((p) => `${p.direction} ${p.size} uds (UPL ${p.upl.toFixed(2)})`).join(", ") : "Ninguna"}.`;
+          }
+        } catch {
+        }
+      }
+    }
+    const tfSummary = ALL_AUTO_TRADE_TIMEFRAMES.map(
+      (f) => `${f}: ${multiTf.timeframeActions[f] === "MANTENER" ? "ESPERAR" : multiTf.timeframeActions[f]}`
+    ).join(" | ");
+    const recentHistory = Array.isArray(history) ? history.slice(-6).filter((h) => h && typeof h.text === "string" && h.text.trim()).map((h) => `${h.role === "user" ? "Operador" : "Analista IA"}: ${String(h.text).trim().slice(0, 260)}`).join("\n") : "";
+    const todayStr = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+    const spread = typeof asset.bid === "number" && typeof asset.offer === "number" ? (asset.offer - asset.bid).toFixed(asset.decimals) : "N/D";
+    const userQuestionBlock = typeof question === "string" && question.trim() ? `PREGUNTA DIRECTA DEL OPERADOR SOBRE ${asset.symbol}: "${question.trim().slice(0, 400)}"` : `El operador est\xE1 observando la sala en vivo de ${asset.symbol} y necesita saber con total claridad si ESTE es el momento de COMPRAR, VENDER o ESPERAR, qu\xE9 noticias mundiales mueven espec\xEDficamente a ${asset.symbol} hoy y qu\xE9 muestran todos sus indicadores.`;
+    const prompt = `Fecha actual: ${todayStr}.
+Trabajas EN VIVO como analista cuantitativo y macroecon\xF3mico conversacional EXCLUSIVAMENTE para el instrumento/divisa: ${asset.symbol} (${asset.name}).
+
+PASO 1 \u2014 NOTICIAS MUNDIALES EN INTERNET SOLO DE ${asset.symbol}:
+Analiza las noticias econ\xF3micas, decisiones de bancos centrales, inflaci\xF3n, empleo, geopol\xEDtica o eventos de \xFAltima hora que est\xE9n afectando ESPEC\xCDFICAMENTE a ${asset.symbol} (${asset.name}) HOY. No incluyas noticias de otras empresas o divisas que no muevan directamente a ${asset.symbol}.
+
+PASO 2 \u2014 MEDICI\xD3N COMPLETA EN VIVO DEL GR\xC1FICO (${asset.dataSource}):
+- Precio actual: ${asset.price.toFixed(asset.decimals)} ${asset.currency} | Bid: ${asset.bid?.toFixed(asset.decimals) ?? "N/D"} | Ask: ${asset.offer?.toFixed(asset.decimals) ?? "N/D"} | Spread: ${spread} | Variaci\xF3n 24h: ${asset.changePct}%
+- Temporalidad principal observada: ${tf}
+- EMA 20: ${snap.ema20?.toFixed(asset.decimals) ?? "N/D"} | EMA 50: ${snap.ema50?.toFixed(asset.decimals) ?? "N/D"} | Tendencia: ${snap.trend}
+- RSI (14): ${snap.rsi14?.toFixed(2) ?? "N/D"}
+- MACD: ${snap.macd?.toFixed(5) ?? "N/D"} | Se\xF1al: ${snap.macdSignal?.toFixed(5) ?? "N/D"} | Histograma: ${snap.macdHistogram?.toFixed(5) ?? "N/D"}
+- Bandas de Bollinger: Sup ${snap.bollingerUpper?.toFixed(asset.decimals) ?? "N/D"} | Media ${snap.bollingerMiddle?.toFixed(asset.decimals) ?? "N/D"} | Inf ${snap.bollingerLower?.toFixed(asset.decimals) ?? "N/D"}
+- ATR (14): ${snap.atr14?.toFixed(asset.decimals) ?? "N/D"} | Soporte: ${snap.support.toFixed(asset.decimals)} | Resistencia: ${snap.resistance.toFixed(asset.decimals)}
+- Lectura simult\xE1nea de los 5 gr\xE1ficos: ${tfSummary} (Alineados: ${multiTf.alignedTimeframes}/${multiTf.totalTimeframes})
+- Historial real del gr\xE1fico (${asset.symbol}): ${multiTf.historicalWinRatePct}% de acierto en ${multiTf.historicalTrades} operaciones simuladas (Factor ganancia: ${multiTf.profitFactor})
+- Cuenta real del operador: ${capitalContextLine}
+
+${recentHistory ? `CONVERSACI\xD3N RECIENTE:
+${recentHistory}
+` : ""}
+${userQuestionBlock}
+
+Responde EXCLUSIVAMENTE en espa\xF1ol con un \xFAnico objeto JSON v\xE1lido (sin markdown ni texto fuera del JSON) con esta estructura exacta:
+{
+  "action": "COMPRAR" | "VENDER" | "ESPERAR",
+  "confidence": n\xFAmero entre 10 y 99,
+  "entryPrice": n\xFAmero cercano al precio actual (${asset.price}),
+  "stopLoss": n\xFAmero t\xE9cnico realista,
+  "takeProfit": n\xFAmero t\xE9cnico realista,
+  "riskReward": "1:X.X",
+  "worldNewsSummary": "Resumen claro de 2 a 3 frases sobre las noticias mundiales REALES encontradas hoy que afectan directamente a ${asset.symbol}.",
+  "conversationalReply": "Respuesta directa en tono conversacional cercano y claro hablando con el operador sobre ${asset.symbol}: explica por qu\xE9 S\xCD o NO es el momento de comprar o vender combinando RSI/EMA/MACD/Bollinger/5 temporalidades y las noticias mundiales.",
+  "spokenSummary": "Frase corta y natural de m\xE1ximo 2 oraciones lista para ser le\xEDda en voz alta, comenzando con el veredicto claro (ejemplo: 'Atenci\xF3n en Euro D\xF3lar: ahora es momento de comprar con 84 por ciento de confianza porque...')."
+}`;
+    try {
+      const { parsed, sources, providerUsed, modelUsed, latencyMs } = await runUnifiedAIJson({
+        preferred: aiProvider,
+        systemInstruction: "Eres un copiloto financiero en vivo especializado en una \xFAnica divisa/activo a la vez. Eval\xFAa noticias mundiales reales, mide todos los indicadores del gr\xE1fico en tiempo real con honestidad y responde SOLO JSON v\xE1lido en espa\xF1ol.",
+        prompt,
+        liveNewsQuery: { symbol: asset.symbol, name: asset.name }
+      });
+      const rawAction = String(parsed.action || "").toUpperCase();
+      const action = rawAction === "COMPRAR" || rawAction === "VENDER" ? rawAction : "ESPERAR";
+      const confidence = Math.min(99, Math.max(10, Number(parsed.confidence) || multiTf.confidence));
+      const entryPrice = Number(parsed.entryPrice) > 0 ? Number(parsed.entryPrice) : asset.price;
+      const stopLoss = Number(parsed.stopLoss) > 0 ? Number(parsed.stopLoss) : multiTf.stopLoss;
+      const takeProfit = Number(parsed.takeProfit) > 0 ? Number(parsed.takeProfit) : multiTf.takeProfit;
+      const worldNewsSummary = typeof parsed.worldNewsSummary === "string" && parsed.worldNewsSummary.trim() ? parsed.worldNewsSummary.trim() : `Sin eventos macro disruptivos adicionales reportados para ${asset.symbol}; el movimiento sigue dominado por flujo t\xE9cnico en ${tf}.`;
+      const conversationalReply = typeof parsed.conversationalReply === "string" && parsed.conversationalReply.trim() ? parsed.conversationalReply.trim() : `Revisando ${asset.symbol} en vivo: la se\xF1al actual es ${action} (${confidence}%). ${snap.reasons.join(" ")}`;
+      const spokenSummary = typeof parsed.spokenSummary === "string" && parsed.spokenSummary.trim() ? parsed.spokenSummary.trim() : action === "COMPRAR" ? `En ${asset.name}, ahora es momento de comprar con ${confidence} por ciento de confianza.` : action === "VENDER" ? `En ${asset.name}, ahora es momento de vender con ${confidence} por ciento de confianza.` : `En ${asset.name}, conviene esperar antes de entrar; la confianza actual es de ${confidence} por ciento.`;
+      const analysis = {
+        symbol: asset.symbol,
+        timeframe: tf,
+        action,
+        confidence,
+        entryPrice,
+        stopLoss,
+        takeProfit,
+        riskReward: typeof parsed.riskReward === "string" && parsed.riskReward.trim() ? parsed.riskReward.trim() : `1:${snap.riskRewardRatio}`,
+        worldNewsSummary,
+        conversationalReply,
+        spokenSummary,
+        providerUsed,
+        modelUsed,
+        latencyMs,
+        multiTimeframe: {
+          alignedTimeframes: multiTf.alignedTimeframes,
+          totalTimeframes: multiTf.totalTimeframes,
+          timeframeActions: multiTf.timeframeActions,
+          historicalWinRatePct: multiTf.historicalWinRatePct,
+          historicalTrades: multiTf.historicalTrades,
+          profitFactor: multiTf.profitFactor,
+          eligible: multiTf.eligible
+        },
+        sources,
+        generatedAt: Date.now()
+      };
+      res.json({ analysis });
+    } catch (err) {
+      const statusCode = err?.statusCode;
+      const msg = err instanceof Error ? err.message : "Error consultando la Sala en Vivo IA.";
+      const status = statusCode === 503 ? 503 : msg.includes("403") || msg.includes("401") || msg.includes("PERMISSION_DENIED") ? 403 : msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED") ? 429 : 502;
+      res.status(status).json({
+        error: statusCode === 503 ? msg : `Error en Sala en Vivo IA (${asset.symbol}): ${msg}`
       });
     }
   });
@@ -4070,7 +5243,9 @@ Genera una recomendaci\xF3n accionable analizando el contexto de la bolsa ${scop
     market,
     store,
     syncCapitalQuotesSafe,
-    dispatchNativePushToUser
+    dispatchNativePushToUser,
+    evaluateUserRiskGuards,
+    executeAutomatedTradeCycle
   };
 }
 var cachedSingleton = null;
