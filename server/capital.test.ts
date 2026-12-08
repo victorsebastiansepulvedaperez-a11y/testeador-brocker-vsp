@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  clearCapitalRateLimitCooldownForTest,
   computeCapitalOrderQuantity,
+  createCapitalSession,
   formatCapitalErrorMessage,
   getCapitalBaseUrl,
+  isCapitalInRateLimitCooldown,
   mapSymbolToCapitalEpic,
   mapTimeframeToCapitalResolution,
   normalizeCapitalOrderLevels,
@@ -241,4 +244,35 @@ test('sanitizeTradingRules supports 50..99 min confidence, opposite-signal closi
   assert.equal(custom.autoTradeSignalSource, 'AI_NEWS');
 });
 
+test('createCapitalSession enforces cooldown after error.too-many.requests without hammering endpoint', async () => {
+  const creds = {
+    apiKey: 'TEST_RATE_LIMIT_KEY',
+    identifier: 'ratelimit@example.com',
+    apiPassword: 'secret',
+    mode: 'Paper' as const,
+  };
+  clearCapitalRateLimitCooldownForTest(creds);
 
+  let fetchCalls = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    fetchCalls += 1;
+    return new Response(JSON.stringify({ errorCode: 'error.too-many.requests' }), {
+      status: 429,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    await assert.rejects(() => createCapitalSession(creds), /límite temporal/i);
+    assert.equal(fetchCalls, 1);
+    assert.equal(isCapitalInRateLimitCooldown(creds), true);
+
+    // Second call during cooldown throws immediately without hitting fetch again
+    await assert.rejects(() => createCapitalSession(creds), /esperando/i);
+    assert.equal(fetchCalls, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+    clearCapitalRateLimitCooldownForTest(creds);
+  }
+});

@@ -292,6 +292,8 @@ export interface TradingRulesConfig {
   fixedDollarRuleEnabled: boolean;
   fixedDollarTakeProfitUsd: number;
   fixedDollarStopLossUsd: number;
+  maxLossStopEnabled?: boolean;
+  maxLossStopUsd?: number;
   secondStopLossEnabled: boolean;
   tpActivationPct: number;
   tpTrailingDropPct: number;

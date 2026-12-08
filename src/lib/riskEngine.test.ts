@@ -226,4 +226,121 @@ test('sanitizeTradingRules clamps autoTrade parameters safely', () => {
   assert.equal(sanitized.autoTradeMaxPositions, 4);
   assert.equal(sanitized.autoTradeSideMode, 'BUY_ONLY');
   assert.equal(sanitized.autoTradeScope, 'ALL');
+  assert.equal(sanitized.maxLossStopEnabled, true);
+  assert.equal(sanitized.maxLossStopUsd, 2);
+});
+
+test('evaluatePositionRiskGuard cuts immediately at -$2.00 MAX_DOLLAR_SL even when fixedDollarRuleEnabled is false', () => {
+  const rules = sanitizeTradingRules({
+    fixedDollarRuleEnabled: false,
+    maxLossStopEnabled: true,
+    maxLossStopUsd: 2,
+    secondStopLossEnabled: true,
+  });
+
+  // Down -$1.50 (above -$2 limit) and far above chart SL -> hold
+  const hold = evaluatePositionRiskGuard(
+    {
+      id: 'deal-max-sl',
+      symbol: 'EURUSD',
+      side: 'BUY',
+      entryPrice: 1.08,
+      currentPrice: 1.0785,
+      quantity: 1000,
+      uplUsd: -1.5,
+      stopLoss: 1.06,
+      takeProfit: 1.12,
+      decimals: 4,
+    },
+    rules,
+  );
+  assert.equal(hold.shouldClose, false);
+
+  // Hits -$2.05 (even before 50% of wide SL) -> cuts immediately via MAX_DOLLAR_SL
+  const cut = evaluatePositionRiskGuard(
+    {
+      id: 'deal-max-sl',
+      symbol: 'EURUSD',
+      side: 'BUY',
+      entryPrice: 1.08,
+      currentPrice: 1.0779,
+      quantity: 1000,
+      uplUsd: -2.05,
+      stopLoss: 1.06,
+      takeProfit: 1.12,
+      decimals: 4,
+    },
+    rules,
+  );
+  assert.equal(cut.shouldClose, true);
+  assert.equal(cut.triggerType, 'MAX_DOLLAR_SL');
+});
+
+test('evaluatePositionRiskGuard lets TP climb to 100% and cuts immediately if it hits 50% and pulls back below 50%', () => {
+  const rules = sanitizeTradingRules({
+    fixedDollarRuleEnabled: false,
+    secondStopLossEnabled: true,
+    tpActivationPct: 50,
+    tpTrailingDropPct: 10,
+  });
+
+  // Entry 100, TP 120 (+$20). Reaches 50% (+$10 at 110) -> armed, let run toward 100%
+  const at50 = evaluatePositionRiskGuard(
+    {
+      id: 'deal-halfway-cut',
+      symbol: 'XAU/USD',
+      side: 'BUY',
+      entryPrice: 100,
+      currentPrice: 110,
+      quantity: 1,
+      uplUsd: 10,
+      stopLoss: 90,
+      takeProfit: 120,
+      prevPeakUsd: 0,
+      prevPeakProgressPct: 0,
+    },
+    rules,
+  );
+  assert.equal(at50.shouldClose, false);
+  assert.equal(at50.secondSlArmed, true);
+
+  // Immediately starts pulling back below 50% (+$9.85, 49.25% progress) -> cuts right away!
+  const pullBackBelow50 = evaluatePositionRiskGuard(
+    {
+      id: 'deal-halfway-cut',
+      symbol: 'XAU/USD',
+      side: 'BUY',
+      entryPrice: 100,
+      currentPrice: 109.85,
+      quantity: 1,
+      uplUsd: 9.85,
+      stopLoss: 90,
+      takeProfit: 120,
+      prevPeakUsd: at50.nextPeakUsd,
+      prevPeakProgressPct: at50.nextPeakProgressPct,
+    },
+    rules,
+  );
+  assert.equal(pullBackBelow50.shouldClose, true);
+  assert.equal(pullBackBelow50.triggerType, 'SECOND_SL_TP');
+
+  // If instead it keeps climbing to 100% (+$20 at 120) -> hits full PRIMARY_TP
+  const at100 = evaluatePositionRiskGuard(
+    {
+      id: 'deal-halfway-cut',
+      symbol: 'XAU/USD',
+      side: 'BUY',
+      entryPrice: 100,
+      currentPrice: 120,
+      quantity: 1,
+      uplUsd: 20,
+      stopLoss: 90,
+      takeProfit: 120,
+      prevPeakUsd: at50.nextPeakUsd,
+      prevPeakProgressPct: at50.nextPeakProgressPct,
+    },
+    rules,
+  );
+  assert.equal(at100.shouldClose, true);
+  assert.equal(at100.triggerType, 'PRIMARY_TP');
 });

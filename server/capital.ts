@@ -20,11 +20,28 @@ export interface CapitalCredentials {
 interface CapitalSessionTokens {
   cst: string;
   securityToken: string;
+  createdAt: number;
   expiresAt: number;
 }
 
 const sessionCache = new Map<string, CapitalSessionTokens>();
 const inFlightSessionCache = new Map<string, Promise<CapitalSessionTokens>>();
+const sessionCooldownByKey = new Map<string, number>();
+
+export function isCapitalInRateLimitCooldown(creds: CapitalCredentials): boolean {
+  const until = sessionCooldownByKey.get(getCacheKey(creds)) ?? 0;
+  return Date.now() < until;
+}
+
+export function clearCapitalRateLimitCooldownForTest(creds?: CapitalCredentials): void {
+  if (creds) {
+    sessionCooldownByKey.delete(getCacheKey(creds));
+    sessionCache.delete(getCacheKey(creds));
+  } else {
+    sessionCooldownByKey.clear();
+    sessionCache.clear();
+  }
+}
 
 const EPIC_MAP: Record<string, string> = {
   NVDA: 'NVDA',
@@ -93,6 +110,9 @@ export function formatCapitalErrorMessage(rawCode: string, context?: { epic?: st
   }
   if (/error\.insufficient\.funds|not enough/i.test(code)) {
     return 'Margen o saldo disponible insuficiente en Capital.com para abrir esa cantidad.';
+  }
+  if (/too-many\.requests|rate.?limit/i.test(code)) {
+    return 'Capital.com alcanzó el límite temporal de consultas; esperando unos segundos para reconectar automáticamente.';
   }
   return code;
 }
@@ -387,6 +407,15 @@ function getCacheKey(creds: CapitalCredentials): string {
 }
 
 export async function createCapitalSession(creds: CapitalCredentials): Promise<CapitalSessionTokens> {
+  const key = getCacheKey(creds);
+  const cooldownUntil = sessionCooldownByKey.get(key) ?? 0;
+  if (Date.now() < cooldownUntil) {
+    const secs = Math.max(1, Math.ceil((cooldownUntil - Date.now()) / 1000));
+    throw new Error(
+      `Capital.com alcanzó límite temporal de consultas; esperando ${secs}s para reconectar automáticamente.`,
+    );
+  }
+
   const baseUrl = getCapitalBaseUrl(creds.mode);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
@@ -416,6 +445,12 @@ export async function createCapitalSession(creds: CapitalCredentials): Promise<C
 
     if (!res.ok) {
       const code = parsed.errorCode || `HTTP ${res.status}`;
+      if (res.status === 429 || /too-many\.requests/i.test(code)) {
+        sessionCooldownByKey.set(key, Date.now() + 35_000);
+        throw new Error(
+          `Capital.com ${creds.mode === 'Paper' ? 'Demo' : 'Live'} alcanzó límite temporal de consultas (${code}). Esperando 35s para reconectar automáticamente.`,
+        );
+      }
       throw new Error(
         `Capital.com ${creds.mode === 'Paper' ? 'Demo' : 'Live'} rechazó el inicio de sesión (${code}). Verifica tu correo, API Key y contraseña de API.`,
       );
@@ -429,12 +464,15 @@ export async function createCapitalSession(creds: CapitalCredentials): Promise<C
       throw new Error('Capital.com no devolvió los tokens de sesión (CST / X-SECURITY-TOKEN).');
     }
 
+    const now = Date.now();
     const session: CapitalSessionTokens = {
       cst,
       securityToken,
-      expiresAt: Date.now() + 8 * 60_000,
+      createdAt: now,
+      expiresAt: now + 8 * 60_000,
     };
-    sessionCache.set(getCacheKey(creds), session);
+    sessionCooldownByKey.delete(key);
+    sessionCache.set(key, session);
     return session;
   } catch (err: unknown) {
     if (err instanceof Error && err.name === 'AbortError') {
@@ -490,9 +528,20 @@ async function capitalRequest<T>(
     });
 
     if (res.status === 401 && retryOn401) {
-      sessionCache.delete(getCacheKey(creds));
-      await getActiveSession(creds, true);
-      return capitalRequest<T>(creds, path, options, false);
+      const key = getCacheKey(creds);
+      const currentCached = sessionCache.get(key);
+      if (!currentCached) {
+        await getActiveSession(creds, true);
+        return capitalRequest<T>(creds, path, options, false);
+      }
+      if (currentCached.cst !== session.cst) {
+        return capitalRequest<T>(creds, path, options, false);
+      }
+      if (Date.now() - session.createdAt > 5_000) {
+        sessionCache.delete(key);
+        await getActiveSession(creds, true);
+        return capitalRequest<T>(creds, path, options, false);
+      }
     }
 
     const text = await res.text();
@@ -506,6 +555,10 @@ async function capitalRequest<T>(
     if (!res.ok) {
       const errObj = parsed as { errorCode?: string };
       const rawCode = String(errObj.errorCode || res.status);
+      if (res.status === 429 || /too-many\.requests/i.test(rawCode)) {
+        const key = getCacheKey(creds);
+        sessionCooldownByKey.set(key, Math.max(sessionCooldownByKey.get(key) ?? 0, Date.now() + 15_000));
+      }
       const translated = formatCapitalErrorMessage(rawCode);
       throw new Error(
         translated === rawCode

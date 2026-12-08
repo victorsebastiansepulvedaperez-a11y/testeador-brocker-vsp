@@ -8,6 +8,8 @@ export const DEFAULT_TRADING_RULES: TradingRulesConfig = {
   fixedDollarRuleEnabled: true,
   fixedDollarTakeProfitUsd: 1,
   fixedDollarStopLossUsd: 1,
+  maxLossStopEnabled: true,
+  maxLossStopUsd: 2,
   secondStopLossEnabled: true,
   tpActivationPct: 50,
   tpTrailingDropPct: 10,
@@ -52,6 +54,7 @@ export function sanitizeTradingRules(
 
   const fixedTp = Number(partial.fixedDollarTakeProfitUsd);
   const fixedSl = Number(partial.fixedDollarStopLossUsd);
+  const maxLossAmt = Number(partial.maxLossStopUsd);
   const tpAct = Number(partial.tpActivationPct);
   const tpDrop = Number(partial.tpTrailingDropPct);
   const autoMinConf = Number(partial.autoTradeMinConfidence);
@@ -101,6 +104,14 @@ export function sanitizeTradingRules(
       Number.isFinite(fixedSl) && fixedSl >= 0.1 && fixedSl <= 100_000
         ? Number(fixedSl.toFixed(2))
         : base.fixedDollarStopLossUsd,
+    maxLossStopEnabled:
+      typeof partial.maxLossStopEnabled === 'boolean'
+        ? partial.maxLossStopEnabled
+        : base.maxLossStopEnabled,
+    maxLossStopUsd:
+      Number.isFinite(maxLossAmt) && maxLossAmt >= 0.1 && maxLossAmt <= 100_000
+        ? Number(maxLossAmt.toFixed(2))
+        : base.maxLossStopUsd,
     secondStopLossEnabled:
       typeof partial.secondStopLossEnabled === 'boolean'
         ? partial.secondStopLossEnabled
@@ -225,6 +236,7 @@ export interface PositionRiskDecision {
   triggerType:
     | 'FIXED_DOLLAR_TP'
     | 'FIXED_DOLLAR_SL'
+    | 'MAX_DOLLAR_SL'
     | 'PRIMARY_SL'
     | 'PRIMARY_TP'
     | 'SECOND_SL_TP'
@@ -328,6 +340,22 @@ export function evaluatePositionRiskGuard(
     }
   }
 
+  // 1B. Hard Max Dollar Stop-Loss (cuts immediately at e.g. -$2.00 USD even in 100% TP mode, without waiting for 50% SL)
+  const maxLossUsd = Math.abs(rules.maxLossStopUsd ?? 2);
+  if (rules.maxLossStopEnabled !== false && maxLossUsd > 0 && pos.uplUsd <= -maxLossUsd) {
+    return {
+      shouldClose: true,
+      triggerType: 'MAX_DOLLAR_SL',
+      reason: `Stop-Loss máximo (-$${maxLossUsd.toFixed(2)} USD) ejecutado en ${pos.symbol}: $${pos.uplUsd.toFixed(2)} USD (protegido sin esperar caída mayor).`,
+      nextPeakUsd,
+      nextPeakProgressPct,
+      progressPct,
+      secondSlArmed,
+      secondSlFloorUsd,
+      secondSlPrice,
+    };
+  }
+
   // 2. Primary Stop-Loss 1 (hard downside guard)
   if (pos.stopLoss && pos.stopLoss > 0) {
     const hitSl =
@@ -362,18 +390,28 @@ export function evaluatePositionRiskGuard(
     };
   }
 
-  // 4. Trailing Stop at 50% of position/TP (armed at >= 50%, closes if profit drops >= tpTrailingDropPct from peak)
+  // 4. Trailing Stop at 50% of position/TP:
+  //    - Once profit hits >= 50% (tpActivationPct), if it turns down below 50% OR pulls back tpTrailingDropPct from peak
+  //      OR risks dropping near $0, close immediately locking positive profit!
   if (secondSlArmed) {
     const lockedProgressPct = nextPeakProgressPct * dropFactor;
     const hitByUsd = secondSlFloorUsd !== null && nextPeakUsd > 0 && pos.uplUsd <= secondSlFloorUsd;
     const hitByPrice =
       hasPriceTp && !rules.fixedDollarRuleEnabled && priceProgressPct <= lockedProgressPct;
+    const hitBackBelowHalfway =
+      nextPeakProgressPct >= rules.tpActivationPct &&
+      progressPct < rules.tpActivationPct &&
+      pos.uplUsd < nextPeakUsd;
+    const hitZeroGuard =
+      nextPeakUsd > 0 && pos.uplUsd <= Math.max(0.05, nextPeakUsd * 0.25);
 
-    if (hitByUsd || hitByPrice) {
+    if (hitByUsd || hitByPrice || hitBackBelowHalfway || hitZeroGuard) {
       return {
         shouldClose: true,
         triggerType: 'SECOND_SL_TP',
-        reason: `Trailing Stop 50% ejecutado en ${pos.symbol}: aseguró +$${pos.uplUsd.toFixed(2)} USD tras alcanzar ${nextPeakProgressPct.toFixed(0)}% y retroceder ${rules.tpTrailingDropPct}%.`,
+        reason: hitBackBelowHalfway
+          ? `Trailing Stop ${rules.tpActivationPct}% ejecutado en ${pos.symbol}: alcanzó ${nextPeakProgressPct.toFixed(0)}% (+$${nextPeakUsd.toFixed(2)}) y comenzó a retroceder bajo ${rules.tpActivationPct}% — cerró en +$${pos.uplUsd.toFixed(2)} USD.`
+          : `Trailing Stop ${rules.tpActivationPct}% ejecutado en ${pos.symbol}: aseguró +$${pos.uplUsd.toFixed(2)} USD tras alcanzar ${nextPeakProgressPct.toFixed(0)}% (+$${nextPeakUsd.toFixed(2)}) y retroceder ${rules.tpTrailingDropPct}%.`,
         nextPeakUsd,
         nextPeakProgressPct,
         progressPct,

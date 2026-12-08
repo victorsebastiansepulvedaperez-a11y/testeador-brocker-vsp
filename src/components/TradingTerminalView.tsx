@@ -870,10 +870,11 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
               </span>
               <span className="text-[11px] text-slate-500 dark:text-slate-400">
                 {tradingRules.fixedDollarRuleEnabled
-                  ? `Corte programado activo: +$${tradingRules.fixedDollarTakeProfitUsd.toFixed(2)} / -$${tradingRules.fixedDollarStopLossUsd.toFixed(2)} USD`
-                  : tradingRules.secondStopLossEnabled
-                    ? `Trailing Stop ${tradingRules.tpActivationPct}% (-${tradingRules.tpTrailingDropPct}% retroceso) activo`
-                    : 'Protección automática pausada'}
+                  ? `Corte +$${tradingRules.fixedDollarTakeProfitUsd.toFixed(2)} / -$${tradingRules.fixedDollarStopLossUsd.toFixed(2)}`
+                  : `TP hasta 100%${tradingRules.maxLossStopEnabled !== false ? ` · SL Máx -$${(tradingRules.maxLossStopUsd ?? 2).toFixed(2)}` : ''}`}
+                {tradingRules.secondStopLossEnabled
+                  ? ` · Trailing ${tradingRules.tpActivationPct}% (corta al retroceder al 50%)`
+                  : ''}
               </span>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
@@ -890,10 +891,10 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                       </div>
                       <div className="text-slate-500 dark:text-slate-400 font-mono">
                         {gs?.secondSlArmed
-                          ? `Trailing 50% Armado · Piso +$${gs.secondSlFloorUsd?.toFixed(2)} (Pico +$${gs.peakUsd.toFixed(2)})`
+                          ? `Trailing 50% Armado · Corta si vuelve a 50% / +$${gs.secondSlFloorUsd?.toFixed(2)} (Pico +$${gs.peakUsd.toFixed(2)})`
                           : tradingRules.fixedDollarRuleEnabled
                             ? `Corte +$${tradingRules.fixedDollarTakeProfitUsd} / -$${tradingRules.fixedDollarStopLossUsd} · Trailing ${tradingRules.tpActivationPct}%`
-                            : `Progreso TP: ${gs?.progressPct ?? 0}% (arma al ${tradingRules.tpActivationPct}%)`}
+                            : `Progreso TP: ${gs?.progressPct ?? 0}% · ${tradingRules.maxLossStopEnabled !== false ? `SL Máx -$${(tradingRules.maxLossStopUsd ?? 2).toFixed(2)}` : 'Sin SL Máx'}`}
                       </div>
                     </div>
                     <span
@@ -981,6 +982,27 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
 
             <button
               type="button"
+              data-testid="toggle-max-loss-btn"
+              disabled={rulesBusy}
+              onClick={() =>
+                void handleRulePatch({
+                  maxLossStopEnabled: tradingRules.maxLossStopEnabled === false,
+                })
+              }
+              title={`Corta inmediatamente si la pérdida alcanza -$${(tradingRules.maxLossStopUsd ?? 2).toFixed(2)} USD (sin esperar 50% de SL), incluso con Corte $1 desactivado`}
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                tradingRules.maxLossStopEnabled !== false
+                  ? 'border-rose-500/50 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <Shield className="w-3.5 h-3.5" aria-hidden="true" />
+              SL Máx -${(tradingRules.maxLossStopUsd ?? 2).toFixed(2)}:{' '}
+              {tradingRules.maxLossStopEnabled !== false ? 'Activo' : 'Pausado'}
+            </button>
+
+            <button
+              type="button"
               data-testid="toggle-second-sl-btn"
               disabled={rulesBusy}
               onClick={() =>
@@ -988,7 +1010,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                   secondStopLossEnabled: !tradingRules.secondStopLossEnabled,
                 })
               }
-              title="Al llegar al 50% de la posición/ganancia arma el Trailing Stop; al llegar a $1 también se corta"
+              title="Deja subir el TP hasta 100%; si llega al 50% y empieza a retroceder, corta automáticamente antes de perder la ganancia"
               className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
                 tradingRules.secondStopLossEnabled
                   ? 'border-sky-500/50 bg-sky-50 dark:bg-sky-950/30 text-sky-700 dark:text-sky-300'
@@ -1056,8 +1078,8 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
 
         <p className="text-[11px] text-slate-500 dark:text-slate-400">
           {tradingRules.fixedDollarRuleEnabled
-            ? `Protección combinada: al llegar al ${tradingRules.tpActivationPct}% de ganancia se arma el Trailing Stop (-${tradingRules.tpTrailingDropPct}% retroceso) y al cruzar +$${tradingRules.fixedDollarTakeProfitUsd.toFixed(2)} o -$${tradingRules.fixedDollarStopLossUsd.toFixed(2)} USD se corta automáticamente.`
-            : `Modo extendido: el Trailing Stop se armará al alcanzar el ${tradingRules.tpActivationPct}% del Take-Profit y cerrará si retrocede ${tradingRules.tpTrailingDropPct}%.`}
+            ? `Protección combinada: corte rápido en +$${tradingRules.fixedDollarTakeProfitUsd.toFixed(2)} / -$${tradingRules.fixedDollarStopLossUsd.toFixed(2)} USD; si llega al ${tradingRules.tpActivationPct}% y retrocede se corta al instante${tradingRules.maxLossStopEnabled !== false ? ` (tope pérdida -$${(tradingRules.maxLossStopUsd ?? 2).toFixed(2)})` : ''}.`
+            : `Modo 100% TP: deja subir la ganancia hasta el 100% de Take-Profit; al cruzar el ${tradingRules.tpActivationPct}% arma el Trailing Stop y corta en el ${tradingRules.tpActivationPct}% si empieza a retroceder antes de caer a cero${tradingRules.maxLossStopEnabled !== false ? `. Stop-Loss máximo activo en -$${(tradingRules.maxLossStopUsd ?? 2).toFixed(2)} USD (no espera caída mayor)` : ''}.`}
           {tradingRules.autoTradeEnabled &&
             ` · Auto-Trade ACTIVO: analiza 1m, 5m, 15m, 1H, 1D e historial; ejecuta órdenes de $${tradingRules.autoTradeAmountUsd} USD al superar ${tradingRules.autoTradeMinConfidence}% y vuelve a operar al cerrarse.`}
         </p>
@@ -1400,7 +1422,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
         )}
 
         {rulesEditOpen && (
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 pt-3 border-t border-slate-200 dark:border-slate-800 text-xs">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3 pt-3 border-t border-slate-200 dark:border-slate-800 text-xs">
             <div>
               <label htmlFor="rule-start" className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
                 Hora inicio
@@ -1453,6 +1475,22 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                 value={tradingRules.fixedDollarStopLossUsd}
                 onChange={(e) =>
                   void handleRulePatch({ fixedDollarStopLossUsd: Number(e.target.value) || 1 })
+                }
+                className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-mono text-slate-900 dark:text-white"
+              />
+            </div>
+            <div>
+              <label htmlFor="rule-max-loss-usd" className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                SL Máx ($ USD)
+              </label>
+              <input
+                id="rule-max-loss-usd"
+                type="number"
+                step="0.5"
+                min="0.5"
+                value={tradingRules.maxLossStopUsd ?? 2}
+                onChange={(e) =>
+                  void handleRulePatch({ maxLossStopUsd: Math.max(0.5, Number(e.target.value) || 2) })
                 }
                 className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-mono text-slate-900 dark:text-white"
               />

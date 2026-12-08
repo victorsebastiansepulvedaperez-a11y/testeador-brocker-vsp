@@ -29,6 +29,7 @@ import {
   fetchCapitalAccountSnapshot,
   fetchCapitalMarketsQuotes,
   fetchCapitalPrices,
+  isCapitalInRateLimitCooldown,
   mapSymbolToCapitalEpic,
   placeCapitalOrder,
   type CapitalCredentials,
@@ -201,10 +202,13 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     creds: CapitalCredentials,
     force = false,
   ): Promise<Set<string>> {
+    if (isCapitalInRateLimitCooldown(creds)) {
+      return new Set(lastCapitalCoveredSymbols);
+    }
     if (inFlightCapitalSync) {
       return inFlightCapitalSync;
     }
-    if (!force && Date.now() - lastCapitalQuoteSyncAt < 1_800 && lastCapitalCoveredSymbols.size > 0) {
+    if (!force && Date.now() - lastCapitalQuoteSyncAt < 3_500 && lastCapitalCoveredSymbols.size > 0) {
       return new Set(lastCapitalCoveredSymbols);
     }
 
@@ -257,17 +261,20 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
     symbols: string[],
     envLabel: 'Capital.com Live' | 'Capital.com Demo',
   ): Promise<void> {
+    if (isCapitalInRateLimitCooldown(creds)) {
+      return;
+    }
     if (inFlightPoolCandleSync) {
       return inFlightPoolCandleSync;
     }
     const now = Date.now();
     const tfs: Timeframe[] = ['5m', '15m', '1H'];
-    const targets = symbols.slice(0, 4);
+    const targets = symbols.slice(0, 3);
     const stalePairs: Array<{ symbol: string; tf: Timeframe }> = [];
     for (const sym of targets) {
       for (const tf of tfs) {
         const key = `${sym}:${tf}`;
-        if (now - (capitalCandleSyncAt.get(key) ?? 0) >= 28_000) {
+        if (now - (capitalCandleSyncAt.get(key) ?? 0) >= 55_000) {
           stalePairs.push({ symbol: sym, tf });
         }
       }
@@ -278,14 +285,17 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
       for (const { symbol, tf } of stalePairs) {
         capitalCandleSyncAt.set(`${symbol}:${tf}`, Date.now());
       }
-      await Promise.allSettled(
-        stalePairs.map(async ({ symbol, tf }) => {
+      for (const { symbol, tf } of stalePairs) {
+        if (isCapitalInRateLimitCooldown(creds)) break;
+        try {
           const capCandles = await fetchCapitalPrices(creds, symbol, tf, 120);
           if (capCandles.length > 0) {
             market.setExternalCandles(symbol, tf, capCandles, envLabel);
           }
-        }),
-      );
+        } catch {
+          // Skip individual symbol/timeframe errors without failing the pool sync
+        }
+      }
     })().finally(() => {
       inFlightPoolCandleSync = null;
     });
@@ -504,6 +514,8 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
             : capPos.offer || capPos.bid || capPos.level;
 
         const prevPeak = user.positionPeaks[peakKey];
+        const notional = capPos.epic.includes('USDJPY') ? capPos.size : capPos.size * capPos.level;
+        const fallbackTpTargetUsd = Math.max(4, Math.min(40, Number((notional * 0.02).toFixed(2))));
         const decision = evaluatePositionRiskGuard(
           {
             id: peakKey,
@@ -518,6 +530,7 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
             decimals,
             prevPeakUsd: prevPeak?.peakUsd,
             prevPeakProgressPct: prevPeak?.peakProgressPct,
+            fallbackTpTargetUsd,
           },
           rules,
         );
@@ -2431,10 +2444,16 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con la clave "verdicts":
             : undefined,
       });
     } catch (err: unknown) {
-      target.status = 'Error';
-      store.save();
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Error consultando cuenta en Capital.com.',
+      const msg = err instanceof Error ? err.message : 'Error consultando cuenta en Capital.com.';
+      const isTransient = /too-many\.requests|límite temporal|Tiempo de espera agotado|rate.?limit/i.test(
+        msg,
+      );
+      if (!isTransient) {
+        target.status = 'Error';
+        store.save();
+      }
+      res.status(isTransient ? 429 : 400).json({
+        error: msg,
       });
     }
   });
