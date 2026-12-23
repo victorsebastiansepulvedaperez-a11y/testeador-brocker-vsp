@@ -22,6 +22,7 @@ export const DEFAULT_TRADING_RULES: TradingRulesConfig = {
   autoTradeTargetExchangeId: 'AUTO',
   autoTradeCloseOnOppositeSignal: true,
   autoTradeSignalSource: 'HYBRID',
+  quantFilterEnabled: false,
 };
 
 export const DEFAULT_FAVORITE_SYMBOLS = ['EUR/USD', 'GBP/USD', 'USD/JPY', 'XAU/USD'];
@@ -148,6 +149,10 @@ export function sanitizeTradingRules(
         ? partial.autoTradeCloseOnOppositeSignal
         : base.autoTradeCloseOnOppositeSignal,
     autoTradeSignalSource: signalSource,
+    quantFilterEnabled:
+      typeof partial.quantFilterEnabled === 'boolean'
+        ? partial.quantFilterEnabled
+        : base.quantFilterEnabled,
   };
 }
 

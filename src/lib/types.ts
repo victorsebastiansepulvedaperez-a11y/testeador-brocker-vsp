@@ -45,6 +45,45 @@ export interface MACDResult {
   histogram: (number | null)[];
 }
 
+export interface MT5IndicatorSignal {
+  name: string;
+  value: string;
+  verdict: 'COMPRAR' | 'VENDER' | 'NEUTRAL';
+  note: string;
+}
+
+export interface QuantitativeAnalysis {
+  symbol: string;
+  sampleSize: number;
+  regime: 'Tendencia Fuerte' | 'Tendencia Moderada' | 'Rango Lateral';
+  action: 'COMPRAR' | 'VENDER' | 'ESPERAR';
+  quantProbabilityPct: number;
+  grade: 'A' | 'B' | 'C' | 'D';
+  buyVotes: number;
+  sellVotes: number;
+  neutralVotes: number;
+  totalIndicators: number;
+  indicators: MT5IndicatorSignal[];
+  bestStrategy: string;
+  winRatePct: number;
+  profitFactor: number;
+  maxDrawdownPct: number;
+  sharpeRatio: number;
+  expectancyPct: number;
+  expectancyUsdPer100: number;
+  totalTrades: number;
+  volatilityPct: number;
+  avgBarMovePct: number;
+  upBarProbabilityPct: number;
+  spreadPct: number | null;
+  spreadToAtrPct: number | null;
+  spreadOk: boolean;
+  riskRewardRatio: number;
+  suggestedRiskPct: number;
+  summary: string;
+  reasons: string[];
+}
+
 export interface TechnicalSnapshot {
   price: number;
   ema20: number | null;
@@ -57,6 +96,17 @@ export interface TechnicalSnapshot {
   bollingerMiddle: number | null;
   bollingerLower: number | null;
   atr14: number | null;
+  stochK?: number | null;
+  stochD?: number | null;
+  adx14?: number | null;
+  plusDI?: number | null;
+  minusDI?: number | null;
+  cci20?: number | null;
+  williamsR?: number | null;
+  mt5Indicators?: MT5IndicatorSignal[];
+  mt5BuyVotes?: number;
+  mt5SellVotes?: number;
+  mt5NeutralVotes?: number;
   support: number;
   resistance: number;
   trend: 'Alcista' | 'Bajista' | 'Neutral';
@@ -306,6 +356,7 @@ export interface TradingRulesConfig {
   autoTradeTargetExchangeId: string;
   autoTradeCloseOnOppositeSignal?: boolean;
   autoTradeSignalSource?: 'HYBRID' | 'TECHNICAL' | 'AI_NEWS';
+  quantFilterEnabled?: boolean;
 }
 
 export interface AutoTradeSignal {
@@ -329,6 +380,21 @@ export interface AutoTradeSignal {
   signalOrigin?: 'GRAFICOS' | 'IA_NOTICIAS' | 'HIBRIDO';
   aiAction?: 'COMPRAR' | 'VENDER' | 'ESPERAR';
   aiConfidence?: number;
+  technicalAction?: 'COMPRAR' | 'VENDER' | 'ESPERAR';
+  technicalConfidence?: number;
+  mt5BuyVotes?: number;
+  mt5SellVotes?: number;
+  mt5TotalIndicators?: number;
+  stochK?: number | null;
+  stochD?: number | null;
+  adx14?: number | null;
+  cci20?: number | null;
+  williamsR?: number | null;
+  expectancyPct?: number;
+  maxDrawdownPct?: number;
+  spreadToAtrPct?: number | null;
+  quantGrade?: 'A' | 'B' | 'C' | 'D';
+  quantRegime?: 'Tendencia Fuerte' | 'Tendencia Moderada' | 'Rango Lateral';
   evaluatedAt: number;
 }
 

@@ -1,11 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  calculateADX,
   calculateBollingerBands,
+  calculateCCI,
   calculateEMA,
   calculateMACD,
   calculateRSI,
   calculateSMA,
+  calculateStochastic,
+  calculateWilliamsR,
   computeTechnicalSnapshot,
 } from './indicators';
 import type { Candle } from './types';
@@ -69,4 +73,39 @@ test('computeTechnicalSnapshot generates actionable levels with positive risk-re
   assert.ok(snap.suggestedTakeProfit > snap.suggestedEntry);
   assert.ok(snap.suggestedStopLoss < snap.suggestedEntry);
   assert.ok(snap.reasons.length > 0);
+  assert.equal(snap.mt5Indicators?.length, 8);
+  assert.equal(
+    (snap.mt5BuyVotes ?? 0) + (snap.mt5SellVotes ?? 0) + (snap.mt5NeutralVotes ?? 0),
+    8,
+  );
+});
+
+test('calculateStochastic, calculateADX, calculateCCI, and calculateWilliamsR return valid MT5 bounds', () => {
+  const candles: Candle[] = Array.from({ length: 80 }, (_, i) => {
+    const base = 100 + i * 0.45 + Math.sin(i / 5) * 1.4;
+    return {
+      time: 1700000000000 + i * 60_000,
+      open: base - 0.2,
+      high: base + 0.8,
+      low: base - 0.7,
+      close: base + 0.15,
+      volume: 1000 + i * 10,
+    };
+  });
+
+  const stoch = calculateStochastic(candles, 14, 3, 3);
+  const lastStoch = stoch[79];
+  assert.ok(lastStoch.k !== null && lastStoch.k >= 0 && lastStoch.k <= 100);
+  assert.ok(lastStoch.d !== null && lastStoch.d >= 0 && lastStoch.d <= 100);
+
+  const adx = calculateADX(candles, 14);
+  const lastAdx = adx[79];
+  assert.ok(lastAdx.adx !== null && lastAdx.adx >= 0 && lastAdx.adx <= 100);
+  assert.ok(lastAdx.plusDI !== null && lastAdx.minusDI !== null);
+
+  const cci = calculateCCI(candles, 20);
+  assert.ok(cci[79] !== null && Number.isFinite(cci[79]));
+
+  const will = calculateWilliamsR(candles, 14);
+  assert.ok(will[79] !== null && will[79]! >= -100 && will[79]! <= 0);
 });

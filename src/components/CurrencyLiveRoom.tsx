@@ -29,6 +29,7 @@ import type {
 } from '../lib/types';
 import { ALL_AUTO_TRADE_TIMEFRAMES, analyzeAssetAllChartsForAutoTrade } from '../lib/autoTrader';
 import { computeTechnicalSnapshot } from '../lib/indicators';
+import { computeQuantitativeAnalysis } from '../lib/quantAgent';
 import { ZoomableAssetChart } from './ZoomableAssetChart';
 import { formatPrice, formatTimeOnly } from '../utils/format';
 
@@ -124,6 +125,11 @@ export const CurrencyLiveRoom: React.FC<CurrencyLiveRoomProps> = ({
   const liveSnap = useMemo(
     () => (activeCandles.length > 0 ? computeTechnicalSnapshot(activeCandles) : snapshot),
     [activeCandles, snapshot],
+  );
+
+  const liveQuant = useMemo(
+    () => computeQuantitativeAnalysis(selectedAsset, activeCandles),
+    [selectedAsset, activeCandles],
   );
 
   // Compute live 5-timeframe + historical backtest evaluation synchronously from current candles
@@ -804,15 +810,145 @@ export const CurrencyLiveRoom: React.FC<CurrencyLiveRoomProps> = ({
           />
         </div>
 
-        {/* All Technical Signals & 5-Timeframe + Historical Measurements */}
+        {/* All Technical Signals, MT5 8-Indicator Matrix & Quantitative Agent */}
         <div className="xl:col-span-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-4 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-bold text-slate-900 dark:text-white">
-              Mediciones Completas del Gráfico
+              Matriz MetaTrader 5 + Agente Cuantitativo
             </span>
-            <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-              Tendencia: {liveSnap.trend}
+            <span
+              className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                liveQuant.grade === 'A'
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  : liveQuant.grade === 'B'
+                    ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                    : liveQuant.grade === 'C'
+                      ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                      : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+              }`}
+            >
+              Grado {liveQuant.grade} · {liveQuant.quantProbabilityPct}%
             </span>
+          </div>
+
+          {/* Side-by-side Comparison: MT5 Historial vs IA + Noticias vs Combinado */}
+          <div className="grid grid-cols-3 gap-1.5 text-center text-[10px] font-mono">
+            <div className="rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/70 p-2">
+              <div className="font-sans text-[9px] uppercase tracking-wider text-slate-500">
+                MT5 Historial
+              </div>
+              <div
+                className={`font-bold ${
+                  liveQuant.action === 'COMPRAR'
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : liveQuant.action === 'VENDER'
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : 'text-amber-600 dark:text-amber-400'
+                }`}
+              >
+                {liveQuant.action} {liveQuant.quantProbabilityPct}%
+              </div>
+              <div className="text-[9px] text-slate-500">
+                {liveQuant.buyVotes}C / {liveQuant.sellVotes}V / {liveQuant.neutralVotes}N
+              </div>
+            </div>
+
+            <div className="rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/70 p-2">
+              <div className="font-sans text-[9px] uppercase tracking-wider text-slate-500">
+                IA + Noticias
+              </div>
+              <div
+                className={`font-bold ${
+                  effectiveAnalysis?.action === 'COMPRAR'
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : effectiveAnalysis?.action === 'VENDER'
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                {effectiveAnalysis ? `${effectiveAnalysis.action} ${effectiveAnalysis.confidence}%` : 'Pendiente'}
+              </div>
+              <div className="text-[9px] text-slate-500">
+                {effectiveAnalysis ? 'Macro + Web' : 'Pulsa analizar'}
+              </div>
+            </div>
+
+            <div className="rounded-md border border-indigo-500/35 bg-indigo-50/60 dark:bg-indigo-950/25 p-2">
+              <div className="font-sans text-[9px] uppercase tracking-wider text-indigo-700 dark:text-indigo-300">
+                Consenso
+              </div>
+              <div
+                className={`font-bold ${
+                  effectiveAnalysis &&
+                  effectiveAnalysis.action === liveQuant.action &&
+                  liveQuant.action !== 'ESPERAR'
+                    ? liveQuant.action === 'COMPRAR'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-rose-600 dark:text-rose-400'
+                    : effectiveAnalysis &&
+                        effectiveAnalysis.action !== liveQuant.action &&
+                        effectiveAnalysis.action !== 'ESPERAR' &&
+                        liveQuant.action !== 'ESPERAR'
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-indigo-700 dark:text-indigo-300'
+                }`}
+              >
+                {effectiveAnalysis
+                  ? effectiveAnalysis.action === liveQuant.action
+                    ? `${liveQuant.action} OK`
+                    : liveQuant.action === 'ESPERAR'
+                      ? effectiveAnalysis.action
+                      : effectiveAnalysis.action === 'ESPERAR'
+                        ? liveQuant.action
+                        : 'DIVERGEN'
+                  : liveQuant.action}
+              </div>
+              <div className="text-[9px] text-slate-500">{liveQuant.regime}</div>
+            </div>
+          </div>
+
+          {/* Quantitative Agent Statistical Summary */}
+          <div
+            data-testid="room-quant-panel"
+            className="rounded-lg border border-indigo-500/25 bg-white dark:bg-slate-950/60 p-2.5 grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px] font-mono tabular-nums"
+          >
+            <div>
+              <span className="block font-sans text-[9px] text-slate-500">Esperanza Mat.</span>
+              <strong
+                className={
+                  liveQuant.expectancyPct >= 0
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-rose-600 dark:text-rose-400'
+                }
+              >
+                {liveQuant.expectancyPct >= 0 ? '+' : ''}
+                {liveQuant.expectancyPct.toFixed(2)}%
+              </strong>
+            </div>
+            <div>
+              <span className="block font-sans text-[9px] text-slate-500">Win / PF</span>
+              <strong className="text-slate-900 dark:text-white">
+                {liveQuant.winRatePct}% / {liveQuant.profitFactor}
+              </strong>
+            </div>
+            <div>
+              <span className="block font-sans text-[9px] text-slate-500">Drawdown Máx</span>
+              <strong className="text-rose-600 dark:text-rose-400">
+                -{liveQuant.maxDrawdownPct}%
+              </strong>
+            </div>
+            <div>
+              <span className="block font-sans text-[9px] text-slate-500">Spread / ATR</span>
+              <strong
+                className={
+                  liveQuant.spreadOk
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-amber-600 dark:text-amber-400'
+                }
+              >
+                {liveQuant.spreadToAtrPct !== null ? `${liveQuant.spreadToAtrPct}%` : 'N/D'}
+              </strong>
+            </div>
           </div>
 
           <div className="grid grid-cols-2 gap-2 text-[11px] font-mono tabular-nums">
@@ -874,6 +1010,45 @@ export const CurrencyLiveRoom: React.FC<CurrencyLiveRoomProps> = ({
               </strong>
             </div>
           </div>
+
+          {/* MT5 8-Indicator Consensus Matrix (Stochastic, ADX, CCI, Williams %R, etc.) */}
+          {liveQuant.indicators.length > 0 && (
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/60 p-2.5 space-y-1.5">
+              <div className="flex items-center justify-between text-[10px]">
+                <span className="font-bold text-slate-800 dark:text-slate-200">
+                  Indicadores MT5 ({liveQuant.buyVotes}C · {liveQuant.sellVotes}V · {liveQuant.neutralVotes}N)
+                </span>
+                <span className="font-mono text-slate-500">
+                  Mejor: {liveQuant.bestStrategy}
+                </span>
+              </div>
+              <div className="divide-y divide-slate-100 dark:divide-slate-800/80 text-[10px]">
+                {liveQuant.indicators.map((ind) => (
+                  <div key={ind.name} className="flex items-center justify-between gap-2 py-1">
+                    <div className="min-w-0">
+                      <span className="font-semibold text-slate-800 dark:text-slate-200">
+                        {ind.name}
+                      </span>
+                      <span className="ml-1.5 font-mono text-slate-500 dark:text-slate-400">
+                        {ind.value}
+                      </span>
+                    </div>
+                    <span
+                      className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[9px] font-bold ${
+                        ind.verdict === 'COMPRAR'
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          : ind.verdict === 'VENDER'
+                            ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                            : 'bg-slate-200/70 dark:bg-slate-800 text-slate-500'
+                      }`}
+                    >
+                      {ind.verdict}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* 5-Timeframe Alignment + Historical Backtest */}
           <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/60 p-3 space-y-2">
@@ -938,8 +1113,9 @@ export const CurrencyLiveRoom: React.FC<CurrencyLiveRoomProps> = ({
           <div className="flex flex-wrap items-center gap-1.5">
             {[
               `¿Es momento de comprar o vender ${selectedAsset.symbol}?`,
+              `Dame tu análisis cuantitativo completo de ${selectedAsset.symbol}`,
               `¿Qué noticias mundiales afectan hoy a ${selectedAsset.symbol}?`,
-              `Explícame qué dicen los indicadores del gráfico`,
+              `Explícame qué dicen Estocástico, ADX y los gráficos`,
             ].map((promptText) => (
               <button
                 key={promptText}

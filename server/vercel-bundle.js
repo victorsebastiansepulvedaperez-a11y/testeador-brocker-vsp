@@ -147,6 +147,151 @@ function calculateATR(candles, period = 14) {
   }
   return result;
 }
+function calculateStochastic(candles, kPeriod = 14, dPeriod = 3, slowing = 3) {
+  const result = candles.map(() => ({ k: null, d: null }));
+  if (candles.length < kPeriod) return result;
+  const rawK = new Array(candles.length).fill(null);
+  for (let i = kPeriod - 1; i < candles.length; i++) {
+    let lowest = Infinity;
+    let highest = -Infinity;
+    for (let j = i - kPeriod + 1; j <= i; j++) {
+      if (candles[j].low < lowest) lowest = candles[j].low;
+      if (candles[j].high > highest) highest = candles[j].high;
+    }
+    const range = highest - lowest;
+    rawK[i] = range > 0 ? (candles[i].close - lowest) / range * 100 : 50;
+  }
+  const slowK = new Array(candles.length).fill(null);
+  for (let i = kPeriod - 1 + slowing - 1; i < candles.length; i++) {
+    let sum = 0;
+    let count = 0;
+    for (let j = i - slowing + 1; j <= i; j++) {
+      if (rawK[j] !== null) {
+        sum += rawK[j];
+        count += 1;
+      }
+    }
+    if (count === slowing) {
+      slowK[i] = Number((sum / slowing).toFixed(2));
+    }
+  }
+  for (let i = kPeriod - 1 + slowing - 1 + dPeriod - 1; i < candles.length; i++) {
+    let sum = 0;
+    let count = 0;
+    for (let j = i - dPeriod + 1; j <= i; j++) {
+      if (slowK[j] !== null) {
+        sum += slowK[j];
+        count += 1;
+      }
+    }
+    const kVal = slowK[i];
+    result[i] = {
+      k: kVal,
+      d: count === dPeriod ? Number((sum / dPeriod).toFixed(2)) : null
+    };
+  }
+  for (let i = 0; i < candles.length; i++) {
+    if (result[i].k === null && slowK[i] !== null) {
+      result[i].k = slowK[i];
+    }
+  }
+  return result;
+}
+function calculateADX(candles, period = 14) {
+  const result = candles.map(() => ({ adx: null, plusDI: null, minusDI: null }));
+  if (candles.length < period * 2) return result;
+  const trs = new Array(candles.length).fill(0);
+  const plusDMs = new Array(candles.length).fill(0);
+  const minusDMs = new Array(candles.length).fill(0);
+  for (let i = 1; i < candles.length; i++) {
+    const upMove = candles[i].high - candles[i - 1].high;
+    const downMove = candles[i - 1].low - candles[i].low;
+    plusDMs[i] = upMove > downMove && upMove > 0 ? upMove : 0;
+    minusDMs[i] = downMove > upMove && downMove > 0 ? downMove : 0;
+    trs[i] = Math.max(
+      candles[i].high - candles[i].low,
+      Math.abs(candles[i].high - candles[i - 1].close),
+      Math.abs(candles[i].low - candles[i - 1].close)
+    );
+  }
+  let smoothTr = 0;
+  let smoothPlus = 0;
+  let smoothMinus = 0;
+  for (let i = 1; i <= period; i++) {
+    smoothTr += trs[i];
+    smoothPlus += plusDMs[i];
+    smoothMinus += minusDMs[i];
+  }
+  const dxValues = new Array(candles.length).fill(null);
+  const computeDI = (tr, pdm, mdm) => {
+    const pdi = tr > 0 ? pdm / tr * 100 : 0;
+    const mdi = tr > 0 ? mdm / tr * 100 : 0;
+    const sum = pdi + mdi;
+    const dx = sum > 0 ? Math.abs(pdi - mdi) / sum * 100 : 0;
+    return { pdi, mdi, dx };
+  };
+  let initDI = computeDI(smoothTr, smoothPlus, smoothMinus);
+  dxValues[period] = initDI.dx;
+  result[period] = {
+    adx: null,
+    plusDI: Number(initDI.pdi.toFixed(2)),
+    minusDI: Number(initDI.mdi.toFixed(2))
+  };
+  for (let i = period + 1; i < candles.length; i++) {
+    smoothTr = smoothTr - smoothTr / period + trs[i];
+    smoothPlus = smoothPlus - smoothPlus / period + plusDMs[i];
+    smoothMinus = smoothMinus - smoothMinus / period + minusDMs[i];
+    initDI = computeDI(smoothTr, smoothPlus, smoothMinus);
+    dxValues[i] = initDI.dx;
+    result[i] = {
+      adx: null,
+      plusDI: Number(initDI.pdi.toFixed(2)),
+      minusDI: Number(initDI.mdi.toFixed(2))
+    };
+  }
+  const adxStart = period * 2 - 1;
+  let dxSum = 0;
+  for (let i = period; i <= adxStart; i++) {
+    dxSum += dxValues[i] ?? 0;
+  }
+  let adx = dxSum / period;
+  result[adxStart].adx = Number(adx.toFixed(2));
+  for (let i = adxStart + 1; i < candles.length; i++) {
+    adx = (adx * (period - 1) + (dxValues[i] ?? 0)) / period;
+    result[i].adx = Number(adx.toFixed(2));
+  }
+  return result;
+}
+function calculateCCI(candles, period = 20) {
+  const result = new Array(candles.length).fill(null);
+  if (candles.length < period || period <= 0) return result;
+  const tp = candles.map((c) => (c.high + c.low + c.close) / 3);
+  for (let i = period - 1; i < candles.length; i++) {
+    let sum = 0;
+    for (let j = i - period + 1; j <= i; j++) sum += tp[j];
+    const sma = sum / period;
+    let madSum = 0;
+    for (let j = i - period + 1; j <= i; j++) madSum += Math.abs(tp[j] - sma);
+    const mad = madSum / period;
+    result[i] = mad > 0 ? Number(((tp[i] - sma) / (0.015 * mad)).toFixed(2)) : 0;
+  }
+  return result;
+}
+function calculateWilliamsR(candles, period = 14) {
+  const result = new Array(candles.length).fill(null);
+  if (candles.length < period || period <= 0) return result;
+  for (let i = period - 1; i < candles.length; i++) {
+    let highest = -Infinity;
+    let lowest = Infinity;
+    for (let j = i - period + 1; j <= i; j++) {
+      if (candles[j].high > highest) highest = candles[j].high;
+      if (candles[j].low < lowest) lowest = candles[j].low;
+    }
+    const range = highest - lowest;
+    result[i] = range > 0 ? Number(((highest - candles[i].close) / range * -100).toFixed(2)) : -50;
+  }
+  return result;
+}
 function computeTechnicalSnapshot(candles) {
   if (candles.length === 0) {
     return {
@@ -182,6 +327,10 @@ function computeTechnicalSnapshot(candles) {
   const macdRes = calculateMACD(closes, 12, 26, 9);
   const bbArr = calculateBollingerBands(closes, 20, 2);
   const atrArr = calculateATR(candles, 14);
+  const stochArr = calculateStochastic(candles, 14, 3, 3);
+  const adxArr = calculateADX(candles, 14);
+  const cciArr = calculateCCI(candles, 20);
+  const willArr = calculateWilliamsR(candles, 14);
   const ema20 = ema20Arr[lastIdx];
   const ema50 = ema50Arr[lastIdx];
   const rsi14 = rsiArr[lastIdx];
@@ -190,63 +339,181 @@ function computeTechnicalSnapshot(candles) {
   const macdHistogram = macdRes.histogram[lastIdx];
   const bb = bbArr[lastIdx];
   const atr14 = atrArr[lastIdx] ?? price * 0.015;
+  const stoch = stochArr[lastIdx];
+  const adxPt = adxArr[lastIdx];
+  const cci20 = cciArr[lastIdx];
+  const williamsR = willArr[lastIdx];
   const lookback = candles.slice(-30);
   const support = Math.min(...lookback.map((c) => c.low));
   const resistance = Math.max(...lookback.map((c) => c.high));
+  const prevEma20 = lastIdx >= 3 ? ema20Arr[lastIdx - 3] : null;
+  const prevHist = lastIdx >= 1 ? macdRes.histogram[lastIdx - 1] : null;
+  const emaSpreadRatio = price > 0 && ema20 !== null && ema50 !== null ? Math.abs(ema20 - ema50) / price : 0;
+  const strongBullEma = ema20 !== null && ema50 !== null && emaSpreadRatio >= 25e-5 && ema20 > ema50 && price > ema20;
+  const strongBearEma = ema20 !== null && ema50 !== null && emaSpreadRatio >= 25e-5 && ema20 < ema50 && price < ema20;
   let score = 0;
   const reasons = [];
   if (ema20 !== null && ema50 !== null) {
-    if (ema20 > ema50 && price > ema20) {
+    if (strongBullEma) {
       score += 2;
       reasons.push("Precio sobre EMA 20 y cruce alcista EMA 20 > EMA 50.");
-    } else if (ema20 < ema50 && price < ema20) {
+    } else if (strongBearEma) {
       score -= 2;
       reasons.push("Precio bajo EMA 20 y cruce bajista EMA 20 < EMA 50.");
+    } else if (price > ema20 && prevEma20 !== null && ema20 > prevEma20 && emaSpreadRatio >= 15e-5) {
+      score += 1;
+      reasons.push("Precio recuperando sobre EMA 20 con pendiente alcista.");
+    } else if (price < ema20 && prevEma20 !== null && ema20 < prevEma20 && emaSpreadRatio >= 15e-5) {
+      score -= 1;
+      reasons.push("Precio presionado bajo EMA 20 con pendiente bajista.");
     } else {
       reasons.push("Medias m\xF3viles EMA 20 y EMA 50 en zona de consolidaci\xF3n.");
     }
   }
   if (rsi14 !== null) {
-    if (rsi14 < 35) {
+    if (strongBullEma && (macd ?? 0) >= 0) {
+      if (rsi14 > 78) {
+        score -= 1;
+        reasons.push(`RSI (14) en ${rsi14.toFixed(1)} advierte extensi\xF3n extrema alcista.`);
+      } else if (rsi14 >= 53) {
+        score += 1;
+        reasons.push(`RSI (14) en ${rsi14.toFixed(1)} confirma impulso alcista.`);
+      } else if (rsi14 <= 47) {
+        score -= 1;
+        reasons.push(`RSI (14) en ${rsi14.toFixed(1)} muestra p\xE9rdida de impulso.`);
+      }
+    } else if (strongBearEma && (macd ?? 0) <= 0) {
+      if (rsi14 < 22) {
+        score += 1;
+        reasons.push(`RSI (14) en ${rsi14.toFixed(1)} advierte sobreventa extrema.`);
+      } else if (rsi14 <= 47) {
+        score -= 1;
+        reasons.push(`RSI (14) en ${rsi14.toFixed(1)} confirma impulso bajista.`);
+      } else if (rsi14 >= 53) {
+        score += 1;
+        reasons.push(`RSI (14) en ${rsi14.toFixed(1)} muestra rebote relativo.`);
+      }
+    } else if (rsi14 < 35) {
       score += 2;
       reasons.push(`RSI (14) en ${rsi14.toFixed(1)} indica sobreventa y posible rebote.`);
     } else if (rsi14 > 70) {
       score -= 2;
       reasons.push(`RSI (14) en ${rsi14.toFixed(1)} advierte sobrecompra t\xE9cnica.`);
-    } else if (rsi14 >= 50) {
+    } else if (rsi14 >= 53) {
       score += 1;
       reasons.push(`RSI (14) en ${rsi14.toFixed(1)} mantiene impulso positivo.`);
-    } else {
+    } else if (rsi14 <= 47) {
       score -= 1;
       reasons.push(`RSI (14) en ${rsi14.toFixed(1)} muestra debilidad relativa.`);
     }
   }
   if (macdHistogram !== null) {
     if (macdHistogram > 0) {
-      score += 1;
+      if ((macd ?? 0) >= 0) {
+        score += 1;
+        if (prevHist !== null && macdHistogram > prevHist) {
+          score += 0.5;
+        }
+      } else {
+        score += 0.5;
+      }
       reasons.push("Histograma MACD positivo respalda presi\xF3n compradora.");
     } else if (macdHistogram < 0) {
-      score -= 1;
+      if ((macd ?? 0) <= 0) {
+        score -= 1;
+        if (prevHist !== null && macdHistogram < prevHist) {
+          score -= 0.5;
+        }
+      } else {
+        score -= 0.5;
+      }
       reasons.push("Histograma MACD negativo se\xF1ala presi\xF3n vendedora.");
     }
   }
-  if (bb.lower !== null && bb.upper !== null) {
-    if (price <= bb.lower * 1.005) {
+  if (bb.lower !== null && bb.upper !== null && bb.upper > bb.lower) {
+    const bbPos = (price - bb.lower) / (bb.upper - bb.lower);
+    if (bbPos <= 0.08 && !strongBearEma) {
       score += 1;
       reasons.push("Cotizaci\xF3n tocando banda inferior de Bollinger.");
-    } else if (price >= bb.upper * 0.995) {
+    } else if (bbPos >= 0.92 && !strongBullEma) {
       score -= 1;
       reasons.push("Cotizaci\xF3n extendida contra banda superior de Bollinger.");
     }
   }
   const trend = score >= 2 ? "Alcista" : score <= -2 ? "Bajista" : "Neutral";
   const action = score >= 2 ? "COMPRAR" : score <= -2 ? "VENDER" : "MANTENER";
-  const confidence = Math.min(92, Math.max(48, 55 + Math.abs(score) * 7));
+  const confidence = Math.min(95, Math.max(48, Math.round(52 + Math.abs(score) * 7.2)));
   const riskUnit = Math.max(atr14 * 1.5, price * 8e-3);
   const suggestedEntry = price;
   const suggestedStopLoss = action === "VENDER" ? price + riskUnit : Math.max(1e-4, price - riskUnit);
   const suggestedTakeProfit = action === "VENDER" ? Math.max(1e-4, price - riskUnit * 2.2) : price + riskUnit * 2.2;
   const riskRewardRatio = 2.2;
+  const mt5Indicators = [];
+  const emaVerdict = strongBullEma ? "COMPRAR" : strongBearEma ? "VENDER" : ema20 !== null && price > ema20 && ema50 !== null && ema20 >= ema50 ? "COMPRAR" : ema20 !== null && price < ema20 && ema50 !== null && ema20 <= ema50 ? "VENDER" : "NEUTRAL";
+  mt5Indicators.push({
+    name: "EMA 20 / 50",
+    value: ema20 !== null && ema50 !== null ? `${ema20.toFixed(4)} / ${ema50.toFixed(4)}` : "N/D",
+    verdict: emaVerdict,
+    note: emaVerdict === "COMPRAR" ? "Estructura alcista" : emaVerdict === "VENDER" ? "Estructura bajista" : "Cruce lateral"
+  });
+  const rsiVerdict = rsi14 === null ? "NEUTRAL" : rsi14 <= 32 || strongBullEma && rsi14 >= 53 && rsi14 <= 75 ? "COMPRAR" : rsi14 >= 68 || strongBearEma && rsi14 <= 47 && rsi14 >= 25 ? "VENDER" : "NEUTRAL";
+  mt5Indicators.push({
+    name: "RSI (14)",
+    value: rsi14 !== null ? rsi14.toFixed(1) : "N/D",
+    verdict: rsiVerdict,
+    note: rsi14 === null ? "Sin datos" : rsi14 <= 32 ? "Sobreventa" : rsi14 >= 68 ? "Sobrecompra" : rsiVerdict === "COMPRAR" ? "Impulso alcista" : rsiVerdict === "VENDER" ? "Impulso bajista" : "Zona neutra"
+  });
+  const stochK = stoch.k;
+  const stochD = stoch.d;
+  const stochVerdict = stochK === null ? "NEUTRAL" : stochK <= 22 || stochD !== null && stochK > stochD && stochK < 78 ? "COMPRAR" : stochK >= 78 || stochD !== null && stochK < stochD && stochK > 22 ? "VENDER" : "NEUTRAL";
+  mt5Indicators.push({
+    name: "Estoc\xE1stico (14,3,3)",
+    value: stochK !== null ? `%K ${stochK.toFixed(1)} / %D ${stochD?.toFixed(1) ?? "\u2014"}` : "N/D",
+    verdict: stochVerdict,
+    note: stochK === null ? "Sin datos" : stochK <= 22 ? "Sobreventa (rebote)" : stochK >= 78 ? "Sobrecompra (giro)" : stochVerdict === "COMPRAR" ? "Cruce %K > %D" : stochVerdict === "VENDER" ? "Cruce %K < %D" : "Sin cruce claro"
+  });
+  const macdVerdict = macdHistogram === null ? "NEUTRAL" : macdHistogram > 0 ? "COMPRAR" : macdHistogram < 0 ? "VENDER" : "NEUTRAL";
+  mt5Indicators.push({
+    name: "MACD (12,26,9)",
+    value: macdHistogram !== null ? `Hist ${macdHistogram.toFixed(5)}` : "N/D",
+    verdict: macdVerdict,
+    note: macdVerdict === "COMPRAR" ? "Momentum positivo" : macdVerdict === "VENDER" ? "Momentum negativo" : "Equilibrio"
+  });
+  const bbPosValue = bb.lower !== null && bb.upper !== null && bb.upper > bb.lower ? (price - bb.lower) / (bb.upper - bb.lower) : null;
+  const bbVerdict = bbPosValue === null ? "NEUTRAL" : bbPosValue <= 0.15 ? "COMPRAR" : bbPosValue >= 0.85 ? "VENDER" : "NEUTRAL";
+  mt5Indicators.push({
+    name: "Bollinger (20,2)",
+    value: bbPosValue !== null ? `${Math.round(bbPosValue * 100)}% banda` : "N/D",
+    verdict: bbVerdict,
+    note: bbVerdict === "COMPRAR" ? "Cerca banda inferior" : bbVerdict === "VENDER" ? "Cerca banda superior" : "Dentro del canal"
+  });
+  const adx14 = adxPt.adx;
+  const plusDI = adxPt.plusDI;
+  const minusDI = adxPt.minusDI;
+  const adxVerdict = adx14 === null || plusDI === null || minusDI === null ? "NEUTRAL" : adx14 >= 20 && plusDI > minusDI + 2 ? "COMPRAR" : adx14 >= 20 && minusDI > plusDI + 2 ? "VENDER" : "NEUTRAL";
+  mt5Indicators.push({
+    name: "ADX (14) / DI",
+    value: adx14 !== null ? `${adx14.toFixed(1)} (+${plusDI?.toFixed(0) ?? 0}/-${minusDI?.toFixed(0) ?? 0})` : "N/D",
+    verdict: adxVerdict,
+    note: adx14 === null ? "Sin datos" : adx14 >= 25 ? `Tendencia fuerte (${adxVerdict === "COMPRAR" ? "alcista" : adxVerdict === "VENDER" ? "bajista" : "mixta"})` : adx14 >= 18 ? "Tendencia moderada" : "Rango lateral d\xE9bil"
+  });
+  const cciVerdict = cci20 === null ? "NEUTRAL" : cci20 <= -100 || strongBullEma && cci20 > 35 ? "COMPRAR" : cci20 >= 100 || strongBearEma && cci20 < -35 ? "VENDER" : "NEUTRAL";
+  mt5Indicators.push({
+    name: "CCI (20)",
+    value: cci20 !== null ? cci20.toFixed(1) : "N/D",
+    verdict: cciVerdict,
+    note: cci20 === null ? "Sin datos" : cci20 <= -100 ? "Desviaci\xF3n baja (compra)" : cci20 >= 100 ? "Desviaci\xF3n alta (venta)" : "Rango medio"
+  });
+  const willVerdict = williamsR === null ? "NEUTRAL" : williamsR <= -80 ? "COMPRAR" : williamsR >= -20 ? "VENDER" : "NEUTRAL";
+  mt5Indicators.push({
+    name: "Williams %R (14)",
+    value: williamsR !== null ? williamsR.toFixed(1) : "N/D",
+    verdict: willVerdict,
+    note: williamsR === null ? "Sin datos" : williamsR <= -80 ? "Sobreventa extrema" : williamsR >= -20 ? "Sobrecompra extrema" : "Zona media"
+  });
+  const mt5BuyVotes = mt5Indicators.filter((i) => i.verdict === "COMPRAR").length;
+  const mt5SellVotes = mt5Indicators.filter((i) => i.verdict === "VENDER").length;
+  const mt5NeutralVotes = mt5Indicators.filter((i) => i.verdict === "NEUTRAL").length;
   return {
     price,
     ema20,
@@ -259,6 +526,17 @@ function computeTechnicalSnapshot(candles) {
     bollingerMiddle: bb.middle,
     bollingerLower: bb.lower,
     atr14,
+    stochK,
+    stochD,
+    adx14,
+    plusDI,
+    minusDI,
+    cci20,
+    williamsR,
+    mt5Indicators,
+    mt5BuyVotes,
+    mt5SellVotes,
+    mt5NeutralVotes,
     support,
     resistance,
     trend,
@@ -429,6 +707,7 @@ var MarketEngine = class {
     this.newsFeed = [];
     this.lastExternalSync = 0;
     this.lastPublicFallbackAt = 0;
+    this.lastPublicCandlesAt = 0;
     this.inFlightPublicFallback = null;
     this.initializeMarket();
   }
@@ -559,6 +838,30 @@ var MarketEngine = class {
       }
     ];
   }
+  parseYahooCandlesFromResponse(data, decimals) {
+    const res = data?.chart?.result?.[0];
+    const ts = res?.timestamp;
+    const q = res?.indicators?.quote?.[0];
+    if (!Array.isArray(ts) || !q || !Array.isArray(q.close)) return [];
+    const out = [];
+    for (let i = 0; i < ts.length; i++) {
+      const close = q.close[i];
+      const open = q.open?.[i] ?? close;
+      const high = q.high?.[i] ?? close;
+      const low = q.low?.[i] ?? close;
+      if (typeof ts[i] === "number" && typeof open === "number" && typeof high === "number" && typeof low === "number" && typeof close === "number" && Number.isFinite(close) && close > 0) {
+        out.push({
+          time: ts[i] * 1e3,
+          open: Number(open.toFixed(decimals)),
+          high: Number(Math.max(open, close, high).toFixed(decimals)),
+          low: Number(Math.max(1e-4, Math.min(open, close, low)).toFixed(decimals)),
+          close: Number(close.toFixed(decimals)),
+          volume: typeof q.volume?.[i] === "number" && Number.isFinite(q.volume[i]) ? Math.round(q.volume[i]) : 0
+        });
+      }
+    }
+    return out;
+  }
   async syncLivePublicFallbackQuotes(skipSymbols = /* @__PURE__ */ new Set()) {
     if (this.inFlightPublicFallback) {
       return this.inFlightPublicFallback;
@@ -567,7 +870,12 @@ var MarketEngine = class {
       return false;
     }
     const runner = (async () => {
-      this.lastPublicFallbackAt = Date.now();
+      const now = Date.now();
+      this.lastPublicFallbackAt = now;
+      const shouldRefreshCandles = now - this.lastPublicCandlesAt >= 28e3;
+      if (shouldRefreshCandles) {
+        this.lastPublicCandlesAt = now;
+      }
       const quotes = [];
       const fetchWithTimeout = async (url, ms = 3200) => {
         const controller = new AbortController();
@@ -592,6 +900,40 @@ var MarketEngine = class {
             `https://api.coinbase.com/v2/prices/${encodeURIComponent(sym)}/spot`
           );
           const price = Number(data?.data?.amount);
+          if (shouldRefreshCandles) {
+            const assetMeta = this.assets.get(sym);
+            const decimals = assetMeta?.decimals ?? 2;
+            const candleJobs = [
+              ["5m", 300],
+              ["15m", 900],
+              ["1H", 3600]
+            ];
+            await Promise.allSettled(
+              candleJobs.map(async ([tfKey, gran]) => {
+                const rawArr = await fetchWithTimeout(
+                  `https://api.exchange.coinbase.com/products/${encodeURIComponent(sym)}/candles?granularity=${gran}`,
+                  3500
+                );
+                if (!Array.isArray(rawArr) || rawArr.length < 20) return;
+                const parsed = rawArr.filter((row) => Array.isArray(row) && row.length >= 6).map((row) => ({
+                  time: Number(row[0]) * 1e3,
+                  low: Number(Number(row[1]).toFixed(decimals)),
+                  high: Number(Number(row[2]).toFixed(decimals)),
+                  open: Number(Number(row[3]).toFixed(decimals)),
+                  close: Number(Number(row[4]).toFixed(decimals)),
+                  volume: Math.round(Number(row[5]) || 0)
+                })).sort((a, b) => a.time - b.time).slice(-140);
+                if (parsed.length >= 20) {
+                  this.setExternalCandles(
+                    sym,
+                    tfKey,
+                    parsed,
+                    assetMeta?.dataSource.startsWith("Capital.com") ? assetMeta.dataSource : "Mercado en Vivo"
+                  );
+                }
+              })
+            );
+          }
           if (Number.isFinite(price) && price > 0) {
             return { symbol: sym, price };
           }
@@ -612,12 +954,53 @@ var MarketEngine = class {
         ["MSFT", "MSFT"],
         ["SPY", "SPY"]
       ];
-      const missingYahoo = yahooPairs.filter(([sym]) => !skipSymbols.has(sym));
+      const yahooQuotesToFetch = yahooPairs.filter(
+        ([sym]) => !skipSymbols.has(sym) || shouldRefreshCandles
+      );
       const yahooResults = await Promise.allSettled(
-        missingYahoo.map(async ([sym, ticker]) => {
+        yahooQuotesToFetch.map(async ([sym, ticker]) => {
+          const assetMeta = this.assets.get(sym);
+          const decimals = assetMeta?.decimals ?? 2;
           const data = await fetchWithTimeout(
             `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=5m&range=1d`
           );
+          if (shouldRefreshCandles && data) {
+            const candles5m = this.parseYahooCandlesFromResponse(data, decimals);
+            if (candles5m.length >= 25) {
+              const targetSource = assetMeta?.dataSource.startsWith("Capital.com") ? assetMeta.dataSource : "Mercado en Vivo";
+              this.setExternalCandles(sym, "5m", candles5m.slice(-140), targetSource);
+            }
+            const [res15m, res1h] = await Promise.allSettled([
+              fetchWithTimeout(
+                `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=15m&range=5d`,
+                3500
+              ),
+              fetchWithTimeout(
+                `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1h&range=1mo`,
+                3500
+              )
+            ]);
+            const sourceLabel = assetMeta?.dataSource.startsWith("Capital.com") ? assetMeta.dataSource : "Mercado en Vivo";
+            if (res15m.status === "fulfilled" && res15m.value) {
+              const c15 = this.parseYahooCandlesFromResponse(
+                res15m.value,
+                decimals
+              );
+              if (c15.length >= 25) {
+                this.setExternalCandles(sym, "15m", c15.slice(-140), sourceLabel);
+              }
+            }
+            if (res1h.status === "fulfilled" && res1h.value) {
+              const c1h = this.parseYahooCandlesFromResponse(
+                res1h.value,
+                decimals
+              );
+              if (c1h.length >= 25) {
+                this.setExternalCandles(sym, "1H", c1h.slice(-140), sourceLabel);
+              }
+            }
+          }
+          if (skipSymbols.has(sym)) return null;
           const meta = data?.chart?.result?.[0]?.meta;
           const price = Number(meta?.regularMarketPrice);
           const prev = Number(meta?.chartPreviousClose);
@@ -635,8 +1018,8 @@ var MarketEngine = class {
       for (const r of yahooResults) {
         if (r.status === "fulfilled" && r.value) quotes.push(r.value);
       }
-      if (quotes.length === 0) return false;
-      return this.applyExternalMarketQuotes(quotes, "Mercado en Vivo");
+      if (quotes.length === 0) return shouldRefreshCandles;
+      return this.applyExternalMarketQuotes(quotes, "Mercado en Vivo") || shouldRefreshCandles;
     })().finally(() => {
       this.inFlightPublicFallback = null;
     });
@@ -848,6 +1231,8 @@ var DEFAULT_TRADING_RULES = {
   fixedDollarRuleEnabled: true,
   fixedDollarTakeProfitUsd: 1,
   fixedDollarStopLossUsd: 1,
+  maxLossStopEnabled: true,
+  maxLossStopUsd: 2,
   secondStopLossEnabled: true,
   tpActivationPct: 50,
   tpTrailingDropPct: 10,
@@ -857,7 +1242,10 @@ var DEFAULT_TRADING_RULES = {
   autoTradeMaxPositions: 3,
   autoTradeSideMode: "BOTH",
   autoTradeScope: "FAVORITES",
-  autoTradeTargetExchangeId: "AUTO"
+  autoTradeTargetExchangeId: "AUTO",
+  autoTradeCloseOnOppositeSignal: true,
+  autoTradeSignalSource: "HYBRID",
+  quantFilterEnabled: false
 };
 var DEFAULT_FAVORITE_SYMBOLS = ["EUR/USD", "GBP/USD", "USD/JPY", "XAU/USD"];
 function sanitizeTradingRules(partial) {
@@ -883,6 +1271,7 @@ function sanitizeTradingRules(partial) {
   }
   const fixedTp = Number(partial.fixedDollarTakeProfitUsd);
   const fixedSl = Number(partial.fixedDollarStopLossUsd);
+  const maxLossAmt = Number(partial.maxLossStopUsd);
   const tpAct = Number(partial.tpActivationPct);
   const tpDrop = Number(partial.tpTrailingDropPct);
   const autoMinConf = Number(partial.autoTradeMinConfidence);
@@ -890,6 +1279,7 @@ function sanitizeTradingRules(partial) {
   const autoMaxPos = Number(partial.autoTradeMaxPositions);
   const sideMode = partial.autoTradeSideMode === "BUY_ONLY" || partial.autoTradeSideMode === "SELL_ONLY" || partial.autoTradeSideMode === "BOTH" ? partial.autoTradeSideMode : base.autoTradeSideMode;
   const scope = partial.autoTradeScope === "ALL" || partial.autoTradeScope === "FAVORITES" ? partial.autoTradeScope : base.autoTradeScope;
+  const signalSource = partial.autoTradeSignalSource === "HYBRID" || partial.autoTradeSignalSource === "TECHNICAL" || partial.autoTradeSignalSource === "AI_NEWS" ? partial.autoTradeSignalSource : base.autoTradeSignalSource;
   const rawTarget = typeof partial.autoTradeTargetExchangeId === "string" && partial.autoTradeTargetExchangeId.trim() ? partial.autoTradeTargetExchangeId.trim().slice(0, 64) : base.autoTradeTargetExchangeId;
   const targetExchangeId = rawTarget === "SIMULATOR" ? "AUTO" : rawTarget;
   return {
@@ -900,16 +1290,21 @@ function sanitizeTradingRules(partial) {
     fixedDollarRuleEnabled: typeof partial.fixedDollarRuleEnabled === "boolean" ? partial.fixedDollarRuleEnabled : base.fixedDollarRuleEnabled,
     fixedDollarTakeProfitUsd: Number.isFinite(fixedTp) && fixedTp >= 0.1 && fixedTp <= 1e5 ? Number(fixedTp.toFixed(2)) : base.fixedDollarTakeProfitUsd,
     fixedDollarStopLossUsd: Number.isFinite(fixedSl) && fixedSl >= 0.1 && fixedSl <= 1e5 ? Number(fixedSl.toFixed(2)) : base.fixedDollarStopLossUsd,
+    maxLossStopEnabled: typeof partial.maxLossStopEnabled === "boolean" ? partial.maxLossStopEnabled : base.maxLossStopEnabled,
+    maxLossStopUsd: Number.isFinite(maxLossAmt) && maxLossAmt >= 0.1 && maxLossAmt <= 1e5 ? Number(maxLossAmt.toFixed(2)) : base.maxLossStopUsd,
     secondStopLossEnabled: typeof partial.secondStopLossEnabled === "boolean" ? partial.secondStopLossEnabled : base.secondStopLossEnabled,
     tpActivationPct: Number.isFinite(tpAct) && tpAct >= 10 && tpAct <= 95 ? Number(tpAct.toFixed(1)) : base.tpActivationPct,
     tpTrailingDropPct: Number.isFinite(tpDrop) && tpDrop >= 1 && tpDrop <= 80 ? Number(tpDrop.toFixed(1)) : base.tpTrailingDropPct,
     autoTradeEnabled: typeof partial.autoTradeEnabled === "boolean" ? partial.autoTradeEnabled : base.autoTradeEnabled,
-    autoTradeMinConfidence: Number.isFinite(autoMinConf) && autoMinConf >= 60 && autoMinConf <= 99 ? Math.round(autoMinConf) : base.autoTradeMinConfidence,
+    autoTradeMinConfidence: Number.isFinite(autoMinConf) && autoMinConf >= 50 && autoMinConf <= 99 ? Math.round(autoMinConf) : base.autoTradeMinConfidence,
     autoTradeAmountUsd: Number.isFinite(autoAmt) && autoAmt >= 1 && autoAmt <= 1e5 ? Number(autoAmt.toFixed(2)) : base.autoTradeAmountUsd,
     autoTradeMaxPositions: Number.isFinite(autoMaxPos) && autoMaxPos >= 1 && autoMaxPos <= 10 ? Math.round(autoMaxPos) : base.autoTradeMaxPositions,
     autoTradeSideMode: sideMode,
     autoTradeScope: scope,
-    autoTradeTargetExchangeId: targetExchangeId
+    autoTradeTargetExchangeId: targetExchangeId,
+    autoTradeCloseOnOppositeSignal: typeof partial.autoTradeCloseOnOppositeSignal === "boolean" ? partial.autoTradeCloseOnOppositeSignal : base.autoTradeCloseOnOppositeSignal,
+    autoTradeSignalSource: signalSource,
+    quantFilterEnabled: typeof partial.quantFilterEnabled === "boolean" ? partial.quantFilterEnabled : base.quantFilterEnabled
   };
 }
 function parseMinutes(hhmm) {
@@ -1020,6 +1415,20 @@ function evaluatePositionRiskGuard(pos, rules) {
       };
     }
   }
+  const maxLossUsd = Math.abs(rules.maxLossStopUsd ?? 2);
+  if (rules.maxLossStopEnabled !== false && maxLossUsd > 0 && pos.uplUsd <= -maxLossUsd) {
+    return {
+      shouldClose: true,
+      triggerType: "MAX_DOLLAR_SL",
+      reason: `Stop-Loss m\xE1ximo (-$${maxLossUsd.toFixed(2)} USD) ejecutado en ${pos.symbol}: $${pos.uplUsd.toFixed(2)} USD (protegido sin esperar ca\xEDda mayor).`,
+      nextPeakUsd,
+      nextPeakProgressPct,
+      progressPct,
+      secondSlArmed,
+      secondSlFloorUsd,
+      secondSlPrice
+    };
+  }
   if (pos.stopLoss && pos.stopLoss > 0) {
     const hitSl = pos.side === "BUY" ? pos.currentPrice <= pos.stopLoss : pos.currentPrice >= pos.stopLoss;
     if (hitSl) {
@@ -1053,11 +1462,13 @@ function evaluatePositionRiskGuard(pos, rules) {
     const lockedProgressPct = nextPeakProgressPct * dropFactor;
     const hitByUsd = secondSlFloorUsd !== null && nextPeakUsd > 0 && pos.uplUsd <= secondSlFloorUsd;
     const hitByPrice = hasPriceTp && !rules.fixedDollarRuleEnabled && priceProgressPct <= lockedProgressPct;
-    if (hitByUsd || hitByPrice) {
+    const hitBackBelowHalfway = nextPeakProgressPct >= rules.tpActivationPct && progressPct < rules.tpActivationPct && pos.uplUsd < nextPeakUsd;
+    const hitZeroGuard = nextPeakUsd > 0 && pos.uplUsd <= Math.max(0.05, nextPeakUsd * 0.25);
+    if (hitByUsd || hitByPrice || hitBackBelowHalfway || hitZeroGuard) {
       return {
         shouldClose: true,
         triggerType: "SECOND_SL_TP",
-        reason: `Trailing Stop 50% ejecutado en ${pos.symbol}: asegur\xF3 +$${pos.uplUsd.toFixed(2)} USD tras alcanzar ${nextPeakProgressPct.toFixed(0)}% y retroceder ${rules.tpTrailingDropPct}%.`,
+        reason: hitBackBelowHalfway ? `Trailing Stop ${rules.tpActivationPct}% ejecutado en ${pos.symbol}: alcanz\xF3 ${nextPeakProgressPct.toFixed(0)}% (+$${nextPeakUsd.toFixed(2)}) y comenz\xF3 a retroceder bajo ${rules.tpActivationPct}% \u2014 cerr\xF3 en +$${pos.uplUsd.toFixed(2)} USD.` : `Trailing Stop ${rules.tpActivationPct}% ejecutado en ${pos.symbol}: asegur\xF3 +$${pos.uplUsd.toFixed(2)} USD tras alcanzar ${nextPeakProgressPct.toFixed(0)}% (+$${nextPeakUsd.toFixed(2)}) y retroceder ${rules.tpTrailingDropPct}%.`,
         nextPeakUsd,
         nextPeakProgressPct,
         progressPct,
@@ -2137,6 +2548,11 @@ async function callMetaLlamaChat(params) {
 // server/capital.ts
 var sessionCache = /* @__PURE__ */ new Map();
 var inFlightSessionCache = /* @__PURE__ */ new Map();
+var sessionCooldownByKey = /* @__PURE__ */ new Map();
+function isCapitalInRateLimitCooldown(creds) {
+  const until = sessionCooldownByKey.get(getCacheKey(creds)) ?? 0;
+  return Date.now() < until;
+}
 var EPIC_MAP = {
   NVDA: "NVDA",
   AAPL: "AAPL",
@@ -2196,6 +2612,9 @@ function formatCapitalErrorMessage(rawCode, context) {
   }
   if (/error\.insufficient\.funds|not enough/i.test(code)) {
     return "Margen o saldo disponible insuficiente en Capital.com para abrir esa cantidad.";
+  }
+  if (/too-many\.requests|rate.?limit/i.test(code)) {
+    return "Capital.com alcanz\xF3 el l\xEDmite temporal de consultas; esperando unos segundos para reconectar autom\xE1ticamente.";
   }
   return code;
 }
@@ -2355,6 +2774,14 @@ function getCacheKey(creds) {
   return `${creds.mode}:${creds.identifier}:${creds.apiKey.slice(0, 8)}`;
 }
 async function createCapitalSession(creds) {
+  const key = getCacheKey(creds);
+  const cooldownUntil = sessionCooldownByKey.get(key) ?? 0;
+  if (Date.now() < cooldownUntil) {
+    const secs = Math.max(1, Math.ceil((cooldownUntil - Date.now()) / 1e3));
+    throw new Error(
+      `Capital.com alcanz\xF3 l\xEDmite temporal de consultas; esperando ${secs}s para reconectar autom\xE1ticamente.`
+    );
+  }
   const baseUrl = getCapitalBaseUrl(creds.mode);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8e3);
@@ -2381,6 +2808,12 @@ async function createCapitalSession(creds) {
     }
     if (!res.ok) {
       const code = parsed.errorCode || `HTTP ${res.status}`;
+      if (res.status === 429 || /too-many\.requests/i.test(code)) {
+        sessionCooldownByKey.set(key, Date.now() + 35e3);
+        throw new Error(
+          `Capital.com ${creds.mode === "Paper" ? "Demo" : "Live"} alcanz\xF3 l\xEDmite temporal de consultas (${code}). Esperando 35s para reconectar autom\xE1ticamente.`
+        );
+      }
       throw new Error(
         `Capital.com ${creds.mode === "Paper" ? "Demo" : "Live"} rechaz\xF3 el inicio de sesi\xF3n (${code}). Verifica tu correo, API Key y contrase\xF1a de API.`
       );
@@ -2390,12 +2823,15 @@ async function createCapitalSession(creds) {
     if (!cst || !securityToken) {
       throw new Error("Capital.com no devolvi\xF3 los tokens de sesi\xF3n (CST / X-SECURITY-TOKEN).");
     }
+    const now = Date.now();
     const session = {
       cst,
       securityToken,
-      expiresAt: Date.now() + 8 * 6e4
+      createdAt: now,
+      expiresAt: now + 8 * 6e4
     };
-    sessionCache.set(getCacheKey(creds), session);
+    sessionCooldownByKey.delete(key);
+    sessionCache.set(key, session);
     return session;
   } catch (err) {
     if (err instanceof Error && err.name === "AbortError") {
@@ -2442,9 +2878,20 @@ async function capitalRequest(creds, path4, options = {}, retryOn401 = true) {
       signal: controller.signal
     });
     if (res.status === 401 && retryOn401) {
-      sessionCache.delete(getCacheKey(creds));
-      await getActiveSession(creds, true);
-      return capitalRequest(creds, path4, options, false);
+      const key = getCacheKey(creds);
+      const currentCached = sessionCache.get(key);
+      if (!currentCached) {
+        await getActiveSession(creds, true);
+        return capitalRequest(creds, path4, options, false);
+      }
+      if (currentCached.cst !== session.cst) {
+        return capitalRequest(creds, path4, options, false);
+      }
+      if (Date.now() - session.createdAt > 5e3) {
+        sessionCache.delete(key);
+        await getActiveSession(creds, true);
+        return capitalRequest(creds, path4, options, false);
+      }
     }
     const text = await res.text();
     let parsed = {};
@@ -2456,6 +2903,10 @@ async function capitalRequest(creds, path4, options = {}, retryOn401 = true) {
     if (!res.ok) {
       const errObj = parsed;
       const rawCode = String(errObj.errorCode || res.status);
+      if (res.status === 429 || /too-many\.requests/i.test(rawCode)) {
+        const key = getCacheKey(creds);
+        sessionCooldownByKey.set(key, Math.max(sessionCooldownByKey.get(key) ?? 0, Date.now() + 15e3));
+      }
       const translated = formatCapitalErrorMessage(rawCode);
       throw new Error(
         translated === rawCode ? `Capital.com ${creds.mode === "Paper" ? "Demo" : "Live"} error (${rawCode}).` : translated
@@ -2522,6 +2973,23 @@ async function fetchCapitalMarketsQuotes(creds) {
   }
   return Array.from(byEpic.values());
 }
+function computeCapitalOrderQuantity(symbol, price, amountUsd) {
+  if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(amountUsd) || amountUsd <= 0) {
+    return 0;
+  }
+  const upper = symbol.toUpperCase();
+  if (upper === "USD/JPY") {
+    return Math.max(100, Math.round(amountUsd));
+  }
+  if (upper === "EUR/USD" || upper === "GBP/USD") {
+    return Math.max(100, Math.round(amountUsd / price));
+  }
+  const raw = amountUsd / price;
+  if (price >= 1e4) return Math.max(1e-3, Number(raw.toFixed(4)));
+  if (price >= 2e3) return Math.max(5e-3, Number(raw.toFixed(4)));
+  if (price >= 20) return Math.max(0.01, Number(raw.toFixed(3)));
+  return Math.max(0.5, Number(raw.toFixed(2)));
+}
 async function placeCapitalOrder(creds, input) {
   const epic = mapSymbolToCapitalEpic(input.appSymbol);
   if (!epic) {
@@ -2562,7 +3030,8 @@ async function placeCapitalOrder(creds, input) {
   const refPrice = input.orderType === "MARKET" ? input.side === "BUY" ? liveOffer || liveBid : liveBid || liveOffer : Number(input.limitPrice) || liveOffer || liveBid;
   let orderSize = Number(input.quantity.toFixed(4));
   if (minDealSize > 0 && orderSize < minDealSize) {
-    if (refPrice > 0 && minDealSize * refPrice <= 2500) {
+    const estUsdNotional = input.appSymbol.endsWith("/JPY") ? minDealSize : minDealSize * refPrice;
+    if (refPrice > 0 && estUsdNotional <= 2500) {
       orderSize = minDealSize;
     } else {
       throw new Error(`El tama\xF1o m\xEDnimo en Capital.com para ${epic} es ${minDealSize}.`);
@@ -2951,14 +3420,216 @@ function evaluateExitSignal(strategy, i, closes, ema20, ema50, rsi14, macd, boll
   return false;
 }
 
+// src/lib/quantAgent.ts
+var STRATEGY_LABELS = {
+  ema_crossover: "Cruce EMA",
+  rsi_reversion: "Reversi\xF3n RSI",
+  macd_trend: "Tendencia MACD",
+  bollinger_breakout: "Ruptura Bollinger"
+};
+function mirrorCandlesForShort(candles) {
+  if (candles.length === 0) return [];
+  const anchor = candles[0].close || 1;
+  return candles.map((c) => {
+    const mirror = (p) => Math.max(1e-4, anchor * 2 - p);
+    const open = mirror(c.open);
+    const close = mirror(c.close);
+    return {
+      time: c.time,
+      open,
+      high: Math.max(open, close, mirror(c.low)),
+      low: Math.min(open, close, mirror(c.high)),
+      close,
+      volume: c.volume
+    };
+  });
+}
+function computeQuantitativeAnalysis(asset, candles, sideHint) {
+  const snap = computeTechnicalSnapshot(candles);
+  const indicators = snap.mt5Indicators ?? [];
+  const buyVotes = snap.mt5BuyVotes ?? 0;
+  const sellVotes = snap.mt5SellVotes ?? 0;
+  const neutralVotes = snap.mt5NeutralVotes ?? 0;
+  const totalIndicators = indicators.length || 8;
+  const returnsPct = [];
+  let upBars = 0;
+  let absMoveSum = 0;
+  for (let i = 1; i < candles.length; i++) {
+    const prev = candles[i - 1].close;
+    const curr = candles[i].close;
+    if (prev > 0) {
+      const r = (curr - prev) / prev * 100;
+      returnsPct.push(r);
+      absMoveSum += Math.abs(r);
+    }
+    if (candles[i].close >= candles[i].open) upBars += 1;
+  }
+  const meanReturn = returnsPct.length > 0 ? returnsPct.reduce((a, b) => a + b, 0) / returnsPct.length : 0;
+  const variance = returnsPct.length > 1 ? returnsPct.reduce((acc, r) => acc + (r - meanReturn) ** 2, 0) / (returnsPct.length - 1) : 0;
+  const volatilityPct = Number(Math.sqrt(Math.max(0, variance)).toFixed(3));
+  const avgBarMovePct = returnsPct.length > 0 ? Number((absMoveSum / returnsPct.length).toFixed(3)) : 0;
+  const upBarProbabilityPct = candles.length > 0 ? Number((upBars / candles.length * 100).toFixed(1)) : 50;
+  const price = asset.price || snap.price || 1;
+  const atr = snap.atr14 && snap.atr14 > 0 ? snap.atr14 : price * 5e-3;
+  let spreadPct = null;
+  let spreadToAtrPct = null;
+  let spreadOk = true;
+  if (typeof asset.bid === "number" && typeof asset.offer === "number" && asset.offer > asset.bid) {
+    const spread = asset.offer - asset.bid;
+    spreadPct = Number((spread / price * 100).toFixed(4));
+    spreadToAtrPct = Number((spread / atr * 100).toFixed(1));
+    spreadOk = spreadToAtrPct <= 35;
+  }
+  const adx = snap.adx14 ?? null;
+  const regime = adx !== null && adx >= 25 ? "Tendencia Fuerte" : adx !== null && adx >= 18 ? "Tendencia Moderada" : "Rango Lateral";
+  let action = "ESPERAR";
+  if (buyVotes >= sellVotes + 2 && buyVotes >= 3) {
+    action = "COMPRAR";
+  } else if (sellVotes >= buyVotes + 2 && sellVotes >= 3) {
+    action = "VENDER";
+  } else if (sideHint === "COMPRAR" && buyVotes > sellVotes) {
+    action = "COMPRAR";
+  } else if (sideHint === "VENDER" && sellVotes > buyVotes) {
+    action = "VENDER";
+  }
+  const strategies = [
+    "ema_crossover",
+    "macd_trend",
+    "rsi_reversion",
+    "bollinger_breakout"
+  ];
+  const isCrypto = asset.category === "Cripto";
+  const slPct = isCrypto ? 1 : 0.5;
+  const tpPct = isCrypto ? 2 : 1;
+  let bestStrategy = "ema_crossover";
+  let bestScore = -Infinity;
+  let winRatePct = 50;
+  let profitFactor = 1;
+  let maxDrawdownPct = 0;
+  let sharpeRatio = 0;
+  let totalTrades = 0;
+  let avgWinPct = tpPct;
+  let avgLossPct = slPct;
+  if (candles.length >= 40) {
+    const btSeries = action === "VENDER" ? mirrorCandlesForShort(candles) : candles;
+    for (const strategy of strategies) {
+      const bt = runBacktest(btSeries, {
+        symbol: asset.symbol,
+        timeframe: "15m",
+        strategy,
+        initialCapital: 1e4,
+        positionSizePct: 25,
+        stopLossPct: slPct,
+        takeProfitPct: tpPct,
+        commissionPct: 0.08,
+        candleCount: btSeries.length
+      });
+      if (bt.totalTrades === 0) continue;
+      const rankScore = bt.profitFactor * 40 + bt.winRatePct * 0.6 - bt.maxDrawdownPct * 1.5;
+      if (rankScore > bestScore) {
+        bestScore = rankScore;
+        bestStrategy = strategy;
+        winRatePct = Number(bt.winRatePct.toFixed(1));
+        profitFactor = Number(bt.profitFactor.toFixed(2));
+        maxDrawdownPct = Number(bt.maxDrawdownPct.toFixed(2));
+        sharpeRatio = Number(bt.sharpeRatio.toFixed(2));
+        totalTrades = bt.totalTrades;
+        const wins = bt.trades.filter((t) => t.returnPct > 0);
+        const losses = bt.trades.filter((t) => t.returnPct <= 0);
+        if (wins.length > 0) {
+          avgWinPct = wins.reduce((s, t) => s + t.returnPct, 0) / wins.length;
+        }
+        if (losses.length > 0) {
+          avgLossPct = Math.abs(losses.reduce((s, t) => s + t.returnPct, 0) / losses.length);
+        }
+      }
+    }
+  }
+  const p = winRatePct / 100;
+  const expectancyPct = totalTrades > 0 ? Number((p * avgWinPct - (1 - p) * avgLossPct).toFixed(3)) : Number((p * tpPct - (1 - p) * slPct).toFixed(3));
+  const expectancyUsdPer100 = Number(expectancyPct.toFixed(2));
+  const rr = avgLossPct > 0 ? Math.max(0.5, avgWinPct / avgLossPct) : snap.riskRewardRatio;
+  const rawKelly = rr > 0 ? p - (1 - p) / rr : 0;
+  const suggestedRiskPct = Number(
+    Math.min(2, Math.max(0.25, rawKelly > 0 ? rawKelly * 100 * 0.25 : 0.5)).toFixed(2)
+  );
+  const dominantVotes = Math.max(buyVotes, sellVotes);
+  const voteRatio = totalIndicators > 0 ? dominantVotes / totalIndicators : 0;
+  let prob = 50 + (voteRatio - 0.35) * 42;
+  if (action === "ESPERAR") prob = Math.min(56, Math.max(42, prob));
+  if (totalTrades >= 2) {
+    if (expectancyPct > 0.15 && profitFactor >= 1.25) prob += 8;
+    else if (expectancyPct > 0 && profitFactor >= 1) prob += 3;
+    else if (expectancyPct < -0.15) prob -= 8;
+  }
+  if (regime === "Tendencia Fuerte" && action !== "ESPERAR") prob += 5;
+  if (!spreadOk) prob -= 9;
+  if (maxDrawdownPct > 12) prob -= 4;
+  const quantProbabilityPct = Math.round(Math.min(96, Math.max(30, prob)));
+  const grade = action !== "ESPERAR" && quantProbabilityPct >= 78 && expectancyPct >= 0 && spreadOk ? "A" : quantProbabilityPct >= 66 && spreadOk ? "B" : quantProbabilityPct >= 52 ? "C" : "D";
+  const reasons = [];
+  if (action === "COMPRAR") {
+    reasons.push(`Matriz MT5 alcista: ${buyVotes}/${totalIndicators} indicadores votan COMPRAR (${sellVotes} venta).`);
+  } else if (action === "VENDER") {
+    reasons.push(`Matriz MT5 bajista: ${sellVotes}/${totalIndicators} indicadores votan VENDER (${buyVotes} compra).`);
+  } else {
+    reasons.push(`Consenso MT5 mixto (${buyVotes} compra / ${sellVotes} venta / ${neutralVotes} neutral): sin ventaja clara.`);
+  }
+  if (totalTrades > 0) {
+    reasons.push(
+      `Backtest (${STRATEGY_LABELS[bestStrategy]}): ${winRatePct}% aciertos en ${totalTrades} ops \xB7 PF ${profitFactor} \xB7 Esperanza ${expectancyPct >= 0 ? "+" : ""}${expectancyPct}%.`
+    );
+  }
+  reasons.push(
+    `R\xE9gimen ${regime}${adx !== null ? ` (ADX ${adx.toFixed(1)})` : ""} \xB7 Drawdown m\xE1x ${maxDrawdownPct}%.`
+  );
+  if (spreadToAtrPct !== null) {
+    reasons.push(
+      spreadOk ? `Spread saludable (${spreadToAtrPct}% del ATR).` : `Alerta: spread alto (${spreadToAtrPct}% del ATR), reduce margen de ganancia.`
+    );
+  }
+  const summary = action === "ESPERAR" ? `Calificaci\xF3n ${grade} \xB7 Esperar ventaja estad\xEDstica (${buyVotes}/${totalIndicators} compra vs ${sellVotes}/${totalIndicators} venta, esperanza ${expectancyPct >= 0 ? "+" : ""}${expectancyPct}%).` : `Calificaci\xF3n ${grade} \xB7 Probabilidad cuantitativa ${quantProbabilityPct}% para ${action} (${dominantVotes}/${totalIndicators} indicadores MT5, PF ${profitFactor}, esperanza ${expectancyPct >= 0 ? "+" : ""}${expectancyPct}%).`;
+  return {
+    symbol: asset.symbol,
+    sampleSize: candles.length,
+    regime,
+    action,
+    quantProbabilityPct,
+    grade,
+    buyVotes,
+    sellVotes,
+    neutralVotes,
+    totalIndicators,
+    indicators,
+    bestStrategy: STRATEGY_LABELS[bestStrategy],
+    winRatePct,
+    profitFactor,
+    maxDrawdownPct,
+    sharpeRatio,
+    expectancyPct,
+    expectancyUsdPer100,
+    totalTrades,
+    volatilityPct,
+    avgBarMovePct,
+    upBarProbabilityPct,
+    spreadPct,
+    spreadToAtrPct,
+    spreadOk,
+    riskRewardRatio: Number(rr.toFixed(2)),
+    suggestedRiskPct,
+    summary,
+    reasons
+  };
+}
+
 // src/lib/autoTrader.ts
 var ALL_AUTO_TRADE_TIMEFRAMES = ["1m", "5m", "15m", "1H", "1D"];
 var TIMEFRAME_WEIGHTS = {
-  "1m": 0.9,
-  "5m": 1.1,
-  "15m": 1.35,
-  "1H": 1.5,
-  "1D": 1.05
+  "1m": 0.7,
+  "5m": 1,
+  "15m": 1.45,
+  "1H": 1.6,
+  "1D": 1.1
 };
 function invertCandlesForShortBacktest(candles) {
   if (candles.length === 0) return [];
@@ -2983,6 +3654,9 @@ function analyzeAssetAllChartsForAutoTrade({
   asset,
   candlesByTimeframe,
   minConfidence = 80,
+  primaryTimeframe = "15m",
+  signalSource = "HYBRID",
+  quantFilterEnabled = false,
   aiVerdict,
   evaluatedAt = Date.now()
 }) {
@@ -3001,23 +3675,26 @@ function analyzeAssetAllChartsForAutoTrade({
   let buyWeightTotal = 0;
   let sellWeightedConf = 0;
   let sellWeightTotal = 0;
-  let primarySnap = computeTechnicalSnapshot(candlesByTimeframe["15m"] ?? candlesByTimeframe["1H"] ?? []);
+  let primarySnap = computeTechnicalSnapshot(
+    candlesByTimeframe[primaryTimeframe] ?? candlesByTimeframe["15m"] ?? candlesByTimeframe["1H"] ?? []
+  );
   for (const tf of ALL_AUTO_TRADE_TIMEFRAMES) {
     const tfCandles = candlesByTimeframe[tf] ?? [];
     if (tfCandles.length < 20) continue;
     const snap = computeTechnicalSnapshot(tfCandles);
-    if (tf === "15m" || tf === "1H" && primarySnap.price === 0) {
+    if (tf === primaryTimeframe || tf === "1H" && primarySnap.price === 0) {
       primarySnap = snap;
     }
     let effectiveAction = snap.action;
     let effectiveConf = snap.confidence;
-    if (effectiveAction === "MANTENER" && snap.ema20 !== null && snap.ema50 !== null) {
+    const emaSpreadRatio = snap.price > 0 && snap.ema20 !== null && snap.ema50 !== null ? Math.abs(snap.ema20 - snap.ema50) / snap.price : 0;
+    if (effectiveAction === "MANTENER" && snap.ema20 !== null && snap.ema50 !== null && emaSpreadRatio >= 2e-4) {
       if (snap.ema20 > snap.ema50 && snap.price > snap.ema20 && (snap.macdHistogram ?? 0) >= 0) {
         effectiveAction = "COMPRAR";
-        effectiveConf = Math.max(effectiveConf, 72);
+        effectiveConf = Math.max(effectiveConf, 66);
       } else if (snap.ema20 < snap.ema50 && snap.price < snap.ema20 && (snap.macdHistogram ?? 0) <= 0) {
         effectiveAction = "VENDER";
-        effectiveConf = Math.max(effectiveConf, 72);
+        effectiveConf = Math.max(effectiveConf, 66);
       }
     }
     timeframeActions[tf] = effectiveAction;
@@ -3038,21 +3715,27 @@ function analyzeAssetAllChartsForAutoTrade({
   let action = "ESPERAR";
   let alignedTimeframes = 0;
   let oppositeCount = 0;
+  let oppositeWeight = 0;
+  let alignedWeight = 0;
   let baseConfidence = 50;
-  if (buyCount > sellCount && weightedScore > 0.15 && buyWeightTotal > 0) {
+  if (buyWeightTotal > sellWeightTotal && weightedScore > 0.25 && buyWeightTotal > 0) {
     action = "COMPRAR";
     alignedTimeframes = buyCount;
     oppositeCount = sellCount;
+    alignedWeight = buyWeightTotal;
+    oppositeWeight = sellWeightTotal;
     baseConfidence = buyWeightedConf / buyWeightTotal;
-  } else if (sellCount > buyCount && weightedScore < -0.15 && sellWeightTotal > 0) {
+  } else if (sellWeightTotal > buyWeightTotal && weightedScore < -0.25 && sellWeightTotal > 0) {
     action = "VENDER";
     alignedTimeframes = sellCount;
     oppositeCount = buyCount;
+    alignedWeight = sellWeightTotal;
+    oppositeWeight = buyWeightTotal;
     baseConfidence = sellWeightedConf / sellWeightTotal;
   } else {
     baseConfidence = totalWeight > 0 ? 52 : 45;
   }
-  const histCandles = (candlesByTimeframe["15m"] && candlesByTimeframe["15m"].length >= 40 ? candlesByTimeframe["15m"] : void 0) || (candlesByTimeframe["1H"] && candlesByTimeframe["1H"].length >= 40 ? candlesByTimeframe["1H"] : void 0) || candlesByTimeframe["5m"] || candlesByTimeframe["1D"] || candlesByTimeframe["1m"] || [];
+  const histCandles = (candlesByTimeframe[primaryTimeframe] && candlesByTimeframe[primaryTimeframe].length >= 40 ? candlesByTimeframe[primaryTimeframe] : void 0) || (candlesByTimeframe["15m"] && candlesByTimeframe["15m"].length >= 40 ? candlesByTimeframe["15m"] : void 0) || (candlesByTimeframe["1H"] && candlesByTimeframe["1H"].length >= 40 ? candlesByTimeframe["1H"] : void 0) || candlesByTimeframe["5m"] || candlesByTimeframe["1D"] || candlesByTimeframe["1m"] || [];
   let historicalWinRatePct = 50;
   let historicalTrades = 0;
   let profitFactor = 1;
@@ -3108,28 +3791,34 @@ function analyzeAssetAllChartsForAutoTrade({
     recentDirectionalRatio = action === "VENDER" ? downBars / 12 : upBars / 12;
   }
   let confidence = baseConfidence;
+  let signalOrigin = "GRAFICOS";
   const reasons = [];
   if (action !== "ESPERAR") {
     if (alignedTimeframes >= 5) {
-      confidence += 12;
+      confidence += 13;
       reasons.push("Confluencia total 5/5 gr\xE1ficos (1m, 5m, 15m, 1H, 1D).");
     } else if (alignedTimeframes === 4) {
-      confidence += 7;
+      confidence += 8;
       reasons.push("Fuerte confluencia en 4/5 gr\xE1ficos analizados.");
     } else if (alignedTimeframes === 3) {
-      confidence += 3;
-      reasons.push("Confluencia moderada en 3/5 gr\xE1ficos.");
+      confidence += 4;
+      reasons.push("Confluencia s\xF3lida en 3/5 gr\xE1ficos.");
+    } else if (alignedTimeframes === 2) {
+      reasons.push("Confluencia intrad\xEDa en 2/5 gr\xE1ficos (resto neutral).");
     } else {
-      confidence -= 12;
-      reasons.push(`Baja confluencia (${alignedTimeframes}/5 gr\xE1ficos).`);
+      confidence -= 5;
+      reasons.push("Se\xF1al concentrada en 1 gr\xE1fico principal.");
     }
     if (oppositeCount > 0) {
-      confidence -= oppositeCount * 9;
+      const oppPenalty = Math.round(
+        oppositeCount * 5 + oppositeWeight / Math.max(alignedWeight, 0.5) * 10
+      );
+      confidence -= oppPenalty;
       reasons.push(`${oppositeCount} gr\xE1fico(s) muestran se\xF1al contraria.`);
     }
     if (historicalTrades >= 2) {
       if (historicalWinRatePct >= 55 && profitFactor >= 1.2) {
-        confidence += 5;
+        confidence += 4;
         reasons.push(
           `Historial del gr\xE1fico favorable (${historicalWinRatePct}% aciertos \xB7 PF ${profitFactor}).`
         );
@@ -3141,41 +3830,85 @@ function analyzeAssetAllChartsForAutoTrade({
       }
     }
     const histAligned = action === "COMPRAR" && histReturnPct > 0.03 || action === "VENDER" && histReturnPct < -0.03;
-    const histOpposed = action === "COMPRAR" && histReturnPct < -0.15 || action === "VENDER" && histReturnPct > 0.15;
+    const histOpposed = action === "COMPRAR" && histReturnPct < -0.25 || action === "VENDER" && histReturnPct > 0.25;
     if (histAligned && recentDirectionalRatio >= 0.55) {
-      confidence += 4;
+      confidence += 3;
       reasons.push("Historial reciente de velas confirma la tendencia.");
     } else if (histOpposed) {
-      confidence -= 7;
-    }
-    if (aiVerdict) {
-      if (aiVerdict.action === action && aiVerdict.confidence >= 70) {
-        confidence += 4;
-        reasons.push(`IA + Noticias confirman ${action} (${aiVerdict.confidence}%).`);
-      } else if (aiVerdict.action !== "ESPERAR" && aiVerdict.action !== action) {
-        confidence -= 12;
-        reasons.push(`IA + Noticias diverge (${aiVerdict.action} ${aiVerdict.confidence}%).`);
-      }
+      confidence -= 5;
     }
   } else {
-    reasons.push("Gr\xE1ficos e historial sin direcci\xF3n unificada todav\xEDa (esperando >= 80%).");
+    reasons.push(`Gr\xE1ficos sin direcci\xF3n unificada todav\xEDa (esperando >= ${minConfidence}%).`);
   }
-  const finalConfidence = action === "ESPERAR" ? Math.max(35, Math.min(58, Math.round(confidence))) : Math.max(35, Math.min(99, Math.round(confidence)));
+  const quant = computeQuantitativeAnalysis(asset, histCandles, action);
+  const technicalActionSnapshot = action;
+  const technicalConfidenceSnapshot = action === "ESPERAR" ? Math.max(35, Math.min(58, Math.round(confidence))) : Math.max(40, Math.min(99, Math.round(confidence)));
+  if (quantFilterEnabled && action !== "ESPERAR") {
+    if (!quant.spreadOk) {
+      confidence -= 15;
+      reasons.push(`Filtro Cuantitativo: spread alto (${quant.spreadToAtrPct}% del ATR).`);
+    }
+    if (quant.totalTrades >= 3 && quant.expectancyPct < -0.1) {
+      confidence -= 10;
+      reasons.push(`Filtro Cuantitativo: esperanza hist\xF3rica negativa (${quant.expectancyPct}%).`);
+    } else if (quant.totalTrades >= 3 && quant.expectancyPct > 0.1 && quant.spreadOk) {
+      confidence += 3;
+      reasons.push(`Filtro Cuantitativo aprueba (+${quant.expectancyPct}% esperanza \xB7 Grado ${quant.grade}).`);
+    }
+  }
+  if (signalSource !== "TECHNICAL" && aiVerdict) {
+    if (aiVerdict.action !== "ESPERAR") {
+      if (action === aiVerdict.action) {
+        signalOrigin = "HIBRIDO";
+        const blended = Math.round(confidence * 0.58 + aiVerdict.confidence * 0.42) + 3;
+        confidence = Math.max(confidence + 3, blended);
+        reasons.unshift(
+          `IA + Noticias confirman ${action} (${aiVerdict.confidence}%): ${aiVerdict.macroReason}`
+        );
+      } else if (action === "ESPERAR") {
+        const heavyOpp = aiVerdict.action === "COMPRAR" && sellWeightTotal > buyWeightTotal + 1.5 || aiVerdict.action === "VENDER" && buyWeightTotal > sellWeightTotal + 1.5;
+        if (!heavyOpp && (signalSource === "AI_NEWS" || aiVerdict.confidence >= minConfidence)) {
+          action = aiVerdict.action;
+          signalOrigin = "IA_NOTICIAS";
+          confidence = signalSource === "AI_NEWS" ? aiVerdict.confidence : Math.round(aiVerdict.confidence * 0.88 + 8);
+          alignedTimeframes = aiVerdict.action === "COMPRAR" ? buyCount : sellCount;
+          reasons.unshift(
+            `IA + Noticias mundiales se\xF1alan ${action} (${aiVerdict.confidence}%): ${aiVerdict.macroReason}`
+          );
+        }
+      } else {
+        confidence -= 12;
+        reasons.unshift(
+          `IA + Noticias diverge (${aiVerdict.action} ${aiVerdict.confidence}%): ${aiVerdict.macroReason}`
+        );
+      }
+    } else if (signalSource === "AI_NEWS") {
+      action = "ESPERAR";
+      signalOrigin = "IA_NOTICIAS";
+      confidence = Math.min(58, aiVerdict.confidence);
+      reasons.unshift(`IA + Noticias recomienda ESPERAR (${aiVerdict.confidence}%): ${aiVerdict.macroReason}`);
+    }
+  } else if (signalSource === "AI_NEWS" && !aiVerdict) {
+    action = "ESPERAR";
+    signalOrigin = "IA_NOTICIAS";
+    confidence = 48;
+    reasons.unshift("Esperando evaluaci\xF3n de IA + Noticias Mundiales para autorizar entrada.");
+  }
+  const finalConfidence = action === "ESPERAR" ? Math.max(35, Math.min(58, Math.round(confidence))) : Math.max(40, Math.min(99, Math.round(confidence)));
   const price = asset.price || primarySnap.price;
   const riskUnit = Math.max(
     (primarySnap.atr14 ?? price * 8e-3) * 1.5,
     price * 4e-3
   );
-  const stopLoss = Number(
+  const stopLoss = aiVerdict?.stopLoss && aiVerdict.stopLoss > 0 && (action === "VENDER" && aiVerdict.stopLoss > price || action === "COMPRAR" && aiVerdict.stopLoss < price) ? Number(aiVerdict.stopLoss.toFixed(asset.decimals)) : Number(
     (action === "VENDER" ? price + riskUnit : Math.max(1e-4, price - riskUnit)).toFixed(
       asset.decimals
     )
   );
-  const takeProfit = Number(
-    (action === "VENDER" ? Math.max(1e-4, price - riskUnit * 2.2) : price + riskUnit * 2.2).toFixed(
-      asset.decimals
-    )
+  const takeProfit = aiVerdict?.takeProfit && aiVerdict.takeProfit > 0 && (action === "VENDER" && aiVerdict.takeProfit < price || action === "COMPRAR" && aiVerdict.takeProfit > price) ? Number(aiVerdict.takeProfit.toFixed(asset.decimals)) : Number(
+    (action === "VENDER" ? Math.max(1e-4, price - riskUnit * 2.2) : price + riskUnit * 2.2).toFixed(asset.decimals)
   );
+  const quantBlocked = quantFilterEnabled && signalSource !== "AI_NEWS" && (!quant.spreadOk || quant.totalTrades >= 3 && quant.expectancyPct < -0.25);
   return {
     symbol: asset.symbol,
     name: asset.name,
@@ -3184,7 +3917,7 @@ function analyzeAssetAllChartsForAutoTrade({
     decimals: asset.decimals,
     action,
     confidence: finalConfidence,
-    eligible: (action === "COMPRAR" || action === "VENDER") && finalConfidence >= minConfidence,
+    eligible: (action === "COMPRAR" || action === "VENDER") && finalConfidence >= minConfidence && !quantBlocked,
     alignedTimeframes,
     totalTimeframes: ALL_AUTO_TRADE_TIMEFRAMES.length,
     timeframeActions,
@@ -3194,6 +3927,24 @@ function analyzeAssetAllChartsForAutoTrade({
     stopLoss,
     takeProfit,
     reasons,
+    signalOrigin,
+    aiAction: aiVerdict?.action,
+    aiConfidence: aiVerdict?.confidence,
+    technicalAction: technicalActionSnapshot,
+    technicalConfidence: technicalConfidenceSnapshot,
+    mt5BuyVotes: quant.buyVotes,
+    mt5SellVotes: quant.sellVotes,
+    mt5TotalIndicators: quant.totalIndicators,
+    stochK: primarySnap.stochK ?? null,
+    stochD: primarySnap.stochD ?? null,
+    adx14: primarySnap.adx14 ?? null,
+    cci20: primarySnap.cci20 ?? null,
+    williamsR: primarySnap.williamsR ?? null,
+    expectancyPct: quant.expectancyPct,
+    maxDrawdownPct: quant.maxDrawdownPct,
+    spreadToAtrPct: quant.spreadToAtrPct,
+    quantGrade: quant.grade,
+    quantRegime: quant.regime,
     evaluatedAt
   };
 }
@@ -3243,10 +3994,13 @@ function createApiApp(hooks = {}) {
   let lastCapitalCoveredSymbols = /* @__PURE__ */ new Set();
   let inFlightCapitalSync = null;
   async function syncCapitalQuotesWithCoverage(creds, force = false) {
+    if (isCapitalInRateLimitCooldown(creds)) {
+      return new Set(lastCapitalCoveredSymbols);
+    }
     if (inFlightCapitalSync) {
       return inFlightCapitalSync;
     }
-    if (!force && Date.now() - lastCapitalQuoteSyncAt < 1800 && lastCapitalCoveredSymbols.size > 0) {
+    if (!force && Date.now() - lastCapitalQuoteSyncAt < 3500 && lastCapitalCoveredSymbols.size > 0) {
       return new Set(lastCapitalCoveredSymbols);
     }
     const runner = (async () => {
@@ -3287,22 +4041,69 @@ function createApiApp(hooks = {}) {
   async function syncCapitalQuotesSafe(creds, force = false) {
     await syncCapitalQuotesWithCoverage(creds, force);
   }
+  const capitalCandleSyncAt = /* @__PURE__ */ new Map();
+  let inFlightPoolCandleSync = null;
+  async function syncPoolCapitalCandlesSafe(creds, symbols, envLabel) {
+    if (isCapitalInRateLimitCooldown(creds)) {
+      return;
+    }
+    if (inFlightPoolCandleSync) {
+      return inFlightPoolCandleSync;
+    }
+    const now = Date.now();
+    const tfs = ["5m", "15m", "1H"];
+    const targets = symbols.slice(0, 3);
+    const stalePairs = [];
+    for (const sym of targets) {
+      for (const tf of tfs) {
+        const key = `${sym}:${tf}`;
+        if (now - (capitalCandleSyncAt.get(key) ?? 0) >= 55e3) {
+          stalePairs.push({ symbol: sym, tf });
+        }
+      }
+    }
+    if (stalePairs.length === 0) return;
+    const runner = (async () => {
+      for (const { symbol, tf } of stalePairs) {
+        capitalCandleSyncAt.set(`${symbol}:${tf}`, Date.now());
+      }
+      for (const { symbol, tf } of stalePairs) {
+        if (isCapitalInRateLimitCooldown(creds)) break;
+        try {
+          const capCandles = await fetchCapitalPrices(creds, symbol, tf, 120);
+          if (capCandles.length > 0) {
+            market.setExternalCandles(symbol, tf, capCandles, envLabel);
+          }
+        } catch {
+        }
+      }
+    })().finally(() => {
+      inFlightPoolCandleSync = null;
+    });
+    inFlightPoolCandleSync = runner;
+    await runner;
+  }
   async function syncMarketForUser(user, force = false) {
     const capEx = user.exchanges.find((e) => e.provider === "Capital.com" && e.status === "Verificado") || user.exchanges.find((e) => e.provider === "Capital.com");
     let covered = /* @__PURE__ */ new Set();
+    let capCreds = null;
+    let capEnvLabel = "Capital.com Demo";
     if (capEx) {
       const creds = store.getDecryptedExchangeCredentials(user.userId, capEx.id);
       if (creds?.identifier) {
-        covered = await syncCapitalQuotesWithCoverage(
-          {
-            apiKey: creds.apiKey,
-            identifier: creds.identifier,
-            apiPassword: creds.apiSecret,
-            mode: capEx.mode
-          },
-          force
-        );
+        capCreds = {
+          apiKey: creds.apiKey,
+          identifier: creds.identifier,
+          apiPassword: creds.apiSecret,
+          mode: capEx.mode
+        };
+        capEnvLabel = capEx.mode === "Live" ? "Capital.com Live" : "Capital.com Demo";
+        covered = await syncCapitalQuotesWithCoverage(capCreds, force);
       }
+    }
+    if (capCreds) {
+      const favList = user.favoriteSymbols && user.favoriteSymbols.length > 0 ? user.favoriteSymbols : ["EUR/USD", "BTC-USD", "GBP/USD", "XAU/USD"];
+      await syncPoolCapitalCandlesSafe(capCreds, favList, capEnvLabel);
     }
     const fallbackUpdated = await market.syncLivePublicFallbackQuotes(covered);
     if (fallbackUpdated) {
@@ -3442,6 +4243,8 @@ function createApiApp(hooks = {}) {
         const decimals = capPos.epic.includes("EURUSD") || capPos.epic.includes("GBPUSD") ? 4 : capPos.epic.includes("USDJPY") ? 3 : 2;
         const currentPrice = capPos.direction === "BUY" ? capPos.bid || capPos.offer || capPos.level : capPos.offer || capPos.bid || capPos.level;
         const prevPeak = user.positionPeaks[peakKey];
+        const notional = capPos.epic.includes("USDJPY") ? capPos.size : capPos.size * capPos.level;
+        const fallbackTpTargetUsd = Math.max(4, Math.min(40, Number((notional * 0.02).toFixed(2))));
         const decision = evaluatePositionRiskGuard(
           {
             id: peakKey,
@@ -3455,7 +4258,8 @@ function createApiApp(hooks = {}) {
             takeProfit: capPos.profitLevel,
             decimals,
             prevPeakUsd: prevPeak?.peakUsd,
-            prevPeakProgressPct: prevPeak?.peakProgressPct
+            prevPeakProgressPct: prevPeak?.peakProgressPct,
+            fallbackTpTargetUsd
           },
           rules
         );
@@ -3534,22 +4338,144 @@ function createApiApp(hooks = {}) {
     return { closedEvents, guardStatuses };
   }
   const lastAutoTradeAtByUserSymbol = /* @__PURE__ */ new Map();
-  function scanUserAutoTradeSignals(user) {
+  const aiVerdictsByUser = /* @__PURE__ */ new Map();
+  const autoTradeErrorsByUser = /* @__PURE__ */ new Map();
+  const lastAutoErrNotifAt = /* @__PURE__ */ new Map();
+  const lastBgAiScanAtByUser = /* @__PURE__ */ new Map();
+  const inFlightAutoCycleByUser = /* @__PURE__ */ new Map();
+  function upsertUserAiVerdict(userId, verdict) {
+    let userMap = aiVerdictsByUser.get(userId);
+    if (!userMap) {
+      userMap = /* @__PURE__ */ new Map();
+      aiVerdictsByUser.set(userId, userMap);
+    }
+    userMap.set(verdict.symbol, verdict);
+  }
+  function getValidUserAiVerdict(userId, symbol) {
+    const verdict = aiVerdictsByUser.get(userId)?.get(symbol);
+    if (!verdict) return void 0;
+    if (Date.now() - verdict.updatedAt > 20 * 6e4) return void 0;
+    return verdict;
+  }
+  function recordAutoTradeError(user, symbol, error) {
+    const now = Date.now();
+    const list = (autoTradeErrorsByUser.get(user.userId) ?? []).filter(
+      (e) => now - e.at < 15 * 6e4
+    );
+    list.unshift({ symbol, error, at: now });
+    autoTradeErrorsByUser.set(user.userId, list.slice(0, 5));
+    const notifKey = `${user.userId}:${symbol}:${error.slice(0, 40)}`;
+    if (now - (lastAutoErrNotifAt.get(notifKey) ?? 0) >= 6e4) {
+      lastAutoErrNotifAt.set(notifKey, now);
+      const notif = {
+        id: `NOTIF-${crypto3.randomUUID().slice(0, 6)}`,
+        title: `Auto-Trade rechazado (${symbol})`,
+        message: error,
+        symbol,
+        severity: "warning",
+        createdAt: now,
+        read: false
+      };
+      user.notifications.unshift(notif);
+      if (user.notifications.length > 40) user.notifications.pop();
+      broadcastToUser(user.userId, "notification:new", notif);
+      store.save();
+    }
+  }
+  function getScopedPoolForUser(user) {
     const rules = sanitizeTradingRules(user.tradingRules);
     const favSet = new Set(user.favoriteSymbols ?? []);
     const allAssets = market.getAssets();
     const scopedAssets = rules.autoTradeScope === "FAVORITES" && favSet.size > 0 ? allAssets.filter((a) => favSet.has(a.symbol)) : allAssets;
-    const pool = scopedAssets.length > 0 ? scopedAssets : allAssets;
+    return scopedAssets.length > 0 ? scopedAssets : allAssets;
+  }
+  function maybeTriggerBackgroundAiScan(user) {
+    const rules = sanitizeTradingRules(user.tradingRules);
+    const effectiveSource = rules.autoTradeSignalSource === "TECHNICAL" || user.aiAnalysisEnabled === false && rules.autoTradeSignalSource !== "AI_NEWS" ? "TECHNICAL" : rules.autoTradeSignalSource || "HYBRID";
+    if (!rules.autoTradeEnabled || user.vaultLocked || effectiveSource === "TECHNICAL") {
+      return;
+    }
+    if (!getMetaApiConfig() && !getGeminiClient()) {
+      return;
+    }
     const now = Date.now();
+    if (now - (lastBgAiScanAtByUser.get(user.userId) ?? 0) < 9e4) {
+      return;
+    }
+    lastBgAiScanAtByUser.set(user.userId, now);
+    const targetAssets = getScopedPoolForUser(user).slice(0, 6);
+    if (targetAssets.length === 0) return;
+    const snapshotsSummary = targetAssets.map((a) => {
+      const candles = market.getCandles(a.symbol, "15m", 90);
+      const snap = computeTechnicalSnapshot(candles);
+      return `- ${a.symbol} (${a.name}, ${a.dataSource}): Precio $${a.price.toFixed(a.decimals)}, Var24h ${a.changePct}%, RSI ${snap.rsi14?.toFixed(1) ?? "N/D"}, Tendencia ${snap.trend}, SL ref $${snap.suggestedStopLoss.toFixed(a.decimals)}, TP ref $${snap.suggestedTakeProfit.toFixed(a.decimals)}`;
+    }).join("\n");
+    const todayStr = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+    const prompt = `Fecha actual: ${todayStr}.
+Revisa noticias econ\xF3micas y geopol\xEDticas mundiales reales de HOY y eval\xFAa objetivamente si conviene COMPRAR, VENDER o ESPERAR en temporalidad 15m para estos activos:
+
+${snapshotsSummary}
+
+Responde EXCLUSIVAMENTE con un objeto JSON v\xE1lido con la clave "verdicts":
+{
+  "verdicts": {
+    "SIMBOLO": {
+      "action": "COMPRAR" | "VENDER" | "ESPERAR",
+      "confidence": n\xFAmero 10..99,
+      "macroReason": "1 frase concreta con el factor real que justifica la se\xF1al.",
+      "stopLoss": n\xFAmero,
+      "takeProfit": n\xFAmero
+    }
+  }
+}`;
+    void runUnifiedAIJson({
+      preferred: "AUTO",
+      systemInstruction: "Analiza de forma ver\xEDdica usando eventos mundiales actuales e indicadores en vivo. Devuelve \xFAnicamente JSON v\xE1lido en espa\xF1ol.",
+      prompt,
+      liveNewsQuery: { symbol: targetAssets[0].symbol, name: "forex crypto gold stocks" }
+    }).then(({ parsed, sources }) => {
+      const rawVerdicts = parsed.verdicts && typeof parsed.verdicts === "object" ? parsed.verdicts : {};
+      const ts = Date.now();
+      for (const a of targetAssets) {
+        const entry = rawVerdicts[a.symbol];
+        if (!entry) continue;
+        const rawAct = String(entry.action || "").toUpperCase();
+        const action = rawAct === "COMPRAR" || rawAct === "VENDER" ? rawAct : "ESPERAR";
+        const slNum = Number(entry.stopLoss);
+        const tpNum = Number(entry.takeProfit);
+        upsertUserAiVerdict(user.userId, {
+          symbol: a.symbol,
+          action,
+          confidence: Math.min(99, Math.max(10, Number(entry.confidence) || 65)),
+          macroReason: typeof entry.macroReason === "string" && entry.macroReason.trim() ? entry.macroReason.trim() : "Evaluado con noticias globales e indicadores en vivo.",
+          stopLoss: Number.isFinite(slNum) && slNum > a.price * 0.45 && slNum < a.price * 1.8 ? Number(slNum.toFixed(a.decimals)) : void 0,
+          takeProfit: Number.isFinite(tpNum) && tpNum > a.price * 0.45 && tpNum < a.price * 1.8 ? Number(tpNum.toFixed(a.decimals)) : void 0,
+          sources,
+          updatedAt: ts
+        });
+      }
+    }).catch(() => {
+    });
+  }
+  function scanUserAutoTradeSignals(user, primaryTimeframe = "15m") {
+    const rules = sanitizeTradingRules(user.tradingRules);
+    const pool = getScopedPoolForUser(user);
+    const now = Date.now();
+    const effectiveSource = rules.autoTradeSignalSource === "TECHNICAL" || user.aiAnalysisEnabled === false && rules.autoTradeSignalSource !== "AI_NEWS" ? "TECHNICAL" : rules.autoTradeSignalSource || "HYBRID";
     const evaluated = pool.map((asset) => {
       const byTf = {};
       for (const tf of ALL_AUTO_TRADE_TIMEFRAMES) {
         byTf[tf] = market.getCandles(asset.symbol, tf, 90);
       }
+      const aiVerdict = effectiveSource !== "TECHNICAL" ? getValidUserAiVerdict(user.userId, asset.symbol) : void 0;
       return analyzeAssetAllChartsForAutoTrade({
         asset,
         candlesByTimeframe: byTf,
         minConfidence: rules.autoTradeMinConfidence,
+        primaryTimeframe,
+        signalSource: effectiveSource,
+        quantFilterEnabled: Boolean(rules.quantFilterEnabled),
+        aiVerdict,
         evaluatedAt: now
       });
     });
@@ -3559,18 +4485,24 @@ function createApiApp(hooks = {}) {
     });
     return evaluated;
   }
-  function computeQuantityForAutoAmount(price, amountUsd) {
-    if (!Number.isFinite(price) || price <= 0) return 0;
-    const raw = amountUsd / price;
-    if (price >= 2e3) return Math.max(5e-4, Number(raw.toFixed(4)));
-    if (price >= 20) return Math.max(5e-3, Number(raw.toFixed(3)));
-    return Math.max(0.5, Number(raw.toFixed(2)));
+  async function executeAutomatedTradeCycle(user, capitalSnap, primaryTimeframe = "15m") {
+    const activeLock = inFlightAutoCycleByUser.get(user.userId);
+    if (activeLock) {
+      return activeLock;
+    }
+    const runner = runAutomatedTradeCycleInner(user, capitalSnap, primaryTimeframe).finally(() => {
+      inFlightAutoCycleByUser.delete(user.userId);
+    });
+    inFlightAutoCycleByUser.set(user.userId, runner);
+    return runner;
   }
-  async function executeAutomatedTradeCycle(user, capitalSnap) {
+  async function runAutomatedTradeCycleInner(user, capitalSnap, primaryTimeframe = "15m") {
     const rules = sanitizeTradingRules(user.tradingRules);
+    const now = Date.now();
     let targetCapitalCreds = null;
     let targetCapitalLabel = "Capital.com";
     let resolvedCapitalSnap = capitalSnap;
+    let capitalFetchError = null;
     if (resolvedCapitalSnap) {
       targetCapitalCreds = resolvedCapitalSnap.creds;
       targetCapitalLabel = resolvedCapitalSnap.exchangeLabel || (resolvedCapitalSnap.creds.mode === "Live" ? "Capital.com Live" : "Capital.com Demo");
@@ -3613,48 +4545,233 @@ function createApiApp(hooks = {}) {
           positions: liveSnap.positions,
           exchangeLabel: targetCapitalLabel
         };
-      } catch {
+      } catch (err) {
+        capitalFetchError = err instanceof Error ? err.message : "No se pudo consultar Capital.com.";
+        recordAutoTradeError(user, "Capital.com", capitalFetchError);
         targetCapitalCreds = null;
       }
+    }
+    if (rules.autoTradeEnabled && !user.vaultLocked) {
+      const poolSymbols = getScopedPoolForUser(user).map((a) => a.symbol);
+      if (targetCapitalCreds) {
+        const envLbl = targetCapitalCreds.mode === "Live" ? "Capital.com Live" : "Capital.com Demo";
+        await syncPoolCapitalCandlesSafe(targetCapitalCreds, poolSymbols, envLbl);
+      } else {
+        await market.syncLivePublicFallbackQuotes();
+      }
+      maybeTriggerBackgroundAiScan(user);
     }
     const { closedEvents, guardStatuses } = await evaluateUserRiskGuards(
       user,
       resolvedCapitalSnap ? { creds: resolvedCapitalSnap.creds, positions: resolvedCapitalSnap.positions } : void 0
     );
-    const candidates = scanUserAutoTradeSignals(user);
+    const candidates = scanUserAutoTradeSignals(user, primaryTimeframe);
     const openedEvents = [];
-    if (!rules.autoTradeEnabled || user.vaultLocked || !targetCapitalCreds) {
-      return { closedEvents, openedEvents, guardStatuses, candidates };
+    const schedule = evaluateTradingSchedule(rules, now);
+    const recentErrors = (autoTradeErrorsByUser.get(user.userId) ?? []).filter(
+      (e) => now - e.at < 15 * 6e4
+    );
+    if (!rules.autoTradeEnabled) {
+      return {
+        closedEvents,
+        openedEvents,
+        guardStatuses,
+        candidates,
+        autoTradeDiagnostics: {
+          blockedBy: "DISABLED",
+          message: "Automatizaci\xF3n pausada.",
+          scheduleWindowLabel: schedule.windowLabel,
+          currentTimeLabel: schedule.currentTimeLabel,
+          openPositionsCount: resolvedCapitalSnap?.positions.length ?? 0,
+          maxPositions: rules.autoTradeMaxPositions,
+          lastErrors: recentErrors,
+          evaluatedAt: now
+        }
+      };
     }
-    const schedule = evaluateTradingSchedule(rules);
-    if (!schedule.canOpenNewTrades) {
-      return { closedEvents, openedEvents, guardStatuses, candidates };
+    if (user.vaultLocked) {
+      return {
+        closedEvents,
+        openedEvents,
+        guardStatuses,
+        candidates,
+        autoTradeDiagnostics: {
+          blockedBy: "LOCKED",
+          message: "La b\xF3veda est\xE1 bloqueada. Desbloqu\xE9ala para operar autom\xE1ticamente.",
+          scheduleWindowLabel: schedule.windowLabel,
+          currentTimeLabel: schedule.currentTimeLabel,
+          openPositionsCount: resolvedCapitalSnap?.positions.length ?? 0,
+          maxPositions: rules.autoTradeMaxPositions,
+          lastErrors: recentErrors,
+          evaluatedAt: now
+        }
+      };
     }
-    const now = Date.now();
+    if (!targetCapitalCreds) {
+      return {
+        closedEvents,
+        openedEvents,
+        guardStatuses,
+        candidates,
+        autoTradeDiagnostics: {
+          blockedBy: "NO_CAPITAL",
+          message: capitalFetchError || "Conecta o verifica tu cuenta de Capital.com en Seguridad y APIs para enviar \xF3rdenes.",
+          scheduleWindowLabel: schedule.windowLabel,
+          currentTimeLabel: schedule.currentTimeLabel,
+          openPositionsCount: 0,
+          maxPositions: rules.autoTradeMaxPositions,
+          lastErrors: recentErrors,
+          evaluatedAt: now
+        }
+      };
+    }
     for (const closed of closedEvents) {
       lastAutoTradeAtByUserSymbol.set(`${user.userId}:${closed.symbol}`, now);
     }
-    const openCapitalEpics = new Set((resolvedCapitalSnap?.positions ?? []).map((p) => p.epic));
-    const currentOpenCount = resolvedCapitalSnap?.positions.length ?? 0;
-    if (currentOpenCount >= rules.autoTradeMaxPositions) {
-      return { closedEvents, openedEvents, guardStatuses, candidates };
+    const currentPositions = [...resolvedCapitalSnap?.positions ?? []];
+    let dirty = false;
+    if (rules.autoTradeCloseOnOppositeSignal !== false && currentPositions.length > 0) {
+      for (const cand of candidates) {
+        if (!cand.eligible) continue;
+        if (cand.action !== "COMPRAR" && cand.action !== "VENDER") continue;
+        const desiredSide = cand.action === "COMPRAR" ? "BUY" : "SELL";
+        const capEpic = mapSymbolToCapitalEpic(cand.symbol);
+        const oppositeOpen = currentPositions.filter(
+          (p) => (p.epic === cand.symbol || (capEpic ? p.epic === capEpic : false)) && p.direction !== desiredSide
+        );
+        for (const opp of oppositeOpen) {
+          try {
+            await closeCapitalPosition(targetCapitalCreds, opp.dealId);
+            const idx = currentPositions.findIndex((p) => p.dealId === opp.dealId);
+            if (idx >= 0) currentPositions.splice(idx, 1);
+            if (user.positionPeaks) {
+              delete user.positionPeaks[`CAP:${opp.dealId}`];
+            }
+            lastAutoTradeAtByUserSymbol.set(`${user.userId}:${cand.symbol}`, now);
+            const closeReason = `Cierre por se\xF1al contraria ${cand.action} ${cand.confidence}% en ${cand.symbol}`;
+            const closePrice = opp.direction === "BUY" ? opp.bid || opp.level : opp.offer || opp.level;
+            user.transactions.unshift({
+              id: `AUTO-REV-${opp.dealId.slice(0, 7)}`,
+              timestamp: now,
+              symbol: cand.symbol,
+              type: opp.direction === "BUY" ? "VENTA" : "COMPRA",
+              orderType: "MARKET",
+              quantity: opp.size,
+              price: Number(closePrice.toFixed(cand.decimals)),
+              total: Number((opp.size * closePrice).toFixed(2)),
+              fee: 0,
+              pnl: Number(opp.upl.toFixed(2)),
+              exchange: targetCapitalLabel,
+              notes: closeReason
+            });
+            const notif = {
+              id: `NOTIF-${crypto3.randomUUID().slice(0, 6)}`,
+              title: `Auto-Cierre contrario: ${cand.symbol}`,
+              message: closeReason,
+              symbol: cand.symbol,
+              severity: opp.upl >= 0 ? "success" : "warning",
+              createdAt: now,
+              read: false
+            };
+            user.notifications.unshift(notif);
+            if (user.notifications.length > 40) user.notifications.pop();
+            broadcastToUser(user.userId, "notification:new", notif);
+            dispatchNativePushToUser(user, notif);
+            closedEvents.push({
+              source: "CAPITAL",
+              symbol: cand.symbol,
+              triggerType: "OPPOSITE_SIGNAL",
+              reason: closeReason,
+              pnl: Number(opp.upl.toFixed(2))
+            });
+            dirty = true;
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : "No se pudo cerrar la posici\xF3n contraria.";
+            recordAutoTradeError(user, cand.symbol, errMsg);
+          }
+        }
+      }
     }
+    if (!schedule.canOpenNewTrades) {
+      if (dirty) {
+        store.save();
+        broadcastToUser(user.userId, "workspace:sync", store.toPublicWorkspace(user));
+      }
+      return {
+        closedEvents,
+        openedEvents,
+        guardStatuses,
+        candidates,
+        autoTradeDiagnostics: {
+          blockedBy: "SCHEDULE",
+          message: `Bloqueado por horario (${schedule.windowLabel} ${schedule.timezone} \xB7 hora actual ${schedule.currentTimeLabel}). Desactiva el horario si deseas operar a cualquier hora.`,
+          scheduleWindowLabel: schedule.windowLabel,
+          currentTimeLabel: schedule.currentTimeLabel,
+          openPositionsCount: currentPositions.length,
+          maxPositions: rules.autoTradeMaxPositions,
+          lastErrors: recentErrors,
+          evaluatedAt: now
+        }
+      };
+    }
+    if (currentPositions.length >= rules.autoTradeMaxPositions) {
+      if (dirty) {
+        store.save();
+        broadcastToUser(user.userId, "workspace:sync", store.toPublicWorkspace(user));
+      }
+      return {
+        closedEvents,
+        openedEvents,
+        guardStatuses,
+        candidates,
+        autoTradeDiagnostics: {
+          blockedBy: "MAX_POSITIONS",
+          message: `L\xEDmite m\xE1ximo alcanzado: ${currentPositions.length}/${rules.autoTradeMaxPositions} posiciones abiertas simult\xE1neas.`,
+          scheduleWindowLabel: schedule.windowLabel,
+          currentTimeLabel: schedule.currentTimeLabel,
+          openPositionsCount: currentPositions.length,
+          maxPositions: rules.autoTradeMaxPositions,
+          lastErrors: recentErrors,
+          evaluatedAt: now
+        }
+      };
+    }
+    let skippedReason = null;
     for (const cand of candidates) {
       if (!cand.eligible) continue;
       if (cand.action !== "COMPRAR" && cand.action !== "VENDER") continue;
       const desiredSide = cand.action === "COMPRAR" ? "BUY" : "SELL";
-      if (rules.autoTradeSideMode === "BUY_ONLY" && desiredSide !== "BUY") continue;
-      if (rules.autoTradeSideMode === "SELL_ONLY" && desiredSide !== "SELL") continue;
+      if (rules.autoTradeSideMode === "BUY_ONLY" && desiredSide !== "BUY") {
+        skippedReason = `${cand.symbol} dio se\xF1al VENDER ${cand.confidence}%, pero tienes seleccionado "Solo Comprar".`;
+        continue;
+      }
+      if (rules.autoTradeSideMode === "SELL_ONLY" && desiredSide !== "SELL") {
+        skippedReason = `${cand.symbol} dio se\xF1al COMPRAR ${cand.confidence}%, pero tienes seleccionado "Solo Vender".`;
+        continue;
+      }
       const cooldownAt = lastAutoTradeAtByUserSymbol.get(`${user.userId}:${cand.symbol}`) ?? 0;
-      if (now - cooldownAt < 4e3) continue;
+      if (now - cooldownAt < 4e3) {
+        skippedReason = `${cand.symbol} en enfriamiento de 4s tras operaci\xF3n reciente.`;
+        continue;
+      }
       const asset = market.getAsset(cand.symbol);
       if (!asset || asset.price <= 0) continue;
       const capEpic = mapSymbolToCapitalEpic(asset.symbol);
-      const alreadyOpenInCapital = openCapitalEpics.has(asset.symbol) || (capEpic ? openCapitalEpics.has(capEpic) : false);
-      if (alreadyOpenInCapital) {
+      const sameDirectionOpen = currentPositions.some(
+        (p) => (p.epic === asset.symbol || (capEpic ? p.epic === capEpic : false)) && p.direction === desiredSide
+      );
+      if (sameDirectionOpen) {
+        skippedReason = `${asset.symbol} ya tiene una posici\xF3n abierta en ${desiredSide}.`;
         continue;
       }
-      const qty = computeQuantityForAutoAmount(asset.price, rules.autoTradeAmountUsd);
+      const anyDirectionOpen = currentPositions.some(
+        (p) => p.epic === asset.symbol || (capEpic ? p.epic === capEpic : false)
+      );
+      if (anyDirectionOpen) {
+        skippedReason = `${asset.symbol} ya tiene una posici\xF3n contraria abierta (activa "Cerrar contrarias").`;
+        continue;
+      }
+      const qty = computeCapitalOrderQuantity(asset.symbol, asset.price, rules.autoTradeAmountUsd);
       if (qty <= 0) continue;
       const ruleNote = `Auto-Trade ${cand.confidence}% (${cand.alignedTimeframes}/${cand.totalTimeframes} gr\xE1ficos \xB7 Hist ${cand.historicalWinRatePct}%) \xB7 SL/TP +$${rules.fixedDollarTakeProfitUsd}/-$${rules.fixedDollarStopLossUsd} \xB7 Trailing ${rules.tpActivationPct}%`;
       try {
@@ -3702,15 +4819,41 @@ function createApiApp(hooks = {}) {
           price: asset.price,
           reason: ruleNote
         });
-        store.save();
-        broadcastToUser(user.userId, "workspace:sync", store.toPublicWorkspace(user));
+        dirty = true;
         break;
-      } catch {
+      } catch (err) {
         lastAutoTradeAtByUserSymbol.set(`${user.userId}:${asset.symbol}`, now);
+        const errMsg = err instanceof Error ? err.message : "Error ejecutando orden autom\xE1tica en Capital.com.";
+        recordAutoTradeError(user, asset.symbol, errMsg);
+        skippedReason = `${asset.symbol}: ${errMsg}`;
         continue;
       }
     }
-    return { closedEvents, openedEvents, guardStatuses, candidates };
+    if (dirty) {
+      store.save();
+      broadcastToUser(user.userId, "workspace:sync", store.toPublicWorkspace(user));
+    }
+    const updatedErrors = (autoTradeErrorsByUser.get(user.userId) ?? []).filter(
+      (e) => now - e.at < 15 * 6e4
+    );
+    const readyCount = candidates.filter((c) => c.eligible).length;
+    const diagMessage = openedEvents.length > 0 ? `Orden ejecutada autom\xE1ticamente: ${openedEvents[0].side} ${openedEvents[0].symbol} (${openedEvents[0].confidence}%).` : skippedReason ? skippedReason : readyCount > 0 ? `${readyCount} activo(s) listos >= ${rules.autoTradeMinConfidence}% listos para ejecutar.` : `Vigilando en tiempo real: esperando se\xF1al >= ${rules.autoTradeMinConfidence}%.`;
+    return {
+      closedEvents,
+      openedEvents,
+      guardStatuses,
+      candidates,
+      autoTradeDiagnostics: {
+        blockedBy: "NONE",
+        message: diagMessage,
+        scheduleWindowLabel: schedule.windowLabel,
+        currentTimeLabel: schedule.currentTimeLabel,
+        openPositionsCount: currentPositions.length + openedEvents.length,
+        maxPositions: rules.autoTradeMaxPositions,
+        lastErrors: updatedErrors,
+        evaluatedAt: now
+      }
+    };
   }
   function requireAuth(req, res, next) {
     const authHeader = req.headers.authorization;
@@ -4389,23 +5532,42 @@ function createApiApp(hooks = {}) {
     if (mergeRequestTradingRules(user, req.body?.tradingRules)) {
       store.save();
     }
+    const rawTf = req.body?.timeframe;
+    const primaryTf = rawTf && ALL_AUTO_TRADE_TIMEFRAMES.includes(rawTf) ? rawTf : "15m";
     if (user.vaultLocked) {
+      const rules = sanitizeTradingRules(user.tradingRules);
+      const schedule = evaluateTradingSchedule(rules);
       res.json({
         workspace: store.toPublicWorkspace(user),
         closedEvents: [],
         openedEvents: [],
         guardStatuses: {},
-        autoTradeCandidates: scanUserAutoTradeSignals(user)
+        autoTradeCandidates: scanUserAutoTradeSignals(user, primaryTf),
+        autoTradeDiagnostics: {
+          blockedBy: "LOCKED",
+          message: "La b\xF3veda est\xE1 bloqueada.",
+          scheduleWindowLabel: schedule.windowLabel,
+          currentTimeLabel: schedule.currentTimeLabel,
+          lastErrors: [],
+          evaluatedAt: Date.now()
+        }
       });
       return;
     }
-    const { closedEvents, openedEvents, guardStatuses, candidates } = await executeAutomatedTradeCycle(user);
+    const {
+      closedEvents,
+      openedEvents,
+      guardStatuses,
+      candidates,
+      autoTradeDiagnostics
+    } = await executeAutomatedTradeCycle(user, void 0, primaryTf);
     res.json({
       workspace: store.toPublicWorkspace(user),
       closedEvents,
       openedEvents,
       guardStatuses,
-      autoTradeCandidates: candidates
+      autoTradeCandidates: candidates,
+      autoTradeDiagnostics
     });
   });
   app.post("/api/autotrade/scan", requireAuth, async (req, res) => {
@@ -4413,29 +5575,46 @@ function createApiApp(hooks = {}) {
     if (mergeRequestTradingRules(user, req.body?.tradingRules)) {
       store.save();
     }
+    const rawTf = req.body?.timeframe;
+    const primaryTf = rawTf && ALL_AUTO_TRADE_TIMEFRAMES.includes(rawTf) ? rawTf : "15m";
     await syncMarketForUser(user);
     const rules = sanitizeTradingRules(user.tradingRules);
     const schedule = evaluateTradingSchedule(rules);
     if (user.vaultLocked || !rules.autoTradeEnabled) {
-      const candidates2 = scanUserAutoTradeSignals(user);
+      const candidates2 = scanUserAutoTradeSignals(user, primaryTf);
       res.json({
         workspace: store.toPublicWorkspace(user),
         candidates: candidates2,
         closedEvents: [],
         openedEvents: [],
         guardStatuses: {},
-        schedule
+        schedule,
+        autoTradeDiagnostics: {
+          blockedBy: user.vaultLocked ? "LOCKED" : "DISABLED",
+          message: user.vaultLocked ? "La b\xF3veda est\xE1 bloqueada." : `Escaneo informativo (${candidates2.filter((c) => c.eligible).length} se\xF1ales >= ${rules.autoTradeMinConfidence}%). Activa "Automatizar Compra / Venta" para ejecutar.`,
+          scheduleWindowLabel: schedule.windowLabel,
+          currentTimeLabel: schedule.currentTimeLabel,
+          lastErrors: autoTradeErrorsByUser.get(user.userId) ?? [],
+          evaluatedAt: Date.now()
+        }
       });
       return;
     }
-    const { closedEvents, openedEvents, guardStatuses, candidates } = await executeAutomatedTradeCycle(user);
+    const {
+      closedEvents,
+      openedEvents,
+      guardStatuses,
+      candidates,
+      autoTradeDiagnostics
+    } = await executeAutomatedTradeCycle(user, void 0, primaryTf);
     res.json({
       workspace: store.toPublicWorkspace(user),
       candidates,
       closedEvents,
       openedEvents,
       guardStatuses,
-      schedule
+      schedule,
+      autoTradeDiagnostics
     });
   });
   app.post("/api/positions/close-all", requireAuth, requireUnlocked, async (req, res) => {
@@ -4589,6 +5768,7 @@ function createApiApp(hooks = {}) {
       let autoOpenedEvents = [];
       let guardStatuses = {};
       let autoTradeCandidates = [];
+      let autoTradeDiagnostics;
       if (req.query.autoGuard === "1" && !user.vaultLocked) {
         const evalResult = await executeAutomatedTradeCycle(user, {
           creds: credsPayload,
@@ -4599,6 +5779,7 @@ function createApiApp(hooks = {}) {
         autoOpenedEvents = evalResult.openedEvents;
         guardStatuses = evalResult.guardStatuses;
         autoTradeCandidates = evalResult.candidates;
+        autoTradeDiagnostics = evalResult.autoTradeDiagnostics;
         if (autoClosedEvents.some((ev) => ev.source === "CAPITAL") || autoOpenedEvents.some((ev) => ev.source === "CAPITAL")) {
           try {
             snap = await fetchCapitalAccountSnapshot(credsPayload);
@@ -4622,13 +5803,20 @@ function createApiApp(hooks = {}) {
         autoOpenedEvents,
         guardStatuses,
         autoTradeCandidates,
+        autoTradeDiagnostics,
         workspace: autoClosedEvents.length > 0 || autoOpenedEvents.length > 0 ? store.toPublicWorkspace(user) : void 0
       });
     } catch (err) {
-      target.status = "Error";
-      store.save();
-      res.status(400).json({
-        error: err instanceof Error ? err.message : "Error consultando cuenta en Capital.com."
+      const msg = err instanceof Error ? err.message : "Error consultando cuenta en Capital.com.";
+      const isTransient = /too-many\.requests|límite temporal|Tiempo de espera agotado|rate.?limit/i.test(
+        msg
+      );
+      if (!isTransient) {
+        target.status = "Error";
+        store.save();
+      }
+      res.status(isTransient ? 429 : 400).json({
+        error: msg
       });
     }
   });
@@ -5014,6 +6202,16 @@ Responde EXCLUSIVAMENTE en espa\xF1ol con un \xFAnico objeto JSON v\xE1lido (sin
         modeUsed: "AI_WEB",
         generatedAt: Date.now()
       };
+      upsertUserAiVerdict(user.userId, {
+        symbol: recommendation.symbol,
+        action: recommendation.action,
+        confidence: recommendation.confidence,
+        macroReason: recommendation.macroContext || recommendation.thesis,
+        stopLoss: recommendation.stopLoss,
+        takeProfit: recommendation.takeProfit,
+        sources: recommendation.sources,
+        updatedAt: recommendation.generatedAt
+      });
       res.json({ recommendation });
     } catch (err) {
       const statusCode = err?.statusCode;
@@ -5038,11 +6236,13 @@ Responde EXCLUSIVAMENTE en espa\xF1ol con un \xFAnico objeto JSON v\xE1lido (sin
     const snapshotsSummary = targetAssets.map((a) => {
       const candles = market.getCandles(a.symbol, tf, 90);
       const snap = computeTechnicalSnapshot(candles);
-      return `- ${a.symbol} (${a.name}, ${a.dataSource}): Precio $${a.price.toFixed(a.decimals)}, Var24h ${a.changePct}%, RSI ${snap.rsi14?.toFixed(1) ?? "N/D"}, Tendencia ${snap.trend}, SL ref $${snap.suggestedStopLoss.toFixed(a.decimals)}, TP ref $${snap.suggestedTakeProfit.toFixed(a.decimals)}`;
+      const q = computeQuantitativeAnalysis(a, candles);
+      return `- ${a.symbol} (${a.name}, ${a.dataSource}): Precio $${a.price.toFixed(a.decimals)}, Var24h ${a.changePct}%, RSI ${snap.rsi14?.toFixed(1) ?? "N/D"}, Estoc\xE1stico %K ${snap.stochK?.toFixed(1) ?? "N/D"}/%D ${snap.stochD?.toFixed(1) ?? "N/D"}, ADX ${snap.adx14?.toFixed(1) ?? "N/D"} (${q.regime}), CCI ${snap.cci20?.toFixed(1) ?? "N/D"}, MT5 ${q.buyVotes}C/${q.sellVotes}V/${q.totalIndicators}, Backtest ${q.winRatePct}% PF ${q.profitFactor} Esp ${q.expectancyPct}%, Grado Quant ${q.grade}, SL ref $${snap.suggestedStopLoss.toFixed(a.decimals)}, TP ref $${snap.suggestedTakeProfit.toFixed(a.decimals)}`;
     }).join("\n");
     const todayStr = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
     const prompt = `Fecha actual: ${todayStr}.
-Revisa las noticias econ\xF3micas y geopol\xEDticas mundiales reales de HOY en Internet (bancos centrales, d\xF3lar, conflictos, inflaci\xF3n, regulaci\xF3n cripto, bolsas globales) y eval\xFAa honestamente si conviene COMPRAR, VENDER o ESPERAR en estos activos en temporalidad ${tf}:
+Act\xFAa como AGENTE CUANTITATIVO + ANALISTA MACROECON\xD3MICO.
+Combina dos fuentes reales: (1) noticias econ\xF3micas y geopol\xEDticas mundiales reales de HOY en Internet (bancos centrales, d\xF3lar, conflictos, inflaci\xF3n, regulaci\xF3n cripto, bolsas globales) y (2) el c\xE1lculo MT5/cuantitativo hist\xF3rico de cada activo (Estoc\xE1stico, ADX, CCI, backtest, esperanza matem\xE1tica y spread/ATR) en temporalidad ${tf}:
 
 ${snapshotsSummary}
 
@@ -5087,6 +6287,7 @@ Responde EXCLUSIVAMENTE con un objeto JSON v\xE1lido con la clave "verdicts", do
           sources,
           updatedAt: now
         };
+        upsertUserAiVerdict(user.userId, verdicts[a.symbol]);
       }
       res.json({ verdicts, sources, providerUsed, modelUsed, latencyMs, generatedAt: now });
     } catch (err) {
@@ -5114,10 +6315,12 @@ Responde EXCLUSIVAMENTE con un objeto JSON v\xE1lido con la clave "verdicts", do
       byTf[frame] = market.getCandles(asset.symbol, frame, 90);
     }
     const snap = computeTechnicalSnapshot(byTf[tf] || []);
+    const quant = computeQuantitativeAnalysis(asset, byTf[tf] || []);
     const multiTf = analyzeAssetAllChartsForAutoTrade({
       asset,
       candlesByTimeframe: byTf,
-      minConfidence: user.tradingRules?.autoTradeMinConfidence ?? 80
+      minConfidence: user.tradingRules?.autoTradeMinConfidence ?? 80,
+      quantFilterEnabled: Boolean(user.tradingRules?.quantFilterEnabled)
     });
     let capitalContextLine = "Cuenta Capital.com sincronizada en el terminal.";
     const capConnector = user.exchanges.find((e) => e.provider === "Capital.com" && e.status === "Verificado") || user.exchanges.find((e) => e.provider === "Capital.com");
@@ -5163,9 +6366,13 @@ PASO 2 \u2014 MEDICI\xD3N COMPLETA EN VIVO DEL GR\xC1FICO (${asset.dataSource}):
 - RSI (14): ${snap.rsi14?.toFixed(2) ?? "N/D"}
 - MACD: ${snap.macd?.toFixed(5) ?? "N/D"} | Se\xF1al: ${snap.macdSignal?.toFixed(5) ?? "N/D"} | Histograma: ${snap.macdHistogram?.toFixed(5) ?? "N/D"}
 - Bandas de Bollinger: Sup ${snap.bollingerUpper?.toFixed(asset.decimals) ?? "N/D"} | Media ${snap.bollingerMiddle?.toFixed(asset.decimals) ?? "N/D"} | Inf ${snap.bollingerLower?.toFixed(asset.decimals) ?? "N/D"}
+- Estoc\xE1stico (14,3,3): %K ${snap.stochK?.toFixed(2) ?? "N/D"} | %D ${snap.stochD?.toFixed(2) ?? "N/D"}
+- ADX (14): ${snap.adx14?.toFixed(2) ?? "N/D"} (+DI ${snap.plusDI?.toFixed(1) ?? "N/D"} / -DI ${snap.minusDI?.toFixed(1) ?? "N/D"}) | R\xE9gimen: ${quant.regime}
+- CCI (20): ${snap.cci20?.toFixed(1) ?? "N/D"} | Williams %R (14): ${snap.williamsR?.toFixed(1) ?? "N/D"}
+- Consenso Matriz MetaTrader 5 (8 indicadores): ${quant.buyVotes} COMPRAR / ${quant.sellVotes} VENDER / ${quant.neutralVotes} NEUTRAL -> Veredicto MT5: ${quant.action} (${quant.quantProbabilityPct}% prob. | Grado ${quant.grade})
 - ATR (14): ${snap.atr14?.toFixed(asset.decimals) ?? "N/D"} | Soporte: ${snap.support.toFixed(asset.decimals)} | Resistencia: ${snap.resistance.toFixed(asset.decimals)}
 - Lectura simult\xE1nea de los 5 gr\xE1ficos: ${tfSummary} (Alineados: ${multiTf.alignedTimeframes}/${multiTf.totalTimeframes})
-- Historial real del gr\xE1fico (${asset.symbol}): ${multiTf.historicalWinRatePct}% de acierto en ${multiTf.historicalTrades} operaciones simuladas (Factor ganancia: ${multiTf.profitFactor})
+- Historial y Estad\xEDstica Cuantitativa (${asset.symbol}): Mejor estrategia ${quant.bestStrategy} | Acierto ${quant.winRatePct}% en ${quant.totalTrades} ops | Factor ganancia ${quant.profitFactor} | Drawdown m\xE1x ${quant.maxDrawdownPct}% | Esperanza matem\xE1tica ${quant.expectancyPct}% (${quant.expectancyUsdPer100 >= 0 ? "+" : ""}$${quant.expectancyUsdPer100}/$100) | Volatilidad/vela ${quant.volatilityPct}% | Spread/ATR ${quant.spreadToAtrPct !== null ? `${quant.spreadToAtrPct}% (${quant.spreadOk ? "OK" : "ALTO"})` : "N/D"} | Riesgo Kelly sugerido ${quant.suggestedRiskPct}%
 - Cuenta real del operador: ${capitalContextLine}
 
 ${recentHistory ? `CONVERSACI\xD3N RECIENTE:
@@ -5228,6 +6435,16 @@ Responde EXCLUSIVAMENTE en espa\xF1ol con un \xFAnico objeto JSON v\xE1lido (sin
         sources,
         generatedAt: Date.now()
       };
+      upsertUserAiVerdict(user.userId, {
+        symbol: analysis.symbol,
+        action: analysis.action,
+        confidence: analysis.confidence,
+        macroReason: analysis.worldNewsSummary,
+        stopLoss: analysis.stopLoss,
+        takeProfit: analysis.takeProfit,
+        sources: analysis.sources,
+        updatedAt: analysis.generatedAt
+      });
       res.json({ analysis });
     } catch (err) {
       const statusCode = err?.statusCode;

@@ -41,6 +41,7 @@ import {
   type PushSignalPayload,
 } from './push';
 import { computeTechnicalSnapshot } from '../src/lib/indicators';
+import { computeQuantitativeAnalysis } from '../src/lib/quantAgent';
 import { runBacktest } from '../src/lib/backtest';
 import {
   ALL_AUTO_TRADE_TIMEFRAMES,
@@ -817,6 +818,7 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con la clave "verdicts":
         minConfidence: rules.autoTradeMinConfidence,
         primaryTimeframe,
         signalSource: effectiveSource,
+        quantFilterEnabled: Boolean(rules.quantFilterEnabled),
         aiVerdict,
         evaluatedAt: now,
       });
@@ -3008,13 +3010,15 @@ Responde EXCLUSIVAMENTE en español con un único objeto JSON válido (sin texto
       .map((a) => {
         const candles = market.getCandles(a.symbol, tf, 90);
         const snap = computeTechnicalSnapshot(candles);
-        return `- ${a.symbol} (${a.name}, ${a.dataSource}): Precio $${a.price.toFixed(a.decimals)}, Var24h ${a.changePct}%, RSI ${snap.rsi14?.toFixed(1) ?? 'N/D'}, Tendencia ${snap.trend}, SL ref $${snap.suggestedStopLoss.toFixed(a.decimals)}, TP ref $${snap.suggestedTakeProfit.toFixed(a.decimals)}`;
+        const q = computeQuantitativeAnalysis(a, candles);
+        return `- ${a.symbol} (${a.name}, ${a.dataSource}): Precio $${a.price.toFixed(a.decimals)}, Var24h ${a.changePct}%, RSI ${snap.rsi14?.toFixed(1) ?? 'N/D'}, Estocástico %K ${snap.stochK?.toFixed(1) ?? 'N/D'}/%D ${snap.stochD?.toFixed(1) ?? 'N/D'}, ADX ${snap.adx14?.toFixed(1) ?? 'N/D'} (${q.regime}), CCI ${snap.cci20?.toFixed(1) ?? 'N/D'}, MT5 ${q.buyVotes}C/${q.sellVotes}V/${q.totalIndicators}, Backtest ${q.winRatePct}% PF ${q.profitFactor} Esp ${q.expectancyPct}%, Grado Quant ${q.grade}, SL ref $${snap.suggestedStopLoss.toFixed(a.decimals)}, TP ref $${snap.suggestedTakeProfit.toFixed(a.decimals)}`;
       })
       .join('\n');
 
     const todayStr = new Date().toISOString().slice(0, 10);
     const prompt = `Fecha actual: ${todayStr}.
-Revisa las noticias económicas y geopolíticas mundiales reales de HOY en Internet (bancos centrales, dólar, conflictos, inflación, regulación cripto, bolsas globales) y evalúa honestamente si conviene COMPRAR, VENDER o ESPERAR en estos activos en temporalidad ${tf}:
+Actúa como AGENTE CUANTITATIVO + ANALISTA MACROECONÓMICO.
+Combina dos fuentes reales: (1) noticias económicas y geopolíticas mundiales reales de HOY en Internet (bancos centrales, dólar, conflictos, inflación, regulación cripto, bolsas globales) y (2) el cálculo MT5/cuantitativo histórico de cada activo (Estocástico, ADX, CCI, backtest, esperanza matemática y spread/ATR) en temporalidad ${tf}:
 
 ${snapshotsSummary}
 
@@ -3127,10 +3131,12 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con la clave "verdicts", dond
     }
 
     const snap = computeTechnicalSnapshot(byTf[tf] || []);
+    const quant = computeQuantitativeAnalysis(asset, byTf[tf] || []);
     const multiTf = analyzeAssetAllChartsForAutoTrade({
       asset,
       candlesByTimeframe: byTf,
       minConfidence: user.tradingRules?.autoTradeMinConfidence ?? 80,
+      quantFilterEnabled: Boolean(user.tradingRules?.quantFilterEnabled),
     });
 
     // Optional live Capital.com position/account context for this specific currency
@@ -3198,9 +3204,13 @@ PASO 2 — MEDICIÓN COMPLETA EN VIVO DEL GRÁFICO (${asset.dataSource}):
 - RSI (14): ${snap.rsi14?.toFixed(2) ?? 'N/D'}
 - MACD: ${snap.macd?.toFixed(5) ?? 'N/D'} | Señal: ${snap.macdSignal?.toFixed(5) ?? 'N/D'} | Histograma: ${snap.macdHistogram?.toFixed(5) ?? 'N/D'}
 - Bandas de Bollinger: Sup ${snap.bollingerUpper?.toFixed(asset.decimals) ?? 'N/D'} | Media ${snap.bollingerMiddle?.toFixed(asset.decimals) ?? 'N/D'} | Inf ${snap.bollingerLower?.toFixed(asset.decimals) ?? 'N/D'}
+- Estocástico (14,3,3): %K ${snap.stochK?.toFixed(2) ?? 'N/D'} | %D ${snap.stochD?.toFixed(2) ?? 'N/D'}
+- ADX (14): ${snap.adx14?.toFixed(2) ?? 'N/D'} (+DI ${snap.plusDI?.toFixed(1) ?? 'N/D'} / -DI ${snap.minusDI?.toFixed(1) ?? 'N/D'}) | Régimen: ${quant.regime}
+- CCI (20): ${snap.cci20?.toFixed(1) ?? 'N/D'} | Williams %R (14): ${snap.williamsR?.toFixed(1) ?? 'N/D'}
+- Consenso Matriz MetaTrader 5 (8 indicadores): ${quant.buyVotes} COMPRAR / ${quant.sellVotes} VENDER / ${quant.neutralVotes} NEUTRAL -> Veredicto MT5: ${quant.action} (${quant.quantProbabilityPct}% prob. | Grado ${quant.grade})
 - ATR (14): ${snap.atr14?.toFixed(asset.decimals) ?? 'N/D'} | Soporte: ${snap.support.toFixed(asset.decimals)} | Resistencia: ${snap.resistance.toFixed(asset.decimals)}
 - Lectura simultánea de los 5 gráficos: ${tfSummary} (Alineados: ${multiTf.alignedTimeframes}/${multiTf.totalTimeframes})
-- Historial real del gráfico (${asset.symbol}): ${multiTf.historicalWinRatePct}% de acierto en ${multiTf.historicalTrades} operaciones simuladas (Factor ganancia: ${multiTf.profitFactor})
+- Historial y Estadística Cuantitativa (${asset.symbol}): Mejor estrategia ${quant.bestStrategy} | Acierto ${quant.winRatePct}% en ${quant.totalTrades} ops | Factor ganancia ${quant.profitFactor} | Drawdown máx ${quant.maxDrawdownPct}% | Esperanza matemática ${quant.expectancyPct}% (${quant.expectancyUsdPer100 >= 0 ? '+' : ''}$${quant.expectancyUsdPer100}/$100) | Volatilidad/vela ${quant.volatilityPct}% | Spread/ATR ${quant.spreadToAtrPct !== null ? `${quant.spreadToAtrPct}% (${quant.spreadOk ? 'OK' : 'ALTO'})` : 'N/D'} | Riesgo Kelly sugerido ${quant.suggestedRiskPct}%
 - Cuenta real del operador: ${capitalContextLine}
 
 ${recentHistory ? `CONVERSACIÓN RECIENTE:\n${recentHistory}\n` : ''}

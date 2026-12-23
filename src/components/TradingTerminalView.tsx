@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   ArrowDownRight,
   ArrowUpRight,
   Bell,
@@ -46,6 +47,7 @@ import type {
   TradingRulesConfig,
 } from '../lib/types';
 import { evaluateTradingSchedule } from '../lib/riskEngine';
+import { computeQuantitativeAnalysis } from '../lib/quantAgent';
 import { CurrencyLiveRoom } from './CurrencyLiveRoom';
 import { ZoomableAssetChart } from './ZoomableAssetChart';
 import { formatCurrency, formatPct, formatPrice, formatTimeOnly } from '../utils/format';
@@ -657,12 +659,25 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
     }
   };
 
-  const handleSetAnalysisMode = async (enabled: boolean) => {
-    if (enabled === aiAnalysisEnabled || aiToggleBusy) return;
+  const activeEngineMode: 'TECHNICAL' | 'AI_NEWS' | 'HYBRID' =
+    tradingRules.autoTradeSignalSource === 'TECHNICAL'
+      ? 'TECHNICAL'
+      : tradingRules.autoTradeSignalSource === 'AI_NEWS'
+        ? 'AI_NEWS'
+        : aiAnalysisEnabled
+          ? 'HYBRID'
+          : 'TECHNICAL';
+
+  const handleSelectEngineMode = async (mode: 'TECHNICAL' | 'AI_NEWS' | 'HYBRID') => {
+    if (aiToggleBusy || rulesBusy) return;
     setAiToggleBusy(true);
     setAiScanError(null);
     try {
-      await onToggleAiAnalysis(enabled);
+      const needAi = mode !== 'TECHNICAL';
+      await handleRulePatch({ autoTradeSignalSource: mode });
+      if (needAi !== aiAnalysisEnabled) {
+        await onToggleAiAnalysis(needAi);
+      }
     } finally {
       setAiToggleBusy(false);
     }
@@ -1227,16 +1242,15 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                   id="auto-signal-source"
                   data-testid="auto-signal-source-select"
                   value={tradingRules.autoTradeSignalSource || 'HYBRID'}
-                  onChange={(e) =>
-                    void handleRulePatch({
-                      autoTradeSignalSource: e.target.value as TradingRulesConfig['autoTradeSignalSource'],
-                    })
-                  }
+                  onChange={(e) => {
+                    const nextMode = e.target.value as 'HYBRID' | 'TECHNICAL' | 'AI_NEWS';
+                    void handleSelectEngineMode(nextMode);
+                  }}
                   className="w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-slate-900 dark:text-white"
                 >
-                  <option value="HYBRID">Gráficos + IA/Noticias</option>
-                  <option value="TECHNICAL">Solo Gráficos (5 velas)</option>
-                  <option value="AI_NEWS">IA + Noticias Mundiales</option>
+                  <option value="HYBRID">Ambos: MT5 Historial + IA/Noticias</option>
+                  <option value="TECHNICAL">Solo MT5 Historial (8 indicadores)</option>
+                  <option value="AI_NEWS">Solo IA + Noticias Mundiales</option>
                 </select>
               </div>
 
@@ -1383,12 +1397,29 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                       </div>
                       <div className="flex items-center justify-between text-[10px] font-mono text-slate-500 dark:text-slate-400">
                         <span>
-                          Gráficos: {cand.alignedTimeframes}/{cand.totalTimeframes}
+                          MT5:{' '}
+                          {cand.mt5TotalIndicators
+                            ? `${cand.action === 'VENDER' ? cand.mt5SellVotes ?? 0 : cand.mt5BuyVotes ?? 0}/${cand.mt5TotalIndicators}`
+                            : `${cand.alignedTimeframes}/${cand.totalTimeframes}`}
+                          {cand.quantGrade ? ` · Q:${cand.quantGrade}` : ''}
                         </span>
                         <span>
-                          Hist: {cand.historicalWinRatePct}% ({cand.historicalTrades} ops)
+                          Hist: {cand.historicalWinRatePct}% ({cand.historicalTrades})
+                          {typeof cand.expectancyPct === 'number'
+                            ? ` · E:${cand.expectancyPct >= 0 ? '+' : ''}${cand.expectancyPct.toFixed(2)}%`
+                            : ''}
                         </span>
                       </div>
+                      {(cand.technicalAction || cand.aiAction) && (
+                        <div className="flex items-center justify-between text-[9px] font-mono text-slate-500 dark:text-slate-400">
+                          <span>
+                            MT5: {cand.technicalAction ?? '—'} {cand.technicalConfidence ? `${cand.technicalConfidence}%` : ''}
+                          </span>
+                          <span>
+                            IA: {cand.aiAction ?? '—'} {cand.aiConfidence ? `${cand.aiConfidence}%` : ''}
+                          </span>
+                        </div>
+                      )}
                       <div className="flex items-center gap-1 flex-wrap">
                         {(['1m', '5m', '15m', '1H', '1D'] as Timeframe[]).map((tf) => {
                           const tfAct = cand.timeframeActions?.[tf];
@@ -1750,44 +1781,81 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            {/* Segmented Mode Selector: IA + Internet Mundial vs Sistemas Típicos */}
+            {/* 3-Way Segmented Engine Selector: MT5 Historial / IA + Noticias / Ambos (Híbrido) */}
             <div
               role="group"
               aria-label="Modo de análisis de compra y venta"
               data-testid="analysis-mode-toggle"
-              className="inline-flex items-center rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1"
+              className="inline-flex flex-wrap items-center rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1 gap-0.5"
             >
               <button
                 type="button"
-                data-testid="mode-ai-web-btn"
-                disabled={aiToggleBusy}
-                onClick={() => void handleSetAnalysisMode(true)}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap ${
-                  aiAnalysisEnabled
-                    ? 'bg-emerald-600 text-white shadow-sm'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                <Globe className="w-3 h-3" aria-hidden="true" />
-                IA + Noticias Mundiales
-              </button>
-              <button
-                type="button"
                 data-testid="mode-classic-tech-btn"
-                disabled={aiToggleBusy}
-                onClick={() => void handleSetAnalysisMode(false)}
+                disabled={aiToggleBusy || rulesBusy}
+                onClick={() => void handleSelectEngineMode('TECHNICAL')}
+                title="Modo MetaTrader 5: calcula probabilidades con historial real del activo y 8 indicadores (Estocástico, ADX, CCI, Williams %R, EMA, RSI, MACD, Bollinger)"
                 className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap ${
-                  !aiAnalysisEnabled
+                  activeEngineMode === 'TECHNICAL'
                     ? 'bg-white dark:bg-slate-900 text-sky-600 dark:text-sky-400 shadow-sm'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
                 <Cpu className="w-3 h-3" aria-hidden="true" />
-                Sistemas Típicos (Técnico)
+                MT5 Historial
+              </button>
+              <button
+                type="button"
+                data-testid="mode-ai-web-btn"
+                disabled={aiToggleBusy || rulesBusy}
+                onClick={() => void handleSelectEngineMode('AI_NEWS')}
+                title="Modo IA + Noticias Mundiales: prioriza guerras, bancos centrales, inflación y noticias externas en vivo"
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap ${
+                  activeEngineMode === 'AI_NEWS'
+                    ? 'bg-emerald-600 text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <Globe className="w-3 h-3" aria-hidden="true" />
+                IA + Noticias
+              </button>
+              <button
+                type="button"
+                data-testid="mode-hybrid-btn"
+                disabled={aiToggleBusy || rulesBusy}
+                onClick={() => void handleSelectEngineMode('HYBRID')}
+                title="Activa los dos al mismo tiempo: mezcla el historial cuantitativo MT5 con noticias mundiales e IA"
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap ${
+                  activeEngineMode === 'HYBRID'
+                    ? 'bg-indigo-600 text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <BrainCircuit className="w-3 h-3" aria-hidden="true" />
+                Ambos (MT5 + IA)
               </button>
             </div>
 
-            {aiAnalysisEnabled && (
+            <button
+              type="button"
+              data-testid="toggle-quant-filter-btn"
+              disabled={rulesBusy}
+              onClick={() =>
+                void handleRulePatch({
+                  quantFilterEnabled: !tradingRules.quantFilterEnabled,
+                })
+              }
+              title="Agente Cuantitativo: filtra entradas automáticas según spread/ATR y esperanza matemática histórica del activo"
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                tradingRules.quantFilterEnabled
+                  ? 'border-indigo-500/60 bg-indigo-50 dark:bg-indigo-950/35 text-indigo-700 dark:text-indigo-300'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Activity className="w-3.5 h-3.5" aria-hidden="true" />
+              Agente Quant: {tradingRules.quantFilterEnabled ? 'Activo' : 'Opcional'}
+            </button>
+
+            {activeEngineMode !== 'TECHNICAL' && (
               <button
                 type="button"
                 data-testid="scan-favorites-ai-btn"
@@ -1985,9 +2053,65 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
             const up = item.changePct >= 0;
             const isFav = favoriteSet.has(item.symbol);
             const itemSignal = signalBySymbol.get(item.symbol);
-            const aiVerdict = aiAnalysisEnabled ? cardAiVerdicts[item.symbol] : undefined;
-            const sigAction = aiVerdict?.action ?? (itemSignal?.action ?? 'MANTENER');
-            const sigConfidence = aiVerdict?.confidence ?? itemSignal?.confidence;
+            const cardCandles =
+              chartsBySymbol[item.symbol] && chartsBySymbol[item.symbol].length > 0
+                ? chartsBySymbol[item.symbol]
+                : item.symbol === asset.symbol
+                  ? candles
+                  : [];
+            const cardQuant =
+              cardCandles.length >= 20
+                ? computeQuantitativeAnalysis(item, cardCandles)
+                : null;
+            const aiVerdict =
+              activeEngineMode !== 'TECHNICAL' ? cardAiVerdicts[item.symbol] : undefined;
+
+            let sigAction: 'COMPRAR' | 'VENDER' | 'MANTENER' =
+              itemSignal?.action ?? 'MANTENER';
+            let sigConfidence: number | undefined = itemSignal?.confidence;
+            let sigSourceTag = 'MT5';
+
+            if (activeEngineMode === 'TECHNICAL' && cardQuant) {
+              sigAction = cardQuant.action === 'ESPERAR' ? 'MANTENER' : cardQuant.action;
+              sigConfidence = cardQuant.quantProbabilityPct;
+              sigSourceTag = `MT5 ${cardQuant.grade}`;
+            } else if (activeEngineMode === 'AI_NEWS' && aiVerdict) {
+              sigAction = aiVerdict.action === 'ESPERAR' ? 'MANTENER' : aiVerdict.action;
+              sigConfidence = aiVerdict.confidence;
+              sigSourceTag = 'IA';
+            } else if (activeEngineMode === 'HYBRID') {
+              if (aiVerdict && cardQuant) {
+                if (aiVerdict.action === cardQuant.action && aiVerdict.action !== 'ESPERAR') {
+                  sigAction = aiVerdict.action;
+                  sigConfidence = Math.min(
+                    99,
+                    Math.round((aiVerdict.confidence + cardQuant.quantProbabilityPct) / 2) + 4,
+                  );
+                  sigSourceTag = 'MT5+IA';
+                } else if (aiVerdict.action !== 'ESPERAR' && cardQuant.action === 'ESPERAR') {
+                  sigAction = aiVerdict.action;
+                  sigConfidence = Math.round(aiVerdict.confidence * 0.85);
+                  sigSourceTag = 'IA';
+                } else if (cardQuant.action !== 'ESPERAR' && aiVerdict.action === 'ESPERAR') {
+                  sigAction = cardQuant.action;
+                  sigConfidence = Math.round(cardQuant.quantProbabilityPct * 0.85);
+                  sigSourceTag = 'MT5';
+                } else {
+                  sigAction = 'MANTENER';
+                  sigConfidence = Math.min(55, Math.round((aiVerdict.confidence + cardQuant.quantProbabilityPct) / 2));
+                  sigSourceTag = 'DIV';
+                }
+              } else if (aiVerdict) {
+                sigAction = aiVerdict.action === 'ESPERAR' ? 'MANTENER' : aiVerdict.action;
+                sigConfidence = aiVerdict.confidence;
+                sigSourceTag = 'IA';
+              } else if (cardQuant) {
+                sigAction = cardQuant.action === 'ESPERAR' ? 'MANTENER' : cardQuant.action;
+                sigConfidence = cardQuant.quantProbabilityPct;
+                sigSourceTag = `MT5 ${cardQuant.grade}`;
+              }
+            }
+
             const sigLabel =
               sigAction === 'COMPRAR'
                 ? 'COMPRAR'
@@ -2022,12 +2146,6 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
             const sellingThis = quickBusyKey === `${item.symbol}:SELL`;
             const anyBusyThis = buyingThis || sellingThis;
             const isChartHidden = Boolean(hiddenCharts[item.symbol]);
-            const cardCandles =
-              chartsBySymbol[item.symbol] && chartsBySymbol[item.symbol].length > 0
-                ? chartsBySymbol[item.symbol]
-                : item.symbol === asset.symbol
-                  ? candles
-                  : [];
 
             return (
               <div
@@ -2127,7 +2245,7 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                     </div>
                     <div className="text-right text-xs">
                       <span className="text-slate-500 dark:text-slate-400 mr-1.5">
-                        {aiVerdict ? 'IA:' : !aiAnalysisEnabled ? 'Técnico:' : 'Señal:'}
+                        {sigSourceTag}:
                       </span>
                       <span className={`font-bold tracking-wide whitespace-nowrap ${sigColor}`}>
                         {sigLabel}
@@ -2138,14 +2256,36 @@ export const TradingTerminalView: React.FC<TradingTerminalViewProps> = ({
                     </div>
                   </div>
 
-                  {/* Grounding Reason (AI+World News or Classic System) */}
-                  <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug line-clamp-2">
-                    {aiVerdict
-                      ? `IA + Noticias: ${aiVerdict.macroReason}`
-                      : !aiAnalysisEnabled
-                        ? `Sistema clásico: ${itemSignal?.reasons[0] ?? `Tendencia ${itemSignal?.trend ?? 'Neutral'} · RSI ${itemSignal?.rsi14?.toFixed(0) ?? '—'}`}`
-                        : itemSignal?.reasons[0] ?? 'Pulsa "Evaluar con IA + Internet" arriba para analizar noticias mundiales.'}
-                  </p>
+                  {/* MT5 Quant + IA Reason Comparison */}
+                  <div className="space-y-1">
+                    {cardQuant && (
+                      <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                        <span>
+                          MT5: {cardQuant.buyVotes}C/{cardQuant.sellVotes}V ·{' '}
+                          {cardQuant.regime}
+                        </span>
+                        <span
+                          className={
+                            cardQuant.expectancyPct >= 0
+                              ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                              : 'text-rose-600 dark:text-rose-400 font-semibold'
+                          }
+                        >
+                          Grado {cardQuant.grade} · E:{cardQuant.expectancyPct >= 0 ? '+' : ''}
+                          {cardQuant.expectancyPct.toFixed(2)}%
+                        </span>
+                      </div>
+                    )}
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug line-clamp-2">
+                      {activeEngineMode === 'HYBRID' && aiVerdict
+                        ? `MT5+IA: ${aiVerdict.macroReason}`
+                        : activeEngineMode === 'AI_NEWS' && aiVerdict
+                          ? `IA + Noticias: ${aiVerdict.macroReason}`
+                          : cardQuant
+                            ? cardQuant.summary
+                            : itemSignal?.reasons[0] ?? 'Cargando cálculo histórico del gráfico...'}
+                    </p>
+                  </div>
 
                   {/* Collapsible & Zoomable Individual Asset/Currency Chart */}
                   {!isChartHidden && (

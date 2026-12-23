@@ -1,5 +1,6 @@
 import { runBacktest } from './backtest';
 import { computeTechnicalSnapshot } from './indicators';
+import { computeQuantitativeAnalysis } from './quantAgent';
 import type { Asset, AutoTradeSignal, Candle, CardAIVerdict, Timeframe } from './types';
 
 export const ALL_AUTO_TRADE_TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '1H', '1D'];
@@ -18,6 +19,7 @@ export interface AnalyzeAllChartsParams {
   minConfidence?: number;
   primaryTimeframe?: Timeframe;
   signalSource?: 'HYBRID' | 'TECHNICAL' | 'AI_NEWS';
+  quantFilterEnabled?: boolean;
   aiVerdict?: CardAIVerdict;
   evaluatedAt?: number;
 }
@@ -48,6 +50,7 @@ export function analyzeAssetAllChartsForAutoTrade({
   minConfidence = 80,
   primaryTimeframe = '15m',
   signalSource = 'HYBRID',
+  quantFilterEnabled = false,
   aiVerdict,
   evaluatedAt = Date.now(),
 }: AnalyzeAllChartsParams): AutoTradeSignal {
@@ -281,6 +284,27 @@ export function analyzeAssetAllChartsForAutoTrade({
     reasons.push(`Gráficos sin dirección unificada todavía (esperando >= ${minConfidence}%).`);
   }
 
+  const quant = computeQuantitativeAnalysis(asset, histCandles, action);
+  const technicalActionSnapshot: AutoTradeSignal['action'] = action;
+  const technicalConfidenceSnapshot =
+    action === 'ESPERAR'
+      ? Math.max(35, Math.min(58, Math.round(confidence)))
+      : Math.max(40, Math.min(99, Math.round(confidence)));
+
+  if (quantFilterEnabled && action !== 'ESPERAR') {
+    if (!quant.spreadOk) {
+      confidence -= 15;
+      reasons.push(`Filtro Cuantitativo: spread alto (${quant.spreadToAtrPct}% del ATR).`);
+    }
+    if (quant.totalTrades >= 3 && quant.expectancyPct < -0.1) {
+      confidence -= 10;
+      reasons.push(`Filtro Cuantitativo: esperanza histórica negativa (${quant.expectancyPct}%).`);
+    } else if (quant.totalTrades >= 3 && quant.expectancyPct > 0.1 && quant.spreadOk) {
+      confidence += 3;
+      reasons.push(`Filtro Cuantitativo aprueba (+${quant.expectancyPct}% esperanza · Grado ${quant.grade}).`);
+    }
+  }
+
   // Integrate AI + Live Internet News verdict cleanly when enabled (HYBRID or AI_NEWS)
   if (signalSource !== 'TECHNICAL' && aiVerdict) {
     if (aiVerdict.action !== 'ESPERAR') {
@@ -359,6 +383,11 @@ export function analyzeAssetAllChartsForAutoTrade({
           ).toFixed(asset.decimals),
         );
 
+  const quantBlocked =
+    quantFilterEnabled &&
+    signalSource !== 'AI_NEWS' &&
+    (!quant.spreadOk || (quant.totalTrades >= 3 && quant.expectancyPct < -0.25));
+
   return {
     symbol: asset.symbol,
     name: asset.name,
@@ -367,7 +396,10 @@ export function analyzeAssetAllChartsForAutoTrade({
     decimals: asset.decimals,
     action,
     confidence: finalConfidence,
-    eligible: (action === 'COMPRAR' || action === 'VENDER') && finalConfidence >= minConfidence,
+    eligible:
+      (action === 'COMPRAR' || action === 'VENDER') &&
+      finalConfidence >= minConfidence &&
+      !quantBlocked,
     alignedTimeframes,
     totalTimeframes: ALL_AUTO_TRADE_TIMEFRAMES.length,
     timeframeActions,
@@ -380,6 +412,21 @@ export function analyzeAssetAllChartsForAutoTrade({
     signalOrigin,
     aiAction: aiVerdict?.action,
     aiConfidence: aiVerdict?.confidence,
+    technicalAction: technicalActionSnapshot,
+    technicalConfidence: technicalConfidenceSnapshot,
+    mt5BuyVotes: quant.buyVotes,
+    mt5SellVotes: quant.sellVotes,
+    mt5TotalIndicators: quant.totalIndicators,
+    stochK: primarySnap.stochK ?? null,
+    stochD: primarySnap.stochD ?? null,
+    adx14: primarySnap.adx14 ?? null,
+    cci20: primarySnap.cci20 ?? null,
+    williamsR: primarySnap.williamsR ?? null,
+    expectancyPct: quant.expectancyPct,
+    maxDrawdownPct: quant.maxDrawdownPct,
+    spreadToAtrPct: quant.spreadToAtrPct,
+    quantGrade: quant.grade,
+    quantRegime: quant.regime,
     evaluatedAt,
   };
 }
