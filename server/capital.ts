@@ -17,7 +17,7 @@ export interface CapitalCredentials {
   mode: CapitalMode;
 }
 
-interface CapitalSessionTokens {
+export interface CapitalSessionTokens {
   cst: string;
   securityToken: string;
   createdAt: number;
@@ -616,6 +616,11 @@ export interface CapitalOrderResult {
   direction: 'BUY' | 'SELL';
   size: number;
   orderType: OrderType;
+  referencePrice?: number;
+  executedPrice?: number;
+  bid?: number;
+  offer?: number;
+  spread?: number;
 }
 
 export async function fetchCapitalMarketsQuotes(creds: CapitalCredentials): Promise<CapitalMarketQuote[]> {
@@ -796,6 +801,11 @@ export async function placeCapitalOrder(
       direction: input.side,
       size: orderSize,
       orderType: 'MARKET',
+      referencePrice: refPrice > 0 ? refPrice : undefined,
+      executedPrice: refPrice > 0 ? refPrice : undefined,
+      bid: liveBid > 0 ? liveBid : undefined,
+      offer: liveOffer > 0 ? liveOffer : undefined,
+      spread: liveBid > 0 && liveOffer >= liveBid ? Number((liveOffer - liveBid).toFixed(6)) : undefined,
     };
   }
 
@@ -822,6 +832,11 @@ export async function placeCapitalOrder(
     direction: input.side,
     size: Number(input.quantity.toFixed(4)),
     orderType: input.orderType,
+    referencePrice: refPrice > 0 ? refPrice : undefined,
+    executedPrice: input.limitPrice,
+    bid: liveBid > 0 ? liveBid : undefined,
+    offer: liveOffer > 0 ? liveOffer : undefined,
+    spread: liveBid > 0 && liveOffer >= liveBid ? Number((liveOffer - liveBid).toFixed(6)) : undefined,
   };
 }
 
@@ -835,4 +850,97 @@ export async function cancelCapitalWorkingOrder(creds: CapitalCredentials, dealI
   await capitalRequest(creds, `/api/v1/workingorders/${encodeURIComponent(dealId)}`, {
     method: 'DELETE',
   });
+}
+
+export interface CapitalLiveQuoteMetadata {
+  epic: string;
+  bid: number;
+  offer: number;
+  spread: number;
+  minDealSize: number;
+  marketStatus: string;
+}
+
+/**
+ * Decoupled quote snapshot lookup for pre-trade RiskManager spread & size validation.
+ */
+export async function fetchCapitalLiveQuoteMetadata(
+  creds: CapitalCredentials,
+  appSymbol: string,
+): Promise<CapitalLiveQuoteMetadata | null> {
+  const epic = mapSymbolToCapitalEpic(appSymbol);
+  if (!epic) return null;
+  try {
+    const info = await capitalRequest<CapitalSingleMarketInfo>(
+      creds,
+      `/api/v1/markets/${encodeURIComponent(epic)}`,
+    );
+    const bid = Number(info.snapshot?.bid || 0);
+    const offer = Number(info.snapshot?.offer || 0);
+    const spread = bid > 0 && offer >= bid ? Number((offer - bid).toFixed(6)) : 0;
+    const minDealSize = Number(info.dealingRules?.minDealSize?.value || 0);
+    return {
+      epic,
+      bid,
+      offer,
+      spread,
+      minDealSize: Number.isFinite(minDealSize) && minDealSize > 0 ? minDealSize : 0,
+      marketStatus: String(info.snapshot?.marketStatus || 'TRADEABLE'),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Decoupled Broker Client encapsulating Capital.com authentication, CST/X-SECURITY-TOKEN
+ * session management, rate-limit cooldowns, retries, quotes, and order transport.
+ * Signal generation and RiskManager decisions live strictly outside this class.
+ */
+export class CapitalBrokerClient {
+  constructor(private readonly creds: CapitalCredentials) {}
+
+  authenticate(forceRefresh = false): Promise<CapitalSessionTokens> {
+    return getActiveSession(this.creds, forceRefresh);
+  }
+
+  isRateLimited(): boolean {
+    return isCapitalInRateLimitCooldown(this.creds);
+  }
+
+  getAccountSnapshot() {
+    return fetchCapitalAccountSnapshot(this.creds);
+  }
+
+  getMarketQuotes() {
+    return fetchCapitalMarketsQuotes(this.creds);
+  }
+
+  getLiveQuoteMetadata(appSymbol: string) {
+    return fetchCapitalLiveQuoteMetadata(this.creds, appSymbol);
+  }
+
+  getHistoricalPrices(appSymbol: string, timeframe: Timeframe, max = 160) {
+    return fetchCapitalPrices(this.creds, appSymbol, timeframe, max);
+  }
+
+  placeOrder(input: {
+    appSymbol: string;
+    side: OrderSide;
+    orderType: OrderType;
+    quantity: number;
+    limitPrice?: number;
+    stopLoss?: number;
+    takeProfit?: number;
+  }): Promise<CapitalOrderResult> {
+    return placeCapitalOrder(this.creds, input);
+  }
+
+  closePosition(dealId: string): Promise<void> {
+    return closeCapitalPosition(this.creds, dealId);
+  }
+
+  cancelWorkingOrder(dealId: string): Promise<void> {
+    return cancelCapitalWorkingOrder(this.creds, dealId);
+  }
 }

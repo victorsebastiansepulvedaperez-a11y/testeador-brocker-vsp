@@ -1679,6 +1679,315 @@ function verifySessionToken(token) {
   }
 }
 
+// server/quant/types.ts
+var DEFAULT_RISK_MANAGER_CONFIG = {
+  maxRiskPerTradePct: 1,
+  maxSpreadPct: 0.35,
+  maxVolatilityPct: 4,
+  maxDailyLossPct: 3,
+  dynamicSizingEnabled: false,
+  defaultStopLossPct: 1
+};
+
+// server/quant/riskManager.ts
+function round(value, decimals = 6) {
+  if (!Number.isFinite(value)) return 0;
+  const factor = 10 ** decimals;
+  return Math.round(value * factor) / factor;
+}
+function clamp(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
+function sanitizeRiskManagerConfig(input) {
+  const base = DEFAULT_RISK_MANAGER_CONFIG;
+  return {
+    maxRiskPerTradePct: clamp(
+      Number.isFinite(input?.maxRiskPerTradePct) ? Number(input?.maxRiskPerTradePct) : base.maxRiskPerTradePct,
+      0.1,
+      10
+    ),
+    maxSpreadPct: clamp(
+      Number.isFinite(input?.maxSpreadPct) ? Number(input?.maxSpreadPct) : base.maxSpreadPct,
+      0.01,
+      5
+    ),
+    maxVolatilityPct: clamp(
+      Number.isFinite(input?.maxVolatilityPct) ? Number(input?.maxVolatilityPct) : base.maxVolatilityPct,
+      0.1,
+      25
+    ),
+    maxDailyLossPct: clamp(
+      Number.isFinite(input?.maxDailyLossPct) ? Number(input?.maxDailyLossPct) : base.maxDailyLossPct,
+      0.25,
+      25
+    ),
+    dynamicSizingEnabled: typeof input?.dynamicSizingEnabled === "boolean" ? input.dynamicSizingEnabled : base.dynamicSizingEnabled,
+    defaultStopLossPct: clamp(
+      Number.isFinite(input?.defaultStopLossPct) ? Number(input?.defaultStopLossPct) : base.defaultStopLossPct,
+      0.1,
+      20
+    )
+  };
+}
+var RiskManager = class {
+  constructor(config) {
+    this.config = sanitizeRiskManagerConfig(config);
+  }
+  getConfig() {
+    return { ...this.config };
+  }
+  /**
+   * Computes exact lot/unit size so potential loss at Stop-Loss equals equity * maxRiskPerTradePct%.
+   */
+  calculateDynamicPositionSize(params) {
+    const equity = Math.max(0, params.accountEquity);
+    const price = Math.max(1e-6, params.referencePrice);
+    const maxRiskUsd = equity * (this.config.maxRiskPerTradePct / 100);
+    let stopLossDistance = 0;
+    let sizingMethod = "DEFAULT_PCT";
+    if (typeof params.stopLossPrice === "number" && Number.isFinite(params.stopLossPrice) && params.stopLossPrice > 0 && Math.abs(price - params.stopLossPrice) > 0) {
+      stopLossDistance = Math.abs(price - params.stopLossPrice);
+      sizingMethod = "STOP_LOSS";
+    } else if (typeof params.atr === "number" && Number.isFinite(params.atr) && params.atr > 0) {
+      stopLossDistance = params.atr * 1.5;
+      sizingMethod = "ATR";
+    } else {
+      stopLossDistance = price * (this.config.defaultStopLossPct / 100);
+      sizingMethod = "DEFAULT_PCT";
+    }
+    const rawQty = stopLossDistance > 0 && maxRiskUsd > 0 ? maxRiskUsd / stopLossDistance : 0;
+    const minDealSize = typeof params.minDealSize === "number" && params.minDealSize > 0 ? params.minDealSize : 1e-4;
+    const stepSize = typeof params.stepSize === "number" && params.stepSize > 0 ? params.stepSize : 0;
+    let recommendedQuantity = rawQty;
+    if (stepSize > 0) {
+      recommendedQuantity = Math.floor(rawQty / stepSize) * stepSize;
+    }
+    recommendedQuantity = round(Math.max(0, recommendedQuantity), 6);
+    if (recommendedQuantity > 0 && recommendedQuantity < minDealSize && maxRiskUsd >= minDealSize * stopLossDistance) {
+      recommendedQuantity = minDealSize;
+    }
+    return {
+      recommendedQuantity,
+      estimatedRiskUsd: round(recommendedQuantity * stopLossDistance, 2),
+      stopLossDistance: round(stopLossDistance, 6),
+      sizingMethod
+    };
+  }
+  checkSpreadAndVolatility(params) {
+    const reasons = [];
+    const price = Math.max(1e-6, params.referencePrice);
+    let spread = 0;
+    if (typeof params.spread === "number" && Number.isFinite(params.spread) && params.spread >= 0) {
+      spread = params.spread;
+    } else if (typeof params.bid === "number" && typeof params.offer === "number" && Number.isFinite(params.bid) && Number.isFinite(params.offer) && params.offer >= params.bid) {
+      spread = params.offer - params.bid;
+    }
+    const spreadPct = spread / price * 100;
+    if (spreadPct > this.config.maxSpreadPct) {
+      reasons.push(
+        `Spread excesivo: ${spreadPct.toFixed(3)}% supera el m\xE1ximo permitido (${this.config.maxSpreadPct.toFixed(2)}%).`
+      );
+    }
+    let volatilityPct = null;
+    if (typeof params.atr === "number" && Number.isFinite(params.atr) && params.atr >= 0) {
+      volatilityPct = params.atr / price * 100;
+      if (volatilityPct > this.config.maxVolatilityPct) {
+        reasons.push(
+          `Volatilidad ATR extrema: ${volatilityPct.toFixed(2)}% supera el umbral (${this.config.maxVolatilityPct.toFixed(2)}%).`
+        );
+      }
+    }
+    return {
+      spread: round(spread, 6),
+      spreadPct: round(spreadPct, 4),
+      volatilityPct: volatilityPct === null ? null : round(volatilityPct, 4),
+      passed: reasons.length === 0,
+      reasons
+    };
+  }
+  evaluateDailyCircuitBreaker(dailyRealizedPnl, accountEquity, now = /* @__PURE__ */ new Date()) {
+    const dateKey = now.toISOString().slice(0, 10);
+    const equity = Math.max(0, accountEquity);
+    const maxDailyLossUsd = equity * (this.config.maxDailyLossPct / 100);
+    const realizedLoss = dailyRealizedPnl < 0 ? Math.abs(dailyRealizedPnl) : 0;
+    const dailyLossPct = equity > 0 ? realizedLoss / equity * 100 : 0;
+    const remainingBufferUsd = Math.max(0, maxDailyLossUsd - realizedLoss);
+    const tripped = maxDailyLossUsd > 0 && realizedLoss >= maxDailyLossUsd;
+    return {
+      state: tripped ? "TRIPPED" : "OPEN",
+      dateKey,
+      dailyRealizedPnl: round(dailyRealizedPnl, 2),
+      dailyLossPct: round(dailyLossPct, 2),
+      maxDailyLossPct: this.config.maxDailyLossPct,
+      maxDailyLossUsd: round(maxDailyLossUsd, 2),
+      remainingBufferUsd: round(remainingBufferUsd, 2),
+      reason: tripped ? `Circuit Breaker diario activado: p\xE9rdida realizada -$${realizedLoss.toFixed(2)} (${dailyLossPct.toFixed(2)}%) alcanz\xF3 el l\xEDmite de ${this.config.maxDailyLossPct.toFixed(2)}% ($${maxDailyLossUsd.toFixed(2)}).` : void 0
+    };
+  }
+  validatePreTrade(request, now = /* @__PURE__ */ new Date()) {
+    const reasons = [];
+    const circuitBreaker = this.evaluateDailyCircuitBreaker(
+      request.dailyRealizedPnl,
+      request.accountEquity,
+      now
+    );
+    const isOpeningRisk = request.side === "BUY" || request.side === "SHORT";
+    if (isOpeningRisk && circuitBreaker.state === "TRIPPED" && circuitBreaker.reason) {
+      reasons.push(circuitBreaker.reason);
+    }
+    const marketCheck = this.checkSpreadAndVolatility({
+      referencePrice: request.referencePrice,
+      bid: request.bid,
+      offer: request.offer,
+      spread: request.spread,
+      atr: request.atr
+    });
+    if (isOpeningRisk && !marketCheck.passed) {
+      reasons.push(...marketCheck.reasons);
+    }
+    const sizing = this.calculateDynamicPositionSize({
+      accountEquity: request.accountEquity,
+      referencePrice: request.referencePrice,
+      stopLossPrice: request.stopLossPrice,
+      atr: request.atr,
+      minDealSize: request.minDealSize,
+      stepSize: request.stepSize
+    });
+    const finalQuantity = isOpeningRisk && this.config.dynamicSizingEnabled && sizing.recommendedQuantity > 0 ? sizing.recommendedQuantity : request.requestedQuantity;
+    if (!Number.isFinite(finalQuantity) || finalQuantity <= 0) {
+      reasons.push("Cantidad de operaci\xF3n inv\xE1lida tras validaci\xF3n de tama\xF1o de posici\xF3n.");
+    }
+    const estimatedRiskUsd = round(finalQuantity * sizing.stopLossDistance, 2);
+    if (isOpeningRisk && request.accountEquity > 0 && !this.config.dynamicSizingEnabled && request.source === "AUTO") {
+      const notionalMaxRisk = request.accountEquity * (this.config.maxRiskPerTradePct / 100);
+      if (estimatedRiskUsd > Math.max(notionalMaxRisk * 3, 5)) {
+        reasons.push(
+          `Riesgo estimado ($${estimatedRiskUsd.toFixed(2)}) excede el l\xEDmite de seguridad del Risk Manager para orden autom\xE1tica.`
+        );
+      }
+    }
+    return {
+      allowed: reasons.length === 0,
+      reasons,
+      requestedQuantity: round(request.requestedQuantity, 6),
+      recommendedQuantity: sizing.recommendedQuantity,
+      finalQuantity: round(finalQuantity, 6),
+      estimatedRiskUsd,
+      stopLossDistance: sizing.stopLossDistance,
+      spread: marketCheck.spread,
+      spreadPct: marketCheck.spreadPct,
+      volatilityPct: marketCheck.volatilityPct,
+      circuitBreaker,
+      sizingMethod: sizing.sizingMethod
+    };
+  }
+};
+function computeDailyRealizedPnl(transactions, now = /* @__PURE__ */ new Date()) {
+  const todayKey = now.toISOString().slice(0, 10);
+  let sum = 0;
+  for (const tx of transactions) {
+    if (typeof tx.pnl !== "number" || !Number.isFinite(tx.pnl)) continue;
+    const iso = typeof tx.timestamp === "number" ? new Date(tx.timestamp).toISOString() : typeof tx.timestamp === "string" ? tx.timestamp : "";
+    if (iso.slice(0, 10) === todayKey) {
+      sum += tx.pnl;
+    }
+  }
+  return round(sum, 2);
+}
+
+// server/quant/telemetry.ts
+function round2(value, decimals = 6) {
+  if (!Number.isFinite(value)) return 0;
+  const factor = 10 ** decimals;
+  return Math.round(value * factor) / factor;
+}
+function calculateSlippage(side, requestedPrice, executedPrice) {
+  if (typeof executedPrice !== "number" || !Number.isFinite(executedPrice) || !Number.isFinite(requestedPrice) || requestedPrice <= 0) {
+    return { slippage: null, slippageBps: null };
+  }
+  const isBuyDirection = side === "BUY" || side === "COVER";
+  const rawSlippage = isBuyDirection ? executedPrice - requestedPrice : requestedPrice - executedPrice;
+  const slippageBps = rawSlippage / requestedPrice * 1e4;
+  return {
+    slippage: round2(rawSlippage, 6),
+    slippageBps: round2(slippageBps, 2)
+  };
+}
+function buildOrderTelemetryEntry(input) {
+  const { slippage, slippageBps } = calculateSlippage(
+    input.side,
+    input.requestedPrice,
+    input.executedPrice
+  );
+  const ts = input.timestamp ?? (/* @__PURE__ */ new Date()).toISOString();
+  const id = `tel-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  return {
+    id,
+    timestamp: ts,
+    symbol: input.symbol,
+    side: input.side,
+    source: input.source,
+    orderType: input.orderType,
+    status: input.status,
+    requestedPrice: round2(input.requestedPrice, 6),
+    executedPrice: typeof input.executedPrice === "number" && Number.isFinite(input.executedPrice) ? round2(input.executedPrice, 6) : null,
+    slippage,
+    slippageBps,
+    spread: input.decision.spread,
+    spreadPct: input.decision.spreadPct,
+    requestedQuantity: input.decision.requestedQuantity,
+    finalQuantity: input.decision.finalQuantity,
+    dealReference: input.dealReference,
+    rejectionReason: input.rejectionReason,
+    riskSnapshot: {
+      allowed: input.decision.allowed,
+      sizingMethod: input.decision.sizingMethod,
+      recommendedQuantity: input.decision.recommendedQuantity,
+      estimatedRiskUsd: input.decision.estimatedRiskUsd,
+      volatilityPct: input.decision.volatilityPct,
+      circuitBreakerState: input.decision.circuitBreaker.state,
+      dailyLossPct: input.decision.circuitBreaker.dailyLossPct
+    }
+  };
+}
+var OrderTelemetryLogger = class {
+  constructor(options) {
+    this.maxEntries = options?.maxEntries ?? 200;
+    this.emitConsoleLogs = options?.emitConsoleLogs ?? true;
+  }
+  record(targetList, input) {
+    const entry = buildOrderTelemetryEntry(input);
+    const existing = Array.isArray(targetList) ? targetList : [];
+    const nextList = [entry, ...existing].slice(0, this.maxEntries);
+    if (this.emitConsoleLogs) {
+      const payload = {
+        event: "ORDER_TELEMETRY",
+        timestamp: entry.timestamp,
+        symbol: entry.symbol,
+        side: entry.side,
+        source: entry.source,
+        status: entry.status,
+        requestedPrice: entry.requestedPrice,
+        executedPrice: entry.executedPrice,
+        slippage: entry.slippage,
+        slippageBps: entry.slippageBps,
+        spread: entry.spread,
+        spreadPct: entry.spreadPct,
+        qty: entry.finalQuantity,
+        dealReference: entry.dealReference ?? null,
+        rejectionReason: entry.rejectionReason ?? null,
+        circuitBreaker: entry.riskSnapshot.circuitBreakerState
+      };
+      if (entry.status === "EXECUTED") {
+        console.info(JSON.stringify(payload));
+      } else {
+        console.warn(JSON.stringify(payload));
+      }
+    }
+    return { entry, nextList };
+  }
+};
+
 // server/store.ts
 var DATA_DIR = process.env.VERCEL ? path2.join(os2.tmpdir(), "vertice-bursatil-data") : path2.resolve(process.cwd(), ".data");
 var STORE_PATH = path2.join(DATA_DIR, "vault-store.json");
@@ -1716,6 +2025,18 @@ var VaultStore = class {
     }
     if (!user.positionPeaks || typeof user.positionPeaks !== "object") {
       user.positionPeaks = {};
+      dirty = true;
+    }
+    const sanitizedQuantCfg = sanitizeRiskManagerConfig(user.quantRiskConfig);
+    if (!user.quantRiskConfig || JSON.stringify(user.quantRiskConfig) !== JSON.stringify(sanitizedQuantCfg)) {
+      user.quantRiskConfig = sanitizedQuantCfg;
+      dirty = true;
+    }
+    if (!Array.isArray(user.orderTelemetry)) {
+      user.orderTelemetry = [];
+      dirty = true;
+    } else if (user.orderTelemetry.length > 200) {
+      user.orderTelemetry = user.orderTelemetry.slice(0, 200);
       dirty = true;
     }
     if (user.cashBalance !== 0) {
@@ -2670,22 +2991,22 @@ function normalizeCapitalOrderLevels(params) {
   const safeMinDist = Math.max(minStopDistance, referencePrice * 25e-4);
   const defaultSlDist = Math.max(safeMinDist * 2, referencePrice * 0.02);
   const defaultTpDist = Math.max(safeMinDist * 3, referencePrice * 0.04);
-  const round = (v) => Number(v.toFixed(decimals));
+  const round4 = (v) => Number(v.toFixed(decimals));
   let stopLevel = stopLoss && stopLoss > 0 ? stopLoss : void 0;
   let profitLevel = takeProfit && takeProfit > 0 ? takeProfit : void 0;
   if (side === "BUY") {
     if (stopLevel !== void 0 && (stopLevel >= referencePrice - safeMinDist || stopLevel < referencePrice * 0.4)) {
-      stopLevel = round(referencePrice - defaultSlDist);
+      stopLevel = round4(referencePrice - defaultSlDist);
     }
     if (profitLevel !== void 0 && (profitLevel <= referencePrice + safeMinDist || profitLevel < referencePrice * 0.4)) {
-      profitLevel = round(referencePrice + defaultTpDist);
+      profitLevel = round4(referencePrice + defaultTpDist);
     }
   } else {
     if (stopLevel !== void 0 && (stopLevel <= referencePrice + safeMinDist || stopLevel > referencePrice * 1.8)) {
-      stopLevel = round(referencePrice + defaultSlDist);
+      stopLevel = round4(referencePrice + defaultSlDist);
     }
     if (profitLevel !== void 0 && (profitLevel >= referencePrice - safeMinDist || profitLevel > referencePrice * 1.8 || profitLevel <= 0)) {
-      profitLevel = round(Math.max(1e-4, referencePrice - defaultTpDist));
+      profitLevel = round4(Math.max(1e-4, referencePrice - defaultTpDist));
     }
   }
   return { stopLevel, profitLevel };
@@ -3062,7 +3383,12 @@ async function placeCapitalOrder(creds, input) {
       epic,
       direction: input.side,
       size: orderSize,
-      orderType: "MARKET"
+      orderType: "MARKET",
+      referencePrice: refPrice > 0 ? refPrice : void 0,
+      executedPrice: refPrice > 0 ? refPrice : void 0,
+      bid: liveBid > 0 ? liveBid : void 0,
+      offer: liveOffer > 0 ? liveOffer : void 0,
+      spread: liveBid > 0 && liveOffer >= liveBid ? Number((liveOffer - liveBid).toFixed(6)) : void 0
     };
   }
   if (!input.limitPrice || input.limitPrice <= 0) {
@@ -3086,7 +3412,12 @@ async function placeCapitalOrder(creds, input) {
     epic,
     direction: input.side,
     size: Number(input.quantity.toFixed(4)),
-    orderType: input.orderType
+    orderType: input.orderType,
+    referencePrice: refPrice > 0 ? refPrice : void 0,
+    executedPrice: input.limitPrice,
+    bid: liveBid > 0 ? liveBid : void 0,
+    offer: liveOffer > 0 ? liveOffer : void 0,
+    spread: liveBid > 0 && liveOffer >= liveBid ? Number((liveOffer - liveBid).toFixed(6)) : void 0
   };
 }
 async function closeCapitalPosition(creds, dealId) {
@@ -3099,6 +3430,415 @@ async function cancelCapitalWorkingOrder(creds, dealId) {
     method: "DELETE"
   });
 }
+async function fetchCapitalLiveQuoteMetadata(creds, appSymbol) {
+  const epic = mapSymbolToCapitalEpic(appSymbol);
+  if (!epic) return null;
+  try {
+    const info = await capitalRequest(
+      creds,
+      `/api/v1/markets/${encodeURIComponent(epic)}`
+    );
+    const bid = Number(info.snapshot?.bid || 0);
+    const offer = Number(info.snapshot?.offer || 0);
+    const spread = bid > 0 && offer >= bid ? Number((offer - bid).toFixed(6)) : 0;
+    const minDealSize = Number(info.dealingRules?.minDealSize?.value || 0);
+    return {
+      epic,
+      bid,
+      offer,
+      spread,
+      minDealSize: Number.isFinite(minDealSize) && minDealSize > 0 ? minDealSize : 0,
+      marketStatus: String(info.snapshot?.marketStatus || "TRADEABLE")
+    };
+  } catch {
+    return null;
+  }
+}
+var CapitalBrokerClient = class {
+  constructor(creds) {
+    this.creds = creds;
+  }
+  authenticate(forceRefresh = false) {
+    return getActiveSession(this.creds, forceRefresh);
+  }
+  isRateLimited() {
+    return isCapitalInRateLimitCooldown(this.creds);
+  }
+  getAccountSnapshot() {
+    return fetchCapitalAccountSnapshot(this.creds);
+  }
+  getMarketQuotes() {
+    return fetchCapitalMarketsQuotes(this.creds);
+  }
+  getLiveQuoteMetadata(appSymbol) {
+    return fetchCapitalLiveQuoteMetadata(this.creds, appSymbol);
+  }
+  getHistoricalPrices(appSymbol, timeframe, max = 160) {
+    return fetchCapitalPrices(this.creds, appSymbol, timeframe, max);
+  }
+  placeOrder(input) {
+    return placeCapitalOrder(this.creds, input);
+  }
+  closePosition(dealId) {
+    return closeCapitalPosition(this.creds, dealId);
+  }
+  cancelWorkingOrder(dealId) {
+    return cancelCapitalWorkingOrder(this.creds, dealId);
+  }
+};
+
+// src/utils/quantMetrics.ts
+var DEFAULT_INITIAL_EQUITY = 1e4;
+var DEFAULT_PERIODS_PER_YEAR = 252;
+var DEFAULT_MC_ITERATIONS = 500;
+var DEFAULT_CONFIDENCE = 0.95;
+function round3(value, decimals = 4) {
+  if (!Number.isFinite(value)) return 0;
+  const factor = 10 ** decimals;
+  return Math.round(value * factor) / factor;
+}
+function createSeededRandom(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = state + 1831565813 >>> 0;
+    let t = Math.imul(state ^ state >>> 15, 1 | state);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function percentile(sorted, p) {
+  if (sorted.length === 0) return 0;
+  const clamped = Math.min(1, Math.max(0, p));
+  const idx = (sorted.length - 1) * clamped;
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  if (lo === hi) return sorted[lo];
+  const weight = idx - lo;
+  return sorted[lo] * (1 - weight) + sorted[hi] * weight;
+}
+function resolveNetPnl(trade) {
+  if (Number.isFinite(trade.netPnl)) return trade.netPnl;
+  return (Number.isFinite(trade.grossPnl) ? trade.grossPnl : 0) - (Number.isFinite(trade.costs) ? trade.costs : 0);
+}
+function buildEquityCurve(trades, initialEquity = DEFAULT_INITIAL_EQUITY) {
+  const safeInitial = initialEquity > 0 ? initialEquity : DEFAULT_INITIAL_EQUITY;
+  const ordered = [...trades].sort(
+    (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
+  );
+  let equity = safeInitial;
+  let peak = safeInitial;
+  const curve = [
+    {
+      index: 0,
+      timestamp: ordered[0]?.timestamp ?? (/* @__PURE__ */ new Date(0)).toISOString(),
+      equity: round3(equity, 2),
+      drawdownAbs: 0,
+      drawdownPct: 0
+    }
+  ];
+  ordered.forEach((trade, idx) => {
+    equity += resolveNetPnl(trade);
+    if (equity > peak) peak = equity;
+    const drawdownAbs = Math.max(0, peak - equity);
+    const drawdownPct = peak > 0 ? drawdownAbs / peak * 100 : 0;
+    curve.push({
+      index: idx + 1,
+      timestamp: trade.timestamp,
+      equity: round3(equity, 2),
+      drawdownAbs: round3(drawdownAbs, 2),
+      drawdownPct: round3(drawdownPct, 2),
+      tradeId: trade.id
+    });
+  });
+  return curve;
+}
+function calculateWinRate(trades) {
+  let winningTrades = 0;
+  let losingTrades = 0;
+  let breakevenTrades = 0;
+  for (const trade of trades) {
+    const net = resolveNetPnl(trade);
+    if (net > 0) winningTrades += 1;
+    else if (net < 0) losingTrades += 1;
+    else breakevenTrades += 1;
+  }
+  const total = trades.length;
+  return {
+    winningTrades,
+    losingTrades,
+    breakevenTrades,
+    winRatePct: total > 0 ? round3(winningTrades / total * 100, 2) : 0
+  };
+}
+function calculateProfitFactor(trades) {
+  let grossProfit = 0;
+  let grossLoss = 0;
+  for (const trade of trades) {
+    const net = resolveNetPnl(trade);
+    if (net > 0) grossProfit += net;
+    else if (net < 0) grossLoss += Math.abs(net);
+  }
+  const profitFactor = grossLoss > 0 ? round3(grossProfit / grossLoss, 2) : grossProfit > 0 ? null : 0;
+  return {
+    grossProfit: round3(grossProfit, 2),
+    grossLoss: round3(grossLoss, 2),
+    profitFactor
+  };
+}
+function calculateExpectancy(trades, initialEquity = DEFAULT_INITIAL_EQUITY) {
+  if (trades.length === 0) {
+    return {
+      expectancy: 0,
+      expectancyPct: 0,
+      averageWin: 0,
+      averageLoss: 0,
+      payoffRatio: 0
+    };
+  }
+  const wins = [];
+  const losses = [];
+  let totalNet = 0;
+  for (const trade of trades) {
+    const net = resolveNetPnl(trade);
+    totalNet += net;
+    if (net > 0) wins.push(net);
+    else if (net < 0) losses.push(Math.abs(net));
+  }
+  const averageWin = wins.length > 0 ? wins.reduce((s, v) => s + v, 0) / wins.length : 0;
+  const averageLoss = losses.length > 0 ? losses.reduce((s, v) => s + v, 0) / losses.length : 0;
+  const winProb = wins.length / trades.length;
+  const lossProb = losses.length / trades.length;
+  const expectancy = winProb * averageWin - lossProb * averageLoss;
+  const safeCheck = totalNet / trades.length;
+  const finalExpectancy = Number.isFinite(expectancy) ? expectancy : safeCheck;
+  const baseEquity = initialEquity > 0 ? initialEquity : DEFAULT_INITIAL_EQUITY;
+  return {
+    expectancy: round3(finalExpectancy, 2),
+    expectancyPct: round3(finalExpectancy / baseEquity * 100, 4),
+    averageWin: round3(averageWin, 2),
+    averageLoss: round3(averageLoss, 2),
+    payoffRatio: averageLoss > 0 ? round3(averageWin / averageLoss, 2) : averageWin > 0 ? null : 0
+  };
+}
+function calculateMaxDrawdown(equityCurve) {
+  if (equityCurve.length === 0) {
+    return { maxDrawdownAbs: 0, maxDrawdownPct: 0 };
+  }
+  let peak = equityCurve[0].equity;
+  let maxDrawdownAbs = 0;
+  let maxDrawdownPct = 0;
+  for (const point of equityCurve) {
+    if (point.equity > peak) peak = point.equity;
+    const ddAbs = Math.max(0, peak - point.equity);
+    const ddPct = peak > 0 ? ddAbs / peak * 100 : 0;
+    if (ddAbs > maxDrawdownAbs) maxDrawdownAbs = ddAbs;
+    if (ddPct > maxDrawdownPct) maxDrawdownPct = ddPct;
+  }
+  return {
+    maxDrawdownAbs: round3(maxDrawdownAbs, 2),
+    maxDrawdownPct: round3(maxDrawdownPct, 2)
+  };
+}
+function extractPeriodicReturns(equityCurve) {
+  const returns = [];
+  for (let i = 1; i < equityCurve.length; i += 1) {
+    const prev = equityCurve[i - 1].equity;
+    const curr = equityCurve[i].equity;
+    if (prev > 0) {
+      returns.push((curr - prev) / prev);
+    }
+  }
+  return returns;
+}
+function calculateSharpeRatio(returns, riskFreeRateAnnual = 0, periodsPerYear = DEFAULT_PERIODS_PER_YEAR) {
+  if (returns.length < 2) return 0;
+  const rfPerPeriod = riskFreeRateAnnual / periodsPerYear;
+  const excess = returns.map((r) => r - rfPerPeriod);
+  const mean = excess.reduce((sum, r) => sum + r, 0) / excess.length;
+  const variance = excess.reduce((sum, r) => sum + (r - mean) ** 2, 0) / (excess.length - 1);
+  const stdDev = Math.sqrt(variance);
+  if (stdDev === 0) return 0;
+  return round3(mean / stdDev * Math.sqrt(periodsPerYear), 2);
+}
+function calculateSortinoRatio(returns, riskFreeRateAnnual = 0, periodsPerYear = DEFAULT_PERIODS_PER_YEAR) {
+  if (returns.length < 2) return 0;
+  const rfPerPeriod = riskFreeRateAnnual / periodsPerYear;
+  const excess = returns.map((r) => r - rfPerPeriod);
+  const mean = excess.reduce((sum, r) => sum + r, 0) / excess.length;
+  const downsideSquares = excess.map((r) => r < 0 ? r * r : 0);
+  const downsideVariance = downsideSquares.reduce((sum, v) => sum + v, 0) / excess.length;
+  const downsideDeviation = Math.sqrt(downsideVariance);
+  if (downsideDeviation === 0) {
+    return mean > 0 ? round3(mean * Math.sqrt(periodsPerYear) * 10, 2) : 0;
+  }
+  return round3(mean / downsideDeviation * Math.sqrt(periodsPerYear), 2);
+}
+function runMonteCarloSimulation(trades, initialEquity = DEFAULT_INITIAL_EQUITY, config = {}) {
+  const iterations = Math.max(50, Math.min(5e3, Math.floor(config.iterations ?? DEFAULT_MC_ITERATIONS)));
+  const confidenceLevel = config.confidenceLevel ?? DEFAULT_CONFIDENCE;
+  const safeInitial = initialEquity > 0 ? initialEquity : DEFAULT_INITIAL_EQUITY;
+  if (trades.length === 0) {
+    return {
+      iterations,
+      confidenceLevel,
+      medianDrawdownPct: 0,
+      medianDrawdownAbs: 0,
+      p95DrawdownPct: 0,
+      p95DrawdownAbs: 0,
+      worstDrawdownPct: 0,
+      worstDrawdownAbs: 0,
+      medianFinalEquity: round3(safeInitial, 2),
+      p05FinalEquity: round3(safeInitial, 2),
+      p95FinalEquity: round3(safeInitial, 2),
+      sampleCurves: [[round3(safeInitial, 2)]]
+    };
+  }
+  const pnlList = trades.map(resolveNetPnl);
+  const rng = typeof config.seed === "number" ? createSeededRandom(config.seed) : Math.random;
+  const ddPcts = [];
+  const ddAbsList = [];
+  const finalEquities = [];
+  const sampleCurves = [];
+  const maxSampleCurves = 12;
+  for (let i = 0; i < iterations; i += 1) {
+    const shuffled = pnlList.slice();
+    for (let j = shuffled.length - 1; j > 0; j -= 1) {
+      const k = Math.floor(rng() * (j + 1));
+      const tmp = shuffled[j];
+      shuffled[j] = shuffled[k];
+      shuffled[k] = tmp;
+    }
+    let equity = safeInitial;
+    let peak = safeInitial;
+    let maxDdAbs = 0;
+    let maxDdPct = 0;
+    const captureCurve = i < maxSampleCurves;
+    const curve = captureCurve ? [round3(equity, 2)] : [];
+    for (let t = 0; t < shuffled.length; t += 1) {
+      equity += shuffled[t];
+      if (equity > peak) peak = equity;
+      const ddAbs = Math.max(0, peak - equity);
+      const ddPct = peak > 0 ? ddAbs / peak * 100 : 0;
+      if (ddAbs > maxDdAbs) maxDdAbs = ddAbs;
+      if (ddPct > maxDdPct) maxDdPct = ddPct;
+      if (captureCurve) curve.push(round3(equity, 2));
+    }
+    ddPcts.push(maxDdPct);
+    ddAbsList.push(maxDdAbs);
+    finalEquities.push(equity);
+    if (captureCurve) sampleCurves.push(curve);
+  }
+  ddPcts.sort((a, b) => a - b);
+  ddAbsList.sort((a, b) => a - b);
+  finalEquities.sort((a, b) => a - b);
+  return {
+    iterations,
+    confidenceLevel,
+    medianDrawdownPct: round3(percentile(ddPcts, 0.5), 2),
+    medianDrawdownAbs: round3(percentile(ddAbsList, 0.5), 2),
+    p95DrawdownPct: round3(percentile(ddPcts, confidenceLevel), 2),
+    p95DrawdownAbs: round3(percentile(ddAbsList, confidenceLevel), 2),
+    worstDrawdownPct: round3(ddPcts[ddPcts.length - 1] ?? 0, 2),
+    worstDrawdownAbs: round3(ddAbsList[ddAbsList.length - 1] ?? 0, 2),
+    medianFinalEquity: round3(percentile(finalEquities, 0.5), 2),
+    p05FinalEquity: round3(percentile(finalEquities, 1 - confidenceLevel), 2),
+    p95FinalEquity: round3(percentile(finalEquities, confidenceLevel), 2),
+    sampleCurves
+  };
+}
+function calculateQuantMetrics(trades, config = {}) {
+  const initialEquity = typeof config.initialEquity === "number" && config.initialEquity > 0 ? config.initialEquity : DEFAULT_INITIAL_EQUITY;
+  const riskFreeRateAnnual = config.riskFreeRateAnnual ?? 0;
+  const periodsPerYear = config.periodsPerYear ?? DEFAULT_PERIODS_PER_YEAR;
+  const equityCurve = buildEquityCurve(trades, initialEquity);
+  const finalEquity = equityCurve[equityCurve.length - 1]?.equity ?? initialEquity;
+  const totalCosts = trades.reduce((sum, t) => sum + (Number.isFinite(t.costs) ? t.costs : 0), 0);
+  const netProfit = trades.reduce((sum, t) => sum + resolveNetPnl(t), 0);
+  const { winningTrades, losingTrades, breakevenTrades, winRatePct } = calculateWinRate(trades);
+  const { grossProfit, grossLoss, profitFactor } = calculateProfitFactor(trades);
+  const { expectancy, expectancyPct, averageWin, averageLoss, payoffRatio } = calculateExpectancy(
+    trades,
+    initialEquity
+  );
+  const { maxDrawdownAbs, maxDrawdownPct } = calculateMaxDrawdown(equityCurve);
+  const returns = extractPeriodicReturns(equityCurve);
+  const sharpeRatio = calculateSharpeRatio(returns, riskFreeRateAnnual, periodsPerYear);
+  const sortinoRatio = calculateSortinoRatio(returns, riskFreeRateAnnual, periodsPerYear);
+  const monteCarlo = runMonteCarloSimulation(trades, initialEquity, {
+    iterations: config.monteCarloIterations ?? DEFAULT_MC_ITERATIONS,
+    seed: config.monteCarloSeed ?? 42,
+    confidenceLevel: DEFAULT_CONFIDENCE
+  });
+  return {
+    totalTrades: trades.length,
+    winningTrades,
+    losingTrades,
+    breakevenTrades,
+    winRatePct,
+    grossProfit,
+    grossLoss,
+    totalCosts: round3(totalCosts, 2),
+    netProfit: round3(netProfit, 2),
+    profitFactor,
+    expectancy,
+    expectancyPct,
+    averageWin,
+    averageLoss,
+    payoffRatio,
+    maxDrawdownAbs,
+    maxDrawdownPct,
+    sharpeRatio,
+    sortinoRatio,
+    initialEquity: round3(initialEquity, 2),
+    finalEquity: round3(finalEquity, 2),
+    returnPct: round3((finalEquity - initialEquity) / initialEquity * 100, 2),
+    equityCurve,
+    monteCarlo
+  };
+}
+function transactionsToQuantTrades(transactions) {
+  const closed = [];
+  for (const tx of transactions) {
+    if (typeof tx.pnl !== "number" || !Number.isFinite(tx.pnl)) continue;
+    const isBuySide = tx.type.toUpperCase().includes("BUY") || tx.type.toUpperCase().includes("COMPRA") || tx.type.toUpperCase().includes("COVER");
+    const costs = Number.isFinite(tx.fee) && tx.fee >= 0 ? tx.fee : 0;
+    const grossPnl = tx.pnl + costs;
+    const tsIso = typeof tx.timestamp === "number" ? new Date(tx.timestamp).toISOString() : String(tx.timestamp);
+    closed.push({
+      id: tx.id,
+      symbol: tx.symbol,
+      side: isBuySide ? "BUY" : "SELL",
+      quantity: Math.abs(tx.quantity),
+      entryPrice: tx.price,
+      exitPrice: tx.price,
+      grossPnl: round3(grossPnl, 4),
+      costs: round3(costs, 4),
+      netPnl: round3(tx.pnl, 4),
+      timestamp: tsIso
+    });
+  }
+  return closed.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+}
+var DEMO_SAMPLE_TRADES = [
+  { id: "sim-1", symbol: "EUR/USD", side: "BUY", quantity: 1e3, entryPrice: 1.082, exitPrice: 1.0855, grossPnl: 3.5, costs: 0.3, netPnl: 3.2, spreadPct: 0.02, timestamp: "2026-11-01T10:15:00Z" },
+  { id: "sim-2", symbol: "GBP/USD", side: "SELL", quantity: 1e3, entryPrice: 1.269, exitPrice: 1.271, grossPnl: -2, costs: 0.35, netPnl: -2.35, spreadPct: 0.03, timestamp: "2026-11-02T14:20:00Z" },
+  { id: "sim-3", symbol: "USD/JPY", side: "BUY", quantity: 1e3, entryPrice: 152.1, exitPrice: 152.9, grossPnl: 5.2, costs: 0.4, netPnl: 4.8, spreadPct: 0.02, timestamp: "2026-11-03T09:40:00Z" },
+  { id: "sim-4", symbol: "XAU/USD", side: "BUY", quantity: 1, entryPrice: 2678, exitPrice: 2684.5, grossPnl: 6.5, costs: 0.65, netPnl: 5.85, spreadPct: 0.04, timestamp: "2026-11-04T16:10:00Z" },
+  { id: "sim-5", symbol: "EUR/USD", side: "SELL", quantity: 1e3, entryPrice: 1.089, exitPrice: 1.0908, grossPnl: -1.8, costs: 0.3, netPnl: -2.1, spreadPct: 0.02, timestamp: "2026-11-05T11:05:00Z" },
+  { id: "sim-6", symbol: "GBP/USD", side: "BUY", quantity: 1e3, entryPrice: 1.264, exitPrice: 1.2682, grossPnl: 4.2, costs: 0.35, netPnl: 3.85, spreadPct: 0.03, timestamp: "2026-11-06T13:30:00Z" },
+  { id: "sim-7", symbol: "USD/JPY", side: "SELL", quantity: 1e3, entryPrice: 153.4, exitPrice: 153.68, grossPnl: -1.9, costs: 0.35, netPnl: -2.25, spreadPct: 0.02, timestamp: "2026-11-07T08:50:00Z" },
+  { id: "sim-8", symbol: "XAU/USD", side: "SELL", quantity: 1, entryPrice: 2691, exitPrice: 2686, grossPnl: 5, costs: 0.65, netPnl: 4.35, spreadPct: 0.04, timestamp: "2026-11-08T15:00:00Z" },
+  { id: "sim-9", symbol: "EUR/USD", side: "BUY", quantity: 1e3, entryPrice: 1.081, exitPrice: 1.0838, grossPnl: 2.8, costs: 0.3, netPnl: 2.5, spreadPct: 0.02, timestamp: "2026-11-09T10:00:00Z" },
+  { id: "sim-10", symbol: "GBP/USD", side: "SELL", quantity: 1e3, entryPrice: 1.272, exitPrice: 1.2742, grossPnl: -2.2, costs: 0.35, netPnl: -2.55, spreadPct: 0.03, timestamp: "2026-11-10T17:15:00Z" },
+  { id: "sim-11", symbol: "USD/JPY", side: "BUY", quantity: 1e3, entryPrice: 151.8, exitPrice: 152.55, grossPnl: 4.9, costs: 0.4, netPnl: 4.5, spreadPct: 0.02, timestamp: "2026-11-11T12:20:00Z" },
+  { id: "sim-12", symbol: "XAU/USD", side: "BUY", quantity: 1, entryPrice: 2672, exitPrice: 2670.3, grossPnl: -1.7, costs: 0.65, netPnl: -2.35, spreadPct: 0.04, timestamp: "2026-11-12T14:45:00Z" },
+  { id: "sim-13", symbol: "EUR/USD", side: "BUY", quantity: 1e3, entryPrice: 1.079, exitPrice: 1.0842, grossPnl: 5.2, costs: 0.3, netPnl: 4.9, spreadPct: 0.02, timestamp: "2026-11-13T09:10:00Z" },
+  { id: "sim-14", symbol: "GBP/USD", side: "BUY", quantity: 1e3, entryPrice: 1.261, exitPrice: 1.2649, grossPnl: 3.9, costs: 0.35, netPnl: 3.55, spreadPct: 0.03, timestamp: "2026-11-14T11:55:00Z" },
+  { id: "sim-15", symbol: "USD/JPY", side: "SELL", quantity: 1e3, entryPrice: 154, exitPrice: 153.45, grossPnl: 3.6, costs: 0.35, netPnl: 3.25, spreadPct: 0.02, timestamp: "2026-11-15T16:30:00Z" },
+  { id: "sim-16", symbol: "XAU/USD", side: "BUY", quantity: 1, entryPrice: 2681, exitPrice: 2688.2, grossPnl: 7.2, costs: 0.65, netPnl: 6.55, spreadPct: 0.04, timestamp: "2026-11-16T13:15:00Z" },
+  { id: "sim-17", symbol: "EUR/USD", side: "SELL", quantity: 1e3, entryPrice: 1.088, exitPrice: 1.0894, grossPnl: -1.4, costs: 0.3, netPnl: -1.7, spreadPct: 0.02, timestamp: "2026-11-17T10:35:00Z" },
+  { id: "sim-18", symbol: "GBP/USD", side: "SELL", quantity: 1e3, entryPrice: 1.275, exitPrice: 1.2705, grossPnl: 4.5, costs: 0.35, netPnl: 4.15, spreadPct: 0.03, timestamp: "2026-11-18T15:25:00Z" }
+];
 
 // server/push.ts
 import fs3 from "node:fs";
@@ -3977,7 +4717,25 @@ function createApiApp(hooks = {}) {
   app.use(express.json({ limit: "1mb" }));
   const market = new MarketEngine();
   const store = new VaultStore();
+  const orderTelemetry = new OrderTelemetryLogger({ maxEntries: 200, emitConsoleLogs: true });
+  const lastKnownEquityByUser = /* @__PURE__ */ new Map();
   const pendingBiometricChallenges = /* @__PURE__ */ new Map();
+  function resolveUserEquity(user, fallbackEquity = 1e3) {
+    const cached = lastKnownEquityByUser.get(user.userId);
+    if (cached && cached.equity > 0) {
+      return { equity: cached.equity, available: cached.available };
+    }
+    return { equity: fallbackEquity, available: fallbackEquity };
+  }
+  function recordCapitalEquity(userId, accounts) {
+    if (!Array.isArray(accounts) || accounts.length === 0) return;
+    const primary = accounts.find((a) => a.preferred) ?? accounts[0];
+    const equity = Number(primary.balance || 0) + Number(primary.profitLoss || 0);
+    const available = Number(primary.available || primary.balance || 0);
+    if (equity > 0) {
+      lastKnownEquityByUser.set(userId, { equity, available, updatedAt: Date.now() });
+    }
+  }
   const broadcastToUser = (userId, event, data) => {
     hooks.broadcastToUser?.(userId, event, data);
   };
@@ -4773,17 +5531,83 @@ Responde EXCLUSIVAMENTE con un objeto JSON v\xE1lido con la clave "verdicts":
       }
       const qty = computeCapitalOrderQuantity(asset.symbol, asset.price, rules.autoTradeAmountUsd);
       if (qty <= 0) continue;
+      if (resolvedCapitalSnap?.accounts) {
+        recordCapitalEquity(user.userId, resolvedCapitalSnap.accounts);
+      }
+      const { equity: userEquity, available: userAvailable } = resolveUserEquity(
+        user,
+        Math.max(100, rules.autoTradeAmountUsd * Math.max(1, rules.autoTradeMaxPositions))
+      );
+      const brokerClient = new CapitalBrokerClient(targetCapitalCreds);
+      const riskManager = new RiskManager(user.quantRiskConfig);
+      const quoteMeta = await brokerClient.getLiveQuoteMetadata(asset.symbol);
+      const assetSpread = quoteMeta?.spread ?? (asset.bid && asset.offer && asset.offer >= asset.bid ? asset.offer - asset.bid : 0);
+      const refPrice = desiredSide === "BUY" ? quoteMeta?.offer || asset.offer || asset.price : quoteMeta?.bid || asset.bid || asset.price;
+      const autoSnap = computeTechnicalSnapshot(market.getCandles(asset.symbol, "1H"), asset.price);
+      const preTrade = riskManager.validatePreTrade({
+        symbol: asset.symbol,
+        side: desiredSide,
+        source: "AUTO",
+        orderType: "MARKET",
+        accountEquity: userEquity,
+        availableBalance: userAvailable,
+        requestedQuantity: qty,
+        referencePrice: refPrice,
+        bid: quoteMeta?.bid || asset.bid,
+        offer: quoteMeta?.offer || asset.offer,
+        spread: assetSpread,
+        stopLossPrice: cand.stopLoss,
+        atr: autoSnap.atr14 ?? void 0,
+        dailyRealizedPnl: computeDailyRealizedPnl(user.transactions),
+        minDealSize: quoteMeta?.minDealSize
+      });
+      if (!preTrade.allowed) {
+        const rejectReason = preTrade.reasons.join(" | ");
+        const { nextList } = orderTelemetry.record(user.orderTelemetry, {
+          symbol: asset.symbol,
+          side: desiredSide,
+          source: "AUTO",
+          orderType: "MARKET",
+          status: "REJECTED",
+          requestedPrice: refPrice,
+          decision: preTrade,
+          rejectionReason: rejectReason
+        });
+        user.orderTelemetry = nextList;
+        lastAutoTradeAtByUserSymbol.set(`${user.userId}:${asset.symbol}`, now);
+        recordAutoTradeError(user, asset.symbol, `RiskManager: ${rejectReason}`);
+        skippedReason = `${asset.symbol}: ${rejectReason}`;
+        dirty = true;
+        continue;
+      }
       const ruleNote = `Auto-Trade ${cand.confidence}% (${cand.alignedTimeframes}/${cand.totalTimeframes} gr\xE1ficos \xB7 Hist ${cand.historicalWinRatePct}%) \xB7 SL/TP +$${rules.fixedDollarTakeProfitUsd}/-$${rules.fixedDollarStopLossUsd} \xB7 Trailing ${rules.tpActivationPct}%`;
       try {
-        const capOrder = await placeCapitalOrder(targetCapitalCreds, {
+        const capOrder = await brokerClient.placeOrder({
           appSymbol: asset.symbol,
           side: desiredSide,
           orderType: "MARKET",
-          quantity: qty,
+          quantity: preTrade.finalQuantity,
           stopLoss: cand.stopLoss,
           takeProfit: cand.takeProfit
         });
+        const { nextList } = orderTelemetry.record(user.orderTelemetry, {
+          symbol: asset.symbol,
+          side: desiredSide,
+          source: "AUTO",
+          orderType: "MARKET",
+          status: "EXECUTED",
+          requestedPrice: refPrice,
+          executedPrice: capOrder.executedPrice ?? refPrice,
+          decision: {
+            ...preTrade,
+            spread: capOrder.spread ?? preTrade.spread,
+            spreadPct: capOrder.spread && refPrice > 0 ? Number((capOrder.spread / refPrice * 100).toFixed(4)) : preTrade.spreadPct
+          },
+          dealReference: capOrder.dealReference
+        });
+        user.orderTelemetry = nextList;
         lastAutoTradeAtByUserSymbol.set(`${user.userId}:${asset.symbol}`, now);
+        const executedFill = capOrder.executedPrice ?? asset.price;
         user.transactions.unshift({
           id: `AUTO-${capOrder.dealReference.slice(0, 7)}`,
           timestamp: now,
@@ -4791,8 +5615,8 @@ Responde EXCLUSIVAMENTE con un objeto JSON v\xE1lido con la clave "verdicts":
           type: desiredSide === "BUY" ? "COMPRA" : "VENTA",
           orderType: "MARKET",
           quantity: capOrder.size,
-          price: Number(asset.price.toFixed(asset.decimals)),
-          total: Number((capOrder.size * asset.price).toFixed(2)),
+          price: Number(executedFill.toFixed(asset.decimals)),
+          total: Number((capOrder.size * executedFill).toFixed(2)),
           fee: 0,
           exchange: targetCapitalLabel,
           notes: `${ruleNote} \xB7 Ref ${capOrder.dealReference}`
@@ -4816,7 +5640,7 @@ Responde EXCLUSIVAMENTE con un objeto JSON v\xE1lido con la clave "verdicts":
           side: desiredSide,
           confidence: cand.confidence,
           quantity: capOrder.size,
-          price: asset.price,
+          price: executedFill,
           reason: ruleNote
         });
         dirty = true;
@@ -4824,8 +5648,20 @@ Responde EXCLUSIVAMENTE con un objeto JSON v\xE1lido con la clave "verdicts":
       } catch (err) {
         lastAutoTradeAtByUserSymbol.set(`${user.userId}:${asset.symbol}`, now);
         const errMsg = err instanceof Error ? err.message : "Error ejecutando orden autom\xE1tica en Capital.com.";
+        const { nextList } = orderTelemetry.record(user.orderTelemetry, {
+          symbol: asset.symbol,
+          side: desiredSide,
+          source: "AUTO",
+          orderType: "MARKET",
+          status: "BROKER_ERROR",
+          requestedPrice: refPrice,
+          decision: preTrade,
+          rejectionReason: errMsg
+        });
+        user.orderTelemetry = nextList;
         recordAutoTradeError(user, asset.symbol, errMsg);
         skippedReason = `${asset.symbol}: ${errMsg}`;
+        dirty = true;
         continue;
       }
     }
@@ -5223,24 +6059,86 @@ Responde EXCLUSIVAMENTE con un objeto JSON v\xE1lido con la clave "verdicts":
       return;
     }
     const execPrice = orderType === "LIMIT" && Number(limitPrice) > 0 ? Number(limitPrice) : asset.price;
+    const brokerClient = new CapitalBrokerClient({
+      apiKey: creds.apiKey,
+      identifier: creds.identifier,
+      apiPassword: creds.apiSecret,
+      mode: creds.connection.mode
+    });
+    const riskManager = new RiskManager(user.quantRiskConfig);
+    const quoteMeta = await brokerClient.getLiveQuoteMetadata(asset.symbol);
+    const resolvedSpread = quoteMeta?.spread ?? (asset.bid && asset.offer && asset.offer >= asset.bid ? asset.offer - asset.bid : 0);
+    const refPrice = orderType === "MARKET" || !orderType ? side === "BUY" ? quoteMeta?.offer || asset.offer || execPrice : quoteMeta?.bid || asset.bid || execPrice : execPrice;
+    const { equity: userEquity, available: userAvailable } = resolveUserEquity(
+      user,
+      Math.max(1e3, rules.autoTradeAmountUsd * Math.max(1, rules.autoTradeMaxPositions))
+    );
+    const techSnap = computeTechnicalSnapshot(market.getCandles(asset.symbol, "1H"), asset.price);
+    const preTrade = riskManager.validatePreTrade({
+      symbol: asset.symbol,
+      side,
+      source: "MANUAL",
+      orderType: orderType || "MARKET",
+      accountEquity: userEquity,
+      availableBalance: userAvailable,
+      requestedQuantity: qty,
+      referencePrice: refPrice,
+      bid: quoteMeta?.bid || asset.bid,
+      offer: quoteMeta?.offer || asset.offer,
+      spread: resolvedSpread,
+      stopLossPrice: Number(stopLoss) > 0 ? Number(stopLoss) : void 0,
+      atr: techSnap.atr14 ?? void 0,
+      dailyRealizedPnl: computeDailyRealizedPnl(user.transactions),
+      minDealSize: quoteMeta?.minDealSize
+    });
+    if (!preTrade.allowed) {
+      const rejectReason = preTrade.reasons.join(" | ");
+      const { entry, nextList } = orderTelemetry.record(user.orderTelemetry, {
+        symbol: asset.symbol,
+        side,
+        source: "MANUAL",
+        orderType: orderType || "MARKET",
+        status: "REJECTED",
+        requestedPrice: refPrice,
+        decision: preTrade,
+        rejectionReason: rejectReason
+      });
+      user.orderTelemetry = nextList;
+      store.save();
+      res.status(403).json({
+        error: `Orden bloqueada por Risk Manager: ${rejectReason}`,
+        riskDecision: preTrade,
+        telemetry: entry
+      });
+      return;
+    }
     try {
-      const capitalOrder = await placeCapitalOrder(
-        {
-          apiKey: creds.apiKey,
-          identifier: creds.identifier,
-          apiPassword: creds.apiSecret,
-          mode: creds.connection.mode
+      const capitalOrder = await brokerClient.placeOrder({
+        appSymbol: asset.symbol,
+        side,
+        orderType: orderType || "MARKET",
+        quantity: preTrade.finalQuantity,
+        limitPrice: orderType !== "MARKET" ? Number(limitPrice) : void 0,
+        stopLoss: Number(stopLoss) > 0 ? Number(stopLoss) : void 0,
+        takeProfit: Number(takeProfit) > 0 ? Number(takeProfit) : void 0
+      });
+      const executedFill = capitalOrder.executedPrice ?? execPrice;
+      const { entry: telemetryEntry, nextList } = orderTelemetry.record(user.orderTelemetry, {
+        symbol: asset.symbol,
+        side,
+        source: "MANUAL",
+        orderType: orderType || "MARKET",
+        status: "EXECUTED",
+        requestedPrice: refPrice,
+        executedPrice: executedFill,
+        decision: {
+          ...preTrade,
+          spread: capitalOrder.spread ?? preTrade.spread,
+          spreadPct: capitalOrder.spread && refPrice > 0 ? Number((capitalOrder.spread / refPrice * 100).toFixed(4)) : preTrade.spreadPct
         },
-        {
-          appSymbol: asset.symbol,
-          side,
-          orderType: orderType || "MARKET",
-          quantity: qty,
-          limitPrice: orderType !== "MARKET" ? Number(limitPrice) : void 0,
-          stopLoss: Number(stopLoss) > 0 ? Number(stopLoss) : void 0,
-          takeProfit: Number(takeProfit) > 0 ? Number(takeProfit) : void 0
-        }
-      );
+        dealReference: capitalOrder.dealReference
+      });
+      user.orderTelemetry = nextList;
       const envLabel = creds.connection.mode === "Paper" ? "Capital.com Demo" : "Capital.com Live";
       user.transactions.unshift({
         id: `CAP-${capitalOrder.dealReference.slice(0, 8)}`,
@@ -5249,8 +6147,8 @@ Responde EXCLUSIVAMENTE con un objeto JSON v\xE1lido con la clave "verdicts":
         type: side === "BUY" ? "COMPRA" : "VENTA",
         orderType: orderType || "MARKET",
         quantity: capitalOrder.size,
-        price: Number(execPrice.toFixed(asset.decimals)),
-        total: Number((capitalOrder.size * execPrice).toFixed(2)),
+        price: Number(executedFill.toFixed(asset.decimals)),
+        total: Number((capitalOrder.size * executedFill).toFixed(2)),
         fee: 0,
         exchange: `${creds.connection.label} (${envLabel})`,
         notes: `Capital.com Ref: ${capitalOrder.dealReference} \xB7 Epic: ${capitalOrder.epic}`
@@ -5270,11 +6168,76 @@ Responde EXCLUSIVAMENTE con un objeto JSON v\xE1lido con la clave "verdicts":
       store.save();
       const workspace = store.toPublicWorkspace(user);
       broadcastToUser(user.userId, "workspace:sync", workspace);
-      res.json({ workspace, capitalOrder });
+      res.json({ workspace, capitalOrder, riskDecision: preTrade, telemetry: telemetryEntry });
     } catch (err) {
       const message = err instanceof Error ? err.message : "Error ejecutando la operaci\xF3n en Capital.com.";
+      const { nextList } = orderTelemetry.record(user.orderTelemetry, {
+        symbol: asset.symbol,
+        side,
+        source: "MANUAL",
+        orderType: orderType || "MARKET",
+        status: "BROKER_ERROR",
+        requestedPrice: refPrice,
+        decision: preTrade,
+        rejectionReason: message
+      });
+      user.orderTelemetry = nextList;
+      store.save();
       res.status(400).json({ error: message });
     }
+  });
+  app.get("/api/quant/analytics", requireAuth, (req, res) => {
+    const user = req.auth.user;
+    const useSample = req.query.sample === "true" || req.query.sample === "1";
+    const initialEquityParam = Number(req.query.initialEquity);
+    const { equity: cachedEquity } = resolveUserEquity(
+      user,
+      Number.isFinite(initialEquityParam) && initialEquityParam > 0 ? initialEquityParam : 1e3
+    );
+    const initialEquity = Number.isFinite(initialEquityParam) && initialEquityParam > 0 ? initialEquityParam : cachedEquity;
+    const realTrades = transactionsToQuantTrades(user.transactions);
+    const usingSampleData = useSample || realTrades.length < 3;
+    const tradesForMetrics = usingSampleData ? DEMO_SAMPLE_TRADES : realTrades;
+    const metrics = calculateQuantMetrics(tradesForMetrics, {
+      initialEquity: usingSampleData ? Math.max(initialEquity, 1e3) : initialEquity,
+      monteCarloIterations: 500,
+      monteCarloSeed: 42
+    });
+    const config = sanitizeRiskManagerConfig(user.quantRiskConfig);
+    const riskManager = new RiskManager(config);
+    const dailyRealizedPnl = computeDailyRealizedPnl(user.transactions);
+    const circuitBreaker = riskManager.evaluateDailyCircuitBreaker(dailyRealizedPnl, initialEquity);
+    res.json({
+      metrics,
+      realTradesCount: realTrades.length,
+      usingSampleData,
+      equityReference: initialEquity,
+      riskConfig: config,
+      circuitBreaker,
+      telemetry: Array.isArray(user.orderTelemetry) ? user.orderTelemetry.slice(0, 60) : [],
+      generatedAt: Date.now()
+    });
+  });
+  app.patch("/api/quant/config", requireAuth, requireUnlocked, (req, res) => {
+    const user = req.auth.user;
+    const incoming = req.body ?? {};
+    const current = sanitizeRiskManagerConfig(user.quantRiskConfig);
+    const updated = sanitizeRiskManagerConfig({
+      ...current,
+      ...incoming
+    });
+    user.quantRiskConfig = updated;
+    store.save();
+    const { equity } = resolveUserEquity(user, 1e3);
+    const riskManager = new RiskManager(updated);
+    const circuitBreaker = riskManager.evaluateDailyCircuitBreaker(
+      computeDailyRealizedPnl(user.transactions),
+      equity
+    );
+    res.json({
+      riskConfig: updated,
+      circuitBreaker
+    });
   });
   app.post("/api/alerts", requireAuth, (req, res) => {
     const user = req.auth.user;

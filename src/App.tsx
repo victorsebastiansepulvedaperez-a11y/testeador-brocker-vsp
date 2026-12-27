@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  BarChart3,
   Bell,
   BookOpen,
   Briefcase,
@@ -53,6 +54,7 @@ import { BacktestingView } from './components/BacktestingView';
 import { NewsView } from './components/NewsView';
 import { HistoryView } from './components/HistoryView';
 import { SecurityView } from './components/SecurityView';
+import { QuantRiskDashboard } from './components/QuantRiskDashboard';
 import { VaultLockGate } from './components/VaultLockGate';
 import { LoginGate } from './components/LoginGate';
 import { NotificationsDrawer } from './components/NotificationsDrawer';
@@ -64,6 +66,7 @@ import { usePushNotifications } from './hooks/usePushNotifications';
 type NavTab =
   | 'terminal'
   | 'portfolio'
+  | 'quant'
   | 'alerts'
   | 'backtesting'
   | 'news'
@@ -73,6 +76,7 @@ type NavTab =
 const NAV_ITEMS: { id: NavTab; label: string; shortLabel: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: 'terminal', label: 'Terminal en Vivo', shortLabel: 'Terminal', icon: Activity },
   { id: 'portfolio', label: 'Portafolio', shortLabel: 'Cartera', icon: Briefcase },
+  { id: 'quant', label: 'Analítica Cuantitativa y Riesgo', shortLabel: 'Quant', icon: BarChart3 },
   { id: 'alerts', label: 'Alertas', shortLabel: 'Alertas', icon: Bell },
   { id: 'backtesting', label: 'Backtesting', shortLabel: 'Backtest', icon: FlaskConical },
   { id: 'news', label: 'Noticias', shortLabel: 'Noticias', icon: Newspaper },
@@ -1798,6 +1802,22 @@ export default function App() {
                 />
               )}
 
+              {activeTab === 'quant' && (
+                <QuantRiskDashboard
+                  apiFetch={apiFetch}
+                  equityHint={
+                    capitalSnapshot?.accounts.length
+                      ? (() => {
+                          const acc =
+                            capitalSnapshot.accounts.find((a) => a.preferred) ??
+                            capitalSnapshot.accounts[0];
+                          return Number(acc.balance || 0) + Number(acc.profitLoss || 0);
+                        })()
+                      : undefined
+                  }
+                />
+              )}
+
               {activeTab === 'alerts' && (
                 <AlertsView
                   assets={assets}
@@ -1866,8 +1886,8 @@ export default function App() {
           NAV_ITEMS[0],
           NAV_ITEMS[1],
           NAV_ITEMS[2],
-          NAV_ITEMS[3],
-          NAV_ITEMS[6],
+          NAV_ITEMS[4],
+          NAV_ITEMS[7],
         ].map((item) => {
           const Icon = item.icon;
           const active = activeTab === item.id;

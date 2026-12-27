@@ -22,6 +22,7 @@ import {
   getMetaApiConfig,
 } from './metaAi';
 import {
+  CapitalBrokerClient,
   cancelCapitalWorkingOrder,
   closeCapitalPosition,
   computeCapitalOrderQuantity,
@@ -34,6 +35,18 @@ import {
   placeCapitalOrder,
   type CapitalCredentials,
 } from './capital';
+import {
+  OrderTelemetryLogger,
+  RiskManager,
+  computeDailyRealizedPnl,
+  sanitizeRiskManagerConfig,
+  type RiskManagerConfig,
+} from './quant';
+import {
+  DEMO_SAMPLE_TRADES,
+  calculateQuantMetrics,
+  transactionsToQuantTrades,
+} from '../src/utils/quantMetrics';
 import {
   getVapidPublicKey,
   isValidPushSubscription,
@@ -176,10 +189,30 @@ export function createApiApp(hooks: RealtimeHooks = {}): ApiAppContext {
 
   const market = new MarketEngine();
   const store = new VaultStore();
+  const orderTelemetry = new OrderTelemetryLogger({ maxEntries: 200, emitConsoleLogs: true });
+  const lastKnownEquityByUser = new Map<string, { equity: number; available: number; updatedAt: number }>();
   const pendingBiometricChallenges = new Map<
     string,
     { challenge: string; userId: string; exp: number }
   >();
+
+  function resolveUserEquity(user: StoredUser, fallbackEquity = 1000): { equity: number; available: number } {
+    const cached = lastKnownEquityByUser.get(user.userId);
+    if (cached && cached.equity > 0) {
+      return { equity: cached.equity, available: cached.available };
+    }
+    return { equity: fallbackEquity, available: fallbackEquity };
+  }
+
+  function recordCapitalEquity(userId: string, accounts: Array<{ preferred?: boolean; balance: number; available: number; profitLoss?: number }>) {
+    if (!Array.isArray(accounts) || accounts.length === 0) return;
+    const primary = accounts.find((a) => a.preferred) ?? accounts[0];
+    const equity = Number(primary.balance || 0) + Number(primary.profitLoss || 0);
+    const available = Number(primary.available || primary.balance || 0);
+    if (equity > 0) {
+      lastKnownEquityByUser.set(userId, { equity, available, updatedAt: Date.now() });
+    }
+  }
 
   const broadcastToUser = (userId: string, event: string, data: unknown) => {
     hooks.broadcastToUser?.(userId, event, data);
@@ -916,6 +949,7 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con la clave "verdicts":
     if (targetCapitalCreds && !resolvedCapitalSnap && rules.autoTradeEnabled && !user.vaultLocked) {
       try {
         const liveSnap = await fetchCapitalAccountSnapshot(targetCapitalCreds);
+        recordCapitalEquity(user.userId, liveSnap.accounts);
         resolvedCapitalSnap = {
           creds: targetCapitalCreds,
           positions: liveSnap.positions,
@@ -1182,19 +1216,92 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con la clave "verdicts":
       const qty = computeCapitalOrderQuantity(asset.symbol, asset.price, rules.autoTradeAmountUsd);
       if (qty <= 0) continue;
 
+      const { equity: userEquity, available: userAvailable } = resolveUserEquity(
+        user,
+        Math.max(100, rules.autoTradeAmountUsd * Math.max(1, rules.autoTradeMaxPositions)),
+      );
+      const brokerClient = new CapitalBrokerClient(targetCapitalCreds);
+      const riskManager = new RiskManager(user.quantRiskConfig);
+      const quoteMeta = await brokerClient.getLiveQuoteMetadata(asset.symbol);
+      const assetSpread =
+        quoteMeta?.spread ??
+        (asset.bid && asset.offer && asset.offer >= asset.bid ? asset.offer - asset.bid : 0);
+      const refPrice =
+        desiredSide === 'BUY'
+          ? quoteMeta?.offer || asset.offer || asset.price
+          : quoteMeta?.bid || asset.bid || asset.price;
+      const autoSnap = computeTechnicalSnapshot(market.getCandles(asset.symbol, '1H'));
+      const preTrade = riskManager.validatePreTrade({
+        symbol: asset.symbol,
+        side: desiredSide,
+        source: 'AUTO',
+        orderType: 'MARKET',
+        accountEquity: userEquity,
+        availableBalance: userAvailable,
+        requestedQuantity: qty,
+        referencePrice: refPrice,
+        bid: quoteMeta?.bid || asset.bid,
+        offer: quoteMeta?.offer || asset.offer,
+        spread: assetSpread,
+        stopLossPrice: cand.stopLoss,
+        atr: autoSnap.atr14 ?? undefined,
+        dailyRealizedPnl: computeDailyRealizedPnl(user.transactions),
+        minDealSize: quoteMeta?.minDealSize,
+      });
+
+      if (!preTrade.allowed) {
+        const rejectReason = preTrade.reasons.join(' | ');
+        const { nextList } = orderTelemetry.record(user.orderTelemetry, {
+          symbol: asset.symbol,
+          side: desiredSide,
+          source: 'AUTO',
+          orderType: 'MARKET',
+          status: 'REJECTED',
+          requestedPrice: refPrice,
+          decision: preTrade,
+          rejectionReason: rejectReason,
+        });
+        user.orderTelemetry = nextList;
+        lastAutoTradeAtByUserSymbol.set(`${user.userId}:${asset.symbol}`, now);
+        recordAutoTradeError(user, asset.symbol, `RiskManager: ${rejectReason}`);
+        skippedReason = `${asset.symbol}: ${rejectReason}`;
+        dirty = true;
+        continue;
+      }
+
       const ruleNote = `Auto-Trade ${cand.confidence}% (${cand.alignedTimeframes}/${cand.totalTimeframes} gráficos · Hist ${cand.historicalWinRatePct}%) · SL/TP +$${rules.fixedDollarTakeProfitUsd}/-$${rules.fixedDollarStopLossUsd} · Trailing ${rules.tpActivationPct}%`;
 
       try {
-        const capOrder = await placeCapitalOrder(targetCapitalCreds, {
+        const capOrder = await brokerClient.placeOrder({
           appSymbol: asset.symbol,
           side: desiredSide,
           orderType: 'MARKET',
-          quantity: qty,
+          quantity: preTrade.finalQuantity,
           stopLoss: cand.stopLoss,
           takeProfit: cand.takeProfit,
         });
+        const { nextList } = orderTelemetry.record(user.orderTelemetry, {
+          symbol: asset.symbol,
+          side: desiredSide,
+          source: 'AUTO',
+          orderType: 'MARKET',
+          status: 'EXECUTED',
+          requestedPrice: refPrice,
+          executedPrice: capOrder.executedPrice ?? refPrice,
+          decision: {
+            ...preTrade,
+            spread: capOrder.spread ?? preTrade.spread,
+            spreadPct:
+              capOrder.spread && refPrice > 0
+                ? Number(((capOrder.spread / refPrice) * 100).toFixed(4))
+                : preTrade.spreadPct,
+          },
+          dealReference: capOrder.dealReference,
+        });
+        user.orderTelemetry = nextList;
         lastAutoTradeAtByUserSymbol.set(`${user.userId}:${asset.symbol}`, now);
 
+        const executedFill = capOrder.executedPrice ?? asset.price;
         user.transactions.unshift({
           id: `AUTO-${capOrder.dealReference.slice(0, 7)}`,
           timestamp: now,
@@ -1202,8 +1309,8 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con la clave "verdicts":
           type: desiredSide === 'BUY' ? 'COMPRA' : 'VENTA',
           orderType: 'MARKET',
           quantity: capOrder.size,
-          price: Number(asset.price.toFixed(asset.decimals)),
-          total: Number((capOrder.size * asset.price).toFixed(2)),
+          price: Number(executedFill.toFixed(asset.decimals)),
+          total: Number((capOrder.size * executedFill).toFixed(2)),
           fee: 0,
           exchange: targetCapitalLabel,
           notes: `${ruleNote} · Ref ${capOrder.dealReference}`,
@@ -1229,7 +1336,7 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con la clave "verdicts":
           side: desiredSide,
           confidence: cand.confidence,
           quantity: capOrder.size,
-          price: asset.price,
+          price: executedFill,
           reason: ruleNote,
         });
         dirty = true;
@@ -1238,8 +1345,20 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con la clave "verdicts":
         lastAutoTradeAtByUserSymbol.set(`${user.userId}:${asset.symbol}`, now);
         const errMsg =
           err instanceof Error ? err.message : 'Error ejecutando orden automática en Capital.com.';
+        const { nextList } = orderTelemetry.record(user.orderTelemetry, {
+          symbol: asset.symbol,
+          side: desiredSide,
+          source: 'AUTO',
+          orderType: 'MARKET',
+          status: 'BROKER_ERROR',
+          requestedPrice: refPrice,
+          decision: preTrade,
+          rejectionReason: errMsg,
+        });
+        user.orderTelemetry = nextList;
         recordAutoTradeError(user, asset.symbol, errMsg);
         skippedReason = `${asset.symbol}: ${errMsg}`;
+        dirty = true;
         continue;
       }
     }
@@ -1757,24 +1876,99 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con la clave "verdicts":
     const execPrice =
       orderType === 'LIMIT' && Number(limitPrice) > 0 ? Number(limitPrice) : asset.price;
 
+    const brokerClient = new CapitalBrokerClient({
+      apiKey: creds.apiKey,
+      identifier: creds.identifier,
+      apiPassword: creds.apiSecret,
+      mode: creds.connection.mode,
+    });
+    const riskManager = new RiskManager(user.quantRiskConfig);
+    const quoteMeta = await brokerClient.getLiveQuoteMetadata(asset.symbol);
+    const resolvedSpread =
+      quoteMeta?.spread ??
+      (asset.bid && asset.offer && asset.offer >= asset.bid ? asset.offer - asset.bid : 0);
+    const refPrice =
+      orderType === 'MARKET' || !orderType
+        ? side === 'BUY'
+          ? quoteMeta?.offer || asset.offer || execPrice
+          : quoteMeta?.bid || asset.bid || execPrice
+        : execPrice;
+    const { equity: userEquity, available: userAvailable } = resolveUserEquity(
+      user,
+      Math.max(1000, rules.autoTradeAmountUsd * Math.max(1, rules.autoTradeMaxPositions)),
+    );
+    const techSnap = computeTechnicalSnapshot(market.getCandles(asset.symbol, '1H'));
+    const preTrade = riskManager.validatePreTrade({
+      symbol: asset.symbol,
+      side,
+      source: 'MANUAL',
+      orderType: orderType || 'MARKET',
+      accountEquity: userEquity,
+      availableBalance: userAvailable,
+      requestedQuantity: qty,
+      referencePrice: refPrice,
+      bid: quoteMeta?.bid || asset.bid,
+      offer: quoteMeta?.offer || asset.offer,
+      spread: resolvedSpread,
+      stopLossPrice: Number(stopLoss) > 0 ? Number(stopLoss) : undefined,
+      atr: techSnap.atr14 ?? undefined,
+      dailyRealizedPnl: computeDailyRealizedPnl(user.transactions),
+      minDealSize: quoteMeta?.minDealSize,
+    });
+
+    if (!preTrade.allowed) {
+      const rejectReason = preTrade.reasons.join(' | ');
+      const { entry, nextList } = orderTelemetry.record(user.orderTelemetry, {
+        symbol: asset.symbol,
+        side,
+        source: 'MANUAL',
+        orderType: orderType || 'MARKET',
+        status: 'REJECTED',
+        requestedPrice: refPrice,
+        decision: preTrade,
+        rejectionReason: rejectReason,
+      });
+      user.orderTelemetry = nextList;
+      store.save();
+      res.status(403).json({
+        error: `Orden bloqueada por Risk Manager: ${rejectReason}`,
+        riskDecision: preTrade,
+        telemetry: entry,
+      });
+      return;
+    }
+
     try {
-      const capitalOrder = await placeCapitalOrder(
-        {
-          apiKey: creds.apiKey,
-          identifier: creds.identifier,
-          apiPassword: creds.apiSecret,
-          mode: creds.connection.mode,
+      const capitalOrder = await brokerClient.placeOrder({
+        appSymbol: asset.symbol,
+        side,
+        orderType: orderType || 'MARKET',
+        quantity: preTrade.finalQuantity,
+        limitPrice: orderType !== 'MARKET' ? Number(limitPrice) : undefined,
+        stopLoss: Number(stopLoss) > 0 ? Number(stopLoss) : undefined,
+        takeProfit: Number(takeProfit) > 0 ? Number(takeProfit) : undefined,
+      });
+
+      const executedFill = capitalOrder.executedPrice ?? execPrice;
+      const { entry: telemetryEntry, nextList } = orderTelemetry.record(user.orderTelemetry, {
+        symbol: asset.symbol,
+        side,
+        source: 'MANUAL',
+        orderType: orderType || 'MARKET',
+        status: 'EXECUTED',
+        requestedPrice: refPrice,
+        executedPrice: executedFill,
+        decision: {
+          ...preTrade,
+          spread: capitalOrder.spread ?? preTrade.spread,
+          spreadPct:
+            capitalOrder.spread && refPrice > 0
+              ? Number(((capitalOrder.spread / refPrice) * 100).toFixed(4))
+              : preTrade.spreadPct,
         },
-        {
-          appSymbol: asset.symbol,
-          side,
-          orderType: orderType || 'MARKET',
-          quantity: qty,
-          limitPrice: orderType !== 'MARKET' ? Number(limitPrice) : undefined,
-          stopLoss: Number(stopLoss) > 0 ? Number(stopLoss) : undefined,
-          takeProfit: Number(takeProfit) > 0 ? Number(takeProfit) : undefined,
-        },
-      );
+        dealReference: capitalOrder.dealReference,
+      });
+      user.orderTelemetry = nextList;
 
       const envLabel = creds.connection.mode === 'Paper' ? 'Capital.com Demo' : 'Capital.com Live';
 
@@ -1785,8 +1979,8 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con la clave "verdicts":
         type: side === 'BUY' ? 'COMPRA' : 'VENTA',
         orderType: orderType || 'MARKET',
         quantity: capitalOrder.size,
-        price: Number(execPrice.toFixed(asset.decimals)),
-        total: Number((capitalOrder.size * execPrice).toFixed(2)),
+        price: Number(executedFill.toFixed(asset.decimals)),
+        total: Number((capitalOrder.size * executedFill).toFixed(2)),
         fee: 0,
         exchange: `${creds.connection.label} (${envLabel})`,
         notes: `Capital.com Ref: ${capitalOrder.dealReference} · Epic: ${capitalOrder.epic}`,
@@ -1808,12 +2002,88 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido con la clave "verdicts":
       store.save();
       const workspace = store.toPublicWorkspace(user);
       broadcastToUser(user.userId, 'workspace:sync', workspace);
-      res.json({ workspace, capitalOrder });
+      res.json({ workspace, capitalOrder, riskDecision: preTrade, telemetry: telemetryEntry });
     } catch (err: unknown) {
       const message =
         err instanceof Error ? err.message : 'Error ejecutando la operación en Capital.com.';
+      const { nextList } = orderTelemetry.record(user.orderTelemetry, {
+        symbol: asset.symbol,
+        side,
+        source: 'MANUAL',
+        orderType: orderType || 'MARKET',
+        status: 'BROKER_ERROR',
+        requestedPrice: refPrice,
+        decision: preTrade,
+        rejectionReason: message,
+      });
+      user.orderTelemetry = nextList;
+      store.save();
       res.status(400).json({ error: message });
     }
+  });
+
+  // Quantitative Analytics, RiskManager Config & Order Telemetry Routes
+  app.get('/api/quant/analytics', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.auth!.user;
+    const useSample = req.query.sample === 'true' || req.query.sample === '1';
+    const initialEquityParam = Number(req.query.initialEquity);
+    const { equity: cachedEquity } = resolveUserEquity(
+      user,
+      Number.isFinite(initialEquityParam) && initialEquityParam > 0 ? initialEquityParam : 1000,
+    );
+    const initialEquity =
+      Number.isFinite(initialEquityParam) && initialEquityParam > 0
+        ? initialEquityParam
+        : cachedEquity;
+
+    const realTrades = transactionsToQuantTrades(user.transactions);
+    const usingSampleData = useSample || realTrades.length < 3;
+    const tradesForMetrics = usingSampleData ? DEMO_SAMPLE_TRADES : realTrades;
+
+    const metrics = calculateQuantMetrics(tradesForMetrics, {
+      initialEquity: usingSampleData ? Math.max(initialEquity, 1000) : initialEquity,
+      monteCarloIterations: 500,
+      monteCarloSeed: 42,
+    });
+    const config = sanitizeRiskManagerConfig(user.quantRiskConfig);
+    const riskManager = new RiskManager(config);
+    const dailyRealizedPnl = computeDailyRealizedPnl(user.transactions);
+    const circuitBreaker = riskManager.evaluateDailyCircuitBreaker(dailyRealizedPnl, initialEquity);
+
+    res.json({
+      metrics,
+      realTradesCount: realTrades.length,
+      usingSampleData,
+      equityReference: initialEquity,
+      riskConfig: config,
+      circuitBreaker,
+      telemetry: Array.isArray(user.orderTelemetry) ? user.orderTelemetry.slice(0, 60) : [],
+      generatedAt: Date.now(),
+    });
+  });
+
+  app.patch('/api/quant/config', requireAuth, requireUnlocked, (req: AuthedRequest, res) => {
+    const user = req.auth!.user;
+    const incoming = (req.body ?? {}) as Partial<RiskManagerConfig>;
+    const current = sanitizeRiskManagerConfig(user.quantRiskConfig);
+    const updated = sanitizeRiskManagerConfig({
+      ...current,
+      ...incoming,
+    });
+    user.quantRiskConfig = updated;
+    store.save();
+
+    const { equity } = resolveUserEquity(user, 1000);
+    const riskManager = new RiskManager(updated);
+    const circuitBreaker = riskManager.evaluateDailyCircuitBreaker(
+      computeDailyRealizedPnl(user.transactions),
+      equity,
+    );
+
+    res.json({
+      riskConfig: updated,
+      circuitBreaker,
+    });
   });
 
   // Market Alerts Routes

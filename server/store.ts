@@ -29,6 +29,7 @@ import {
   verifyPassword,
 } from './security';
 import type { StoredPushSubscription } from './push';
+import { sanitizeRiskManagerConfig, type OrderTelemetryEntry, type RiskManagerConfig } from './quant';
 
 interface StoredExchange extends ExchangeConnection {
   encryptedApiKey: string;
@@ -66,6 +67,8 @@ export interface StoredUser {
   devices: DeviceSession[];
   pushSubscriptions?: StoredPushSubscription[];
   envCapitalDismissed?: boolean;
+  quantRiskConfig?: RiskManagerConfig;
+  orderTelemetry?: OrderTelemetryEntry[];
 }
 
 interface StoreFile {
@@ -116,6 +119,21 @@ export class VaultStore {
     }
     if (!user.positionPeaks || typeof user.positionPeaks !== 'object') {
       user.positionPeaks = {};
+      dirty = true;
+    }
+    const sanitizedQuantCfg = sanitizeRiskManagerConfig(user.quantRiskConfig);
+    if (
+      !user.quantRiskConfig ||
+      JSON.stringify(user.quantRiskConfig) !== JSON.stringify(sanitizedQuantCfg)
+    ) {
+      user.quantRiskConfig = sanitizedQuantCfg;
+      dirty = true;
+    }
+    if (!Array.isArray(user.orderTelemetry)) {
+      user.orderTelemetry = [];
+      dirty = true;
+    } else if (user.orderTelemetry.length > 200) {
+      user.orderTelemetry = user.orderTelemetry.slice(0, 200);
       dirty = true;
     }
     if (user.cashBalance !== 0) {
